@@ -91,6 +91,13 @@ describe clone mode, except the last two.
 | **Launcher** | Whatever starts a run's processes. The built-in local launcher starts them on the operator's machine; an external launcher starts them in a sandbox. |
 | **Operator remote URL** | `remote_url`: the only URL the daemon fetches from or pushes to. |
 
+**Amended 2026-11-20:** `docs/2026-11-20-external-cli-runner-technical-spec.md` ("Sessions" >
+"Layout") amends "Session directory" above and the launcher-seam handoff in "3. Hand off to
+the run" below. The session directory stays per task and outside every workspace, but it is
+now partitioned per role slot (`worker`, `reviewer-r1`, `reviewer-r2`) under a dedicated
+`session_base` root, and the launcher seam receives the slot directory, not a single
+per-task directory.
+
 Deployment profiles follow `docs/2026-08-17-github-collaboration-mcp-technical-spec.md`:
 
 - **Local permissive.** The local launcher. The agent shares the operator's machine and can

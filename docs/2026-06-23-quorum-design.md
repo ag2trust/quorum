@@ -2388,7 +2388,7 @@ approval-rate, average-blocker, and journal-cost columns are omitted: the first
 two were not backed by complete facts evidence and the journal cost was not
 durable provider-reported cost. `perf-facts-v1` itself is unchanged.
 
-## Built-in coding runners: Claude, Codex, and Grok Build
+## Coding runners: Claude, Codex, Grok Build, and External
 
 **Date:** 2026-07-24 (provider-neutral launch and recovery state 2026-08-05)
 **Status:** Approved design; Claude and Codex managed lifecycle active; Grok Build
@@ -2396,12 +2396,18 @@ is enabled for managed workers only. Planner and reviewer roles remain gated.
 
 ### Decision and boundary
 
-Quorum supports exactly three explicit built-in coding runners in this design:
+Quorum supports exactly three built-in coding-CLI adapters in this design, plus one
+data-declared fourth runner:
 
 - `claude` preserves the existing persistent Claude Code stream-json behavior.
 - `codex` uses the stable non-interactive Codex CLI JSONL interface.
 - `grok` uses the official Grok Build CLI's native headless `streaming-json`
   interface for managed workers only. Planner and reviewer roles remain gated.
+- `external` (2026-11-20) drives any headless CLI described by the `[external_runner]`
+  serve config table: one fixed adapter in Quorum's code, parameterized by a validated
+  declaration — there is no provider trait and no plugin loading, and at most one
+  declaration per daemon. Full contract:
+  `docs/2026-11-20-external-cli-runner-technical-spec.md`.
 
 This is a closed Rust enum, not a public provider trait or plugin API:
 
@@ -2410,12 +2416,24 @@ enum AgentKind {
     Claude,
     Codex,
     Grok,
+    External,
 }
 ```
 
 The runner boundary exists only to keep coding-CLI process details out of the Git/PR
-lifecycle. Supporting another runner requires an explicit code, test, configuration,
-and design change.
+lifecycle. Supporting a protocol family beyond these four requires an explicit code,
+test, configuration, and design change; fitting another CLI into the external
+adapter's single declared protocol needs only configuration.
+
+#### Runner identity
+
+For `claude`, `codex`, and `grok`, the runner is still derived from the model string
+(`AgentKind::for_model`) and checked against the routed profile's declared `runner` at
+every launch entry point — a mismatch is refused. `external` is never derived this way:
+the runner comes from the routed profile's `runner = "external"`, the model string
+passes through verbatim to the CLI without a cross-check, and `LaunchRequest` carries
+the routed `runner: AgentKind` explicitly, so every `RunnerProc` entry point dispatches
+on it instead of re-deriving it from the model.
 
 The daemon gives each managed run exactly one task and role, an isolated worktree and
 branch, a run-scoped `QUORUM_RUN_ID`, model and effort selection, role instructions,
@@ -3033,7 +3051,7 @@ section pins the adapter safety profile for those managed worker launches.
 
 Never infer runner kind from the executable filename. Existing top-level
 `no_bare_agent` and `allowed_tools` remain backward-compatible Claude settings.
-Runner-specific configuration is scoped under `[claude]`, `[codex]`, or `[grok]`.
+Runner-specific configuration is scoped under `[claude]`, `[codex]`, `[grok]`, or `[external_runner]`.
 
 Each pool is materialized as a randomized 100-slot epoch containing exactly the configured
 number of slots for each profile. The daemon persists the shuffled order and position before
