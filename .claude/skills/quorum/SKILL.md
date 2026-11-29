@@ -121,6 +121,15 @@ rework context; it is not a general retry button for terminal failures:
 quorum task-retry --task-id <N> --by <You>
 ```
 
+When the daemon parked the task waiting for an answer (`refs.daemon_parked_reason` is
+`needs-info`), answer it instead. `task-answer` records your reply as a task note and resumes the
+same task, with the same PR, branch, dependencies, and rework context. It refuses any task that
+is not waiting for an answer:
+
+```sh
+quorum task-answer --task-id <N> --by <You> --body-stdin
+```
+
 Retrying a failed generated graph child whose graph is blocked with `generated-child-failed`
 also reactivates that graph in the same transaction; held siblings resume on the next tick.
 
