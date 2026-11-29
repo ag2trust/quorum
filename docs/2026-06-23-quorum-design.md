@@ -2388,7 +2388,7 @@ approval-rate, average-blocker, and journal-cost columns are omitted: the first
 two were not backed by complete facts evidence and the journal cost was not
 durable provider-reported cost. `perf-facts-v1` itself is unchanged.
 
-## Built-in coding runners: Claude, Codex, and Grok Build
+## Coding runners: Claude, Codex, Grok Build, and External
 
 **Date:** 2026-07-24 (provider-neutral launch and recovery state 2026-08-05)
 **Status:** Approved design; Claude and Codex managed lifecycle active; Grok Build
@@ -3051,7 +3051,7 @@ section pins the adapter safety profile for those managed worker launches.
 
 Never infer runner kind from the executable filename. Existing top-level
 `no_bare_agent` and `allowed_tools` remain backward-compatible Claude settings.
-Runner-specific configuration is scoped under `[claude]`, `[codex]`, or `[grok]`.
+Runner-specific configuration is scoped under `[claude]`, `[codex]`, `[grok]`, or `[external_runner]`.
 
 Each pool is materialized as a randomized 100-slot epoch containing exactly the configured
 number of slots for each profile. The daemon persists the shuffled order and position before
