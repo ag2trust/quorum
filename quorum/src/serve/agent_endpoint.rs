@@ -332,6 +332,8 @@ impl EndpointFailure {
             | "operation_not_found"
             | "operation_rejected"
             | "operation_limit_reached"
+            | "attempt_generation_superseded"
+            | "attempt_not_active"
             | "invalid_plan"
             | "already_submitted"
             | "submit_budget_exhausted" => false,
@@ -1785,6 +1787,23 @@ fn admission_code(error: CollaborationAdmissionError) -> String {
         .unwrap_or_else(|| "rejected".to_owned())
 }
 
+/// A run's collaboration attempt that can no longer serve a call for a cause
+/// the agent cannot correct. Each cause keeps its own closed code, equal to
+/// the core admission code, instead of a generic unavailability.
+fn attempt_rejection(rejection: CollaborationAdmissionError) -> Option<EndpointFailure> {
+    match rejection {
+        CollaborationAdmissionError::AttemptGenerationSuperseded => Some(EndpointFailure::new(
+            "attempt_generation_superseded",
+            "this run's collaboration attempt belongs to an earlier task generation or review head",
+        )),
+        CollaborationAdmissionError::AttemptNotActive => Some(EndpointFailure::new(
+            "attempt_not_active",
+            "this run's collaboration attempt is no longer active",
+        )),
+        _ => None,
+    }
+}
+
 /// Admit one `pull_request_read` or `add_issue_comment` call into the
 /// durable outbox for the daemon executor. Authority, phase, the target, and
 /// the run's collaboration attempt all come from daemon state; nothing here
@@ -1866,13 +1885,15 @@ fn enqueue_operation(
             ))
         }
         RunAttemptResolution::Rejected(rejection) => {
-            return Err(EndpointFailure::detailed(
-                "operation_unavailable",
-                format!(
-                    "no collaboration attempt is available for this run: {}",
-                    admission_code(rejection)
-                ),
-            ))
+            return Err(attempt_rejection(rejection).unwrap_or_else(|| {
+                EndpointFailure::detailed(
+                    "operation_unavailable",
+                    format!(
+                        "no collaboration attempt is available for this run: {}",
+                        admission_code(rejection)
+                    ),
+                )
+            }))
         }
     };
 
@@ -1945,7 +1966,8 @@ fn enqueue_operation(
             "operation_limit_reached",
             "the retained GitHub operation limit for this run is reached",
         )),
-        GithubOperationAdmissionResult::Rejected(rejection) => Err(review_rejection(rejection)
+        GithubOperationAdmissionResult::Rejected(rejection) => Err(attempt_rejection(rejection)
+            .or_else(|| review_rejection(rejection))
             .unwrap_or_else(|| {
                 EndpointFailure::detailed(
                     "operation_rejected",
@@ -4749,6 +4771,44 @@ mod tests {
         assert_eq!(retried.state, GithubOperationState::Succeeded);
         assert_eq!(count(&fixture, "github_agent_operations"), 2);
         assert_eq!(count(&fixture, "github_collaboration_attempts"), 1);
+    }
+
+    /// A run whose bound attempt can no longer serve it gets a distinct code
+    /// per cause, never the generic `attempt_binding_mismatch`, and nothing
+    /// is admitted, issued, or logged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_bound_attempts_surface_distinct_codes() {
+        let fixture = live_run_fixture();
+        let read = || {
+            github(
+                ProtocolOperation::PullRequestRead,
+                json!({"method":"get","owner":"test","repo":"repo","pullNumber":77}),
+            )
+        };
+        answer(fixture.call("live-reviewer", read()).await.unwrap());
+
+        fixture.execute(
+            "UPDATE github_collaboration_attempts SET state='awaiting_resume'
+             WHERE active_run_id='live-reviewer';",
+        );
+        let error = fixture.call("live-reviewer", read()).await.unwrap_err();
+        assert_eq!(error.code, "attempt_not_active", "{}", error.message);
+
+        fixture.execute(
+            "UPDATE github_collaboration_attempts SET state='active'
+             WHERE active_run_id='live-reviewer';
+             UPDATE tasks SET rework_round=1 WHERE id=101;",
+        );
+        let error = fixture.call("live-reviewer", read()).await.unwrap_err();
+        assert_eq!(
+            error.code, "attempt_generation_superseded",
+            "{}",
+            error.message
+        );
+
+        assert_eq!(count(&fixture, "github_agent_operations"), 1);
+        assert_eq!(count(&fixture, "github_collaboration_attempts"), 1);
+        assert_eq!(count(&fixture, "errors"), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
