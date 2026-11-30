@@ -479,20 +479,6 @@ impl ExternalSpec {
             exits_without_terminal.insert(exit, disposition);
         }
 
-        // Until the blocked outcome (slice 4) and resume (slice 6) land.
-        if let Some((name, _)) = statuses.iter().find(|(_, s)| s.outcome == Outcome::Blocked) {
-            return Err(refuse(
-                &format!("external_runner.statuses.{name}.outcome"),
-                "the blocked outcome is not supported yet",
-            ));
-        }
-        if file.args_session.is_some() {
-            return Err(refuse(
-                "external_runner.args_session",
-                "sessions are not supported yet",
-            ));
-        }
-
         Ok(Self {
             executable: file.executable.clone(),
             efforts: file.efforts.clone(),
@@ -1030,8 +1016,8 @@ fn write_string(s: &str, out: &mut String) -> Result<()> {
 pub(crate) mod tests {
     use super::*;
 
-    /// The spec's example declaration, minus the parts gated on later slices
-    /// (the blocked status and `args_session`).
+    /// The spec's example declaration without `args_session` (sessions
+    /// disabled); [`WITH_SESSION`] enables them.
     pub(crate) const VALID: &str = r#"
 [external_runner]
 executable = "/usr/local/bin/fake-cli"
@@ -1063,6 +1049,7 @@ usage = { uncached_input = "/usage/input", cached_input = "/usage/cache_read", c
 
 [external_runner.statuses]
 completed      = { outcome = "success",   exit = 0 }
+blocked        = { outcome = "blocked",   exit = 5 }
 cancelled      = { outcome = "cancelled", exit = 143 }
 limit_reached  = { outcome = "failure",   exit = 3, disposition = "non_failover" }
 internal_error = { outcome = "failure",   exit = 1, disposition = "non_failover" }
@@ -1327,36 +1314,99 @@ bad_request       = "non_failover"
     }
 
     #[test]
-    fn refuses_blocked_status_without_question_then_refuses_blocked_until_slice_4() {
-        let blocked = edit(
-            "[external_runner.statuses]\n",
-            "[external_runner.statuses]\nblocked = { outcome = \"blocked\", exit = 5 }\n",
-        );
-        let no_question = blocked.replacen("question      = \"/blocker/question\"\n", "", 1);
+    fn blocked_status_requires_terminal_question() {
+        let accepted = spec(VALID).unwrap();
+        assert_eq!(accepted.statuses["blocked"].outcome, Outcome::Blocked);
+        assert_eq!(accepted.statuses["blocked"].exit, 5);
+        let no_question = edit("question      = \"/blocker/question\"\n", "");
         let err = spec(&no_question).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("external_runner.statuses.blocked.outcome"));
-        assert!(err.to_string().contains("terminal.question"), "{err}");
-        let err = spec(&blocked).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err
             .to_string()
             .contains("external_runner.statuses.blocked.outcome"));
-        assert!(err.to_string().contains("not supported yet"), "{err}");
+        assert!(err.to_string().contains("terminal.question"), "{err}");
+        // Without a blocked status, the question pointer stays optional.
+        let neither = no_question.replacen(
+            "blocked        = { outcome = \"blocked\",   exit = 5 }\n",
+            "",
+            1,
+        );
+        assert!(spec(&neither).is_ok());
+    }
+
+    /// The `args_session` line inserted by [`with_session`].
+    pub(crate) const WITH_SESSION: &str = "args_session    = [\"--session\", \"{session_file}\"]\n";
+
+    /// `VALID` with sessions enabled (`args_session` declared).
+    pub(crate) fn with_session() -> String {
+        let anchor = "args_mcp        =";
+        assert!(VALID.contains(anchor));
+        VALID.replacen(anchor, &format!("{WITH_SESSION}{anchor}"), 1)
     }
 
     #[test]
-    fn refuses_args_session_until_slice_6() {
-        let src = edit(
-            "args_mcp        =",
-            "args_session = [\"--session\", \"{session_file}\"]\nargs_mcp        =",
+    fn accepts_args_session() {
+        let parsed = spec(&with_session()).unwrap();
+        assert_eq!(
+            parsed.args_session,
+            Some(vec![
+                ArgTemplate(vec![ArgPart::Literal("--session".into())]),
+                ArgTemplate(vec![ArgPart::Placeholder(Placeholder::SessionFile)]),
+            ])
         );
-        assert_refused(&src, "external_runner.args_session");
-        assert!(spec(&src)
-            .unwrap_err()
-            .to_string()
-            .contains("not supported yet"));
+        // Literal-only and empty lists are valid too.
+        let anchor = "args_mcp        =";
+        for list in ["[\"--resume-if-present\"]", "[]"] {
+            let src = edit(anchor, &format!("args_session = {list}\n{anchor}"));
+            assert!(spec(&src).unwrap().args_session.is_some(), "{list}");
+        }
+        assert_eq!(spec(VALID).unwrap().args_session, None);
+        // Declaring sessions changes the fingerprint.
+        assert_ne!(
+            spec(&with_session()).unwrap().fingerprint,
+            spec(VALID).unwrap().fingerprint
+        );
+    }
+
+    #[test]
+    fn session_file_placeholder_is_refused_outside_args_session() {
+        for (from, to, key) in [
+            (
+                r#""{effort}""#,
+                r#""{session_file}""#,
+                "external_runner.args[6]",
+            ),
+            (
+                r#"["--tools", "read-write"]"#,
+                r#"["--s={session_file}"]"#,
+                "external_runner.args_read_write[0]",
+            ),
+            (
+                r#"["--tools", "read-only"]"#,
+                r#"["{session_file}"]"#,
+                "external_runner.args_read_only[0]",
+            ),
+            (
+                r#""{agent_mcp_url}"]"#,
+                r#""{session_file}"]"#,
+                "external_runner.args_mcp[1]",
+            ),
+        ] {
+            let src = with_session().replacen(from, to, 1);
+            assert_ne!(src, with_session(), "fixture lacks {from:?}");
+            assert_refused(&src, key);
+            assert!(spec(&src)
+                .unwrap_err()
+                .to_string()
+                .contains("allowed only in external_runner.args_session"));
+        }
+        // `{agent_mcp_url}` stays refused inside `args_session`.
+        let src = with_session().replacen(
+            "\"{session_file}\"]",
+            "\"{session_file}\", \"{agent_mcp_url}\"]",
+            1,
+        );
+        assert_refused(&src, "external_runner.args_session[2]");
     }
 
     #[test]

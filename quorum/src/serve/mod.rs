@@ -16,6 +16,13 @@ pub mod codex_agent;
 pub mod codex_stream;
 pub mod collector;
 pub mod doctor;
+// Dormant until the external process adapter consumes it.
+#[allow(dead_code)]
+pub mod external_agent;
+pub mod external_launch;
+// Dormant until the external process adapter consumes it.
+#[allow(dead_code)]
+pub mod external_stream;
 pub mod fallback;
 pub mod fallback_establish;
 pub mod fallback_preflight;
@@ -3027,10 +3034,10 @@ fn configure_daemon_log(log_dir: Option<&Path>) {
     *configured = logger;
 }
 
-/// The external runner's session root. Until `session_base` is configurable
-/// this is the documented default, `<state dir>/sessions`.
+/// The external runner's session root, as resolved and validated at startup
+/// (`serve_config::resolve_session_base`; default `<state dir>/sessions`).
 fn session_base(config: &ServeConfig) -> PathBuf {
-    session_store::default_session_base(&config.db_path)
+    config.session_base.clone()
 }
 
 /// Remove session trees whose task is `done`, `cancelled` (including
@@ -3126,8 +3133,8 @@ fn routed_collector_request(
         },
         probe,
     )?;
-    let provider_bin = |model: &str| {
-        resolve_provider(model)
+    let provider_bin = |runner: &str| {
+        resolve_profile_runner(runner)
             .ok()
             .and_then(|kind| agent_bin_for_kind(config, kind))
             .map(str::to_owned)
@@ -3139,7 +3146,7 @@ fn routed_collector_request(
         .map(|weighted| {
             (
                 weighted.profile.id.clone(),
-                provider_bin(&weighted.profile.model),
+                provider_bin(&weighted.profile.runner),
             )
         })
         .collect();
@@ -3150,7 +3157,7 @@ fn routed_collector_request(
         repo,
         config.db_path.clone(),
         config.repo_dir.clone(),
-        provider_bin(&profile.model),
+        provider_bin(&profile.runner),
         config.bare_agent,
     )
     .with_collector(
@@ -4138,12 +4145,34 @@ fn resolve_profile_runner(runner: &str) -> Result<runner::AgentKind> {
     runner::AgentKind::for_profile_runner(runner).map_err(QuorumError::Usage)
 }
 
+/// Resolve the runner kind of a run whose durable record or routed profile
+/// names `recorded` as its provider/runner. An `"external"` record is its own
+/// authority: the model string is opaque and `for_model` is never consulted.
+/// Built-in records still derive the kind from the model so each caller's
+/// existing record/model mismatch check keeps binding the two together.
+fn resolve_recorded_provider(recorded: &str, model: &str) -> Result<runner::AgentKind> {
+    if recorded == "external" {
+        return Ok(runner::AgentKind::External);
+    }
+    resolve_provider(model)
+}
+
+#[cfg(test)]
 fn resolve_worker_provider(model: &str) -> Result<runner::AgentKind> {
     resolve_provider(model)
 }
 
+#[cfg(test)]
 fn resolve_managed_provider(model: &str, role: &str) -> Result<runner::AgentKind> {
-    let kind = resolve_provider(model)?;
+    resolve_recorded_managed_provider("", model, role)
+}
+
+fn resolve_recorded_managed_provider(
+    recorded: &str,
+    model: &str,
+    role: &str,
+) -> Result<runner::AgentKind> {
+    let kind = resolve_recorded_provider(recorded, model)?;
     if kind == runner::AgentKind::Grok {
         return Err(QuorumError::Usage(format!(
             "model '{model}' selects Grok, but managed Grok {role} roles are not enabled"
@@ -4158,7 +4187,7 @@ fn require_configured_provider(
     actual: runner::AgentKind,
     context: &str,
 ) -> Result<()> {
-    let resolved = resolve_worker_provider(model)?;
+    let resolved = resolve_recorded_provider(&actual.to_string(), model)?;
     if resolved != actual {
         return Err(QuorumError::Io(format!(
             "{context} persisted provider '{actual}' does not match model '{model}' resolved as '{resolved}'"
@@ -4253,6 +4282,7 @@ fn runner_adapter_config<'a>(
             permission_mode: &config.grok.permission_mode,
             max_turns: config.grok.max_turns,
         },
+        external: config.external_runner.as_deref(),
     }
 }
 
@@ -4336,8 +4366,10 @@ fn resolve_original_remediation_provider(
     recorded_provider: Option<&str>,
     model: &str,
 ) -> Result<runner::AgentKind> {
-    let model_kind = resolve_worker_provider(model)?;
     let kind = match recorded_provider {
+        // The durable record is the authority for an external run; its model
+        // string is opaque and never resolved.
+        Some("external") => return Ok(runner::AgentKind::External),
         Some("claude") => runner::AgentKind::Claude,
         Some("codex") => runner::AgentKind::Codex,
         Some("grok") => runner::AgentKind::Grok,
@@ -4352,6 +4384,7 @@ fn resolve_original_remediation_provider(
             )));
         }
     };
+    let model_kind = resolve_provider(model)?;
     if kind != model_kind {
         return Err(QuorumError::Io(format!(
             "persisted provider '{kind}' does not match model '{model}' resolved as '{model_kind}'"
@@ -4470,7 +4503,7 @@ fn resolve_reviewer_recovery(
             run.id
         ))
     })?;
-    let kind = resolve_managed_provider(&run.model, "reviewer recovery")?;
+    let kind = resolve_recorded_managed_provider(provider, &run.model, "reviewer recovery")?;
     if provider != kind.to_string() {
         return Err(QuorumError::Io(format!(
             "persisted provider '{provider}' does not match reviewer model '{}' resolved as '{kind}'",
@@ -4480,16 +4513,27 @@ fn resolve_reviewer_recovery(
     // A task can retain an older turn-oriented reviewer continuation while a
     // later persistent-child reviewer is interrupted. Provider tagging keeps
     // stale refs from selecting the wrong adapter's resume path.
-    let continuation_id = (kind.turn_mode() == runner::TurnMode::RespawnPerTurn)
-        .then(|| {
-            task_refs
-                .and_then(|refs| serde_json::from_str::<serde_json::Value>(refs).ok())
-                .and_then(|refs| {
-                    runner_state::continuation(&refs, reviewer_continuation_slot(is_r2), provider)
-                })
-                .map(|identity| identity.id)
-        })
-        .flatten();
+    // An external reviewer has no `runner_continuation*` ref; its
+    // continuation is its slot name, and the slot's session record decides
+    // resume or fresh start at launch (spec "Session record").
+    let continuation_id = if kind == runner::AgentKind::External {
+        external_slot_continuation(kind, reviewer_continuation_slot(is_r2))
+    } else {
+        (kind.turn_mode() == runner::TurnMode::RespawnPerTurn)
+            .then(|| {
+                task_refs
+                    .and_then(|refs| serde_json::from_str::<serde_json::Value>(refs).ok())
+                    .and_then(|refs| {
+                        runner_state::continuation(
+                            &refs,
+                            reviewer_continuation_slot(is_r2),
+                            provider,
+                        )
+                    })
+                    .map(|identity| identity.id)
+            })
+            .flatten()
+    };
     if kind.turn_mode() == runner::TurnMode::RespawnPerTurn && continuation_id.is_none() {
         // A turn-oriented reviewer can only be resumed through its exact
         // provider-issued continuation. Without one the run is unrecoverable,
@@ -4984,6 +5028,9 @@ pub struct ServeConfig {
     pub routing: crate::serve_config::RoutingPolicy,
     pub repo_dir: PathBuf,
     pub worktree_base: PathBuf,
+    /// Root of per-task session directories (spec "Sessions" > "Layout").
+    /// Resolved and validated by `serve_config::resolve_session_base`.
+    pub session_base: PathBuf,
     pub names_file: Option<PathBuf>,
     pub agent_bin: Option<String>,
     pub merge_executor: Arc<dyn merge::MergeExecutor>,
@@ -5073,6 +5120,9 @@ pub struct ServeConfig {
     /// invalid configured repository) provisions reviewers without slot
     /// ownership, so they can never publish a pending review.
     pub review_publication: Option<Arc<review_cleanup::ReviewPublication>>,
+    /// Validated `[external_runner]` declaration, passed to every launch as
+    /// `AdapterConfig.external`. `None` when the table is absent.
+    pub external_runner: Option<Arc<crate::external_runner_spec::ExternalSpec>>,
 }
 
 impl ServeConfig {
@@ -5109,8 +5159,11 @@ pub fn run_serve(
 ) -> Result<i32> {
     configure_daemon_log(config.log_dir.as_deref());
     log(&format!(
-        "starting (cap={}, repo={}, max_active_graphs={})",
-        config.cap, config.repo, config.max_active_graphs
+        "starting (cap={}, repo={}, max_active_graphs={}, session_base={})",
+        config.cap,
+        config.repo,
+        config.max_active_graphs,
+        config.session_base.display()
     ));
 
     let daemon_pid = std::process::id() as i64;
@@ -5682,6 +5735,22 @@ impl SlotState {
         }
     }
 
+    fn runner_blocked(&self) -> Option<&tasks::RunnerBlocked> {
+        match &self.proc {
+            SlotProcess::Running(proc) => proc.runner_blocked(),
+            SlotProcess::Failed { .. } | SlotProcess::Dormant { .. } => None,
+        }
+    }
+
+    /// Whether the running external run wrote any protocol line; `None` for
+    /// built-in runners and non-running slots.
+    fn external_saw_protocol_line(&self) -> Option<bool> {
+        match &self.proc {
+            SlotProcess::Running(proc) => proc.external_saw_protocol_line(),
+            SlotProcess::Failed { .. } | SlotProcess::Dormant { .. } => None,
+        }
+    }
+
     async fn finalize_pre_authoritative_exit_evidence(
         &mut self,
         role: &str,
@@ -5868,7 +5937,7 @@ fn worker_publication_pr(
 fn runner_retry_turn(refs: Option<&str>) -> Option<PendingTurn> {
     let refs: serde_json::Value = serde_json::from_str(refs?).ok()?;
     let turn = runner_state::requested_retry_any(&refs)?;
-    let resolved = resolve_worker_provider(&turn.model).ok()?;
+    let resolved = resolve_recorded_provider(&turn.provider, &turn.model).ok()?;
     (turn.provider == resolved.to_string()).then_some(turn)
 }
 
@@ -9301,7 +9370,7 @@ async fn spawn_arbiter_review(
         },
         None,
     )?;
-    let arbiter_kind = resolve_provider(&assignment.model)?;
+    let arbiter_kind = resolve_recorded_provider(&assignment.runner, &assignment.model)?;
     let view = match retain_cached_frozen_planner_view(config, coordinator, snapshot).await {
         Ok(view) => view,
         Err(error) => {
@@ -10313,7 +10382,7 @@ async fn tick_decomposition(
                 return Ok(false);
             }
         };
-        let planner_kind = resolve_provider(&assignment.model)?;
+        let planner_kind = resolve_recorded_provider(&assignment.runner, &assignment.model)?;
         // One attempt, one identity. This id is the run capability, the
         // `QUORUM_RUN_ID` the `submit_plan` tool authenticates with, the graph's
         // `planner_session_id` the endpoint resolver requires, the journalled
@@ -11623,6 +11692,154 @@ async fn notify_pre_review_checks_timeout(
     .map_err(|error| QuorumError::Io(format!("pre-review timeout alert join: {error}")))?
 }
 
+/// Entry cap on the daemon-owned failed-job digest cache. Each value is at
+/// most one rendered digest (`ci_digest::DIGEST_MAX_BYTES`), so the cache
+/// stays well under a megabyte; the oldest entry is evicted first.
+const CI_DIGEST_CACHE_MAX_ENTRIES: usize = 128;
+/// Failed jobs whose digest is fetched and appended to one remediation
+/// feedback; the rest are counted in a single line. Bounds the combined
+/// feedback to this many digests plus fixed text.
+const CI_DIGEST_FEEDBACK_MAX_JOBS: usize = 4;
+
+/// (database, PR, head SHA, job name). The database path namespaces the
+/// per-DB daemon inside one process.
+type CiDigestKey = (PathBuf, i64, String, String);
+
+/// Rendered failure digests and fetch failures (`None`) of failed CI jobs,
+/// so each (PR, head SHA, job) is fetched at most once across ticks and
+/// failure handling. In-memory only: a daemon restart refetches.
+#[derive(Default)]
+struct CiDigestCache {
+    entries: HashMap<CiDigestKey, Option<String>>,
+    order: VecDeque<CiDigestKey>,
+}
+
+impl CiDigestCache {
+    fn get(&self, key: &CiDigestKey) -> Option<Option<String>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: CiDigestKey, value: Option<String>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.order.len() >= CI_DIGEST_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+static CI_DIGEST_CACHE: LazyLock<Mutex<CiDigestCache>> =
+    LazyLock::new(|| Mutex::new(CiDigestCache::default()));
+
+/// The GitHub check-run name behind one failing-check label, or `None` for a
+/// required job that never ran (`name (absent)`), which has no log. The
+/// required-jobs gate labels jobs `name (CONCLUSION)`; rollup failures carry
+/// the bare name.
+fn failed_check_job_name(check: &str) -> Option<&str> {
+    if check.ends_with(" (absent)") {
+        return None;
+    }
+    let conclusion_suffix = check
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+        .filter(|(name, conclusion)| {
+            !name.is_empty()
+                && conclusion
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b == b'_')
+        });
+    Some(conclusion_suffix.map_or(check, |(name, _)| name))
+}
+
+/// Feedback lines carrying the failure digest of each failed (not absent)
+/// job, fetched through the daemon's merge executor at most once per
+/// (PR, head SHA, job). Each fetch runs in `spawn_blocking` with no DB
+/// transaction open. A fetch failure becomes one generic line: the error
+/// detail is logged, never shown to the worker.
+async fn failed_job_digest_feedback(
+    config: &ServeConfig,
+    task_id: i64,
+    pr: i64,
+    head_sha: &str,
+    failing_checks: &[String],
+) -> Vec<String> {
+    let jobs: Vec<&str> = failing_checks
+        .iter()
+        .filter_map(|check| failed_check_job_name(check))
+        .collect();
+    let mut lines = Vec::new();
+    for job in jobs.iter().take(CI_DIGEST_FEEDBACK_MAX_JOBS) {
+        let key: CiDigestKey = (
+            config.db_path.clone(),
+            pr,
+            head_sha.to_string(),
+            job.to_string(),
+        );
+        let cached = CI_DIGEST_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key);
+        let digest = match cached {
+            Some(digest) => digest,
+            None => {
+                let fetched = if head_sha.is_empty() {
+                    Err("PR head SHA unknown".to_string())
+                } else {
+                    let executor = Arc::clone(&config.merge_executor);
+                    let repo = config.repo_dir.clone();
+                    let head = head_sha.to_string();
+                    let name = job.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        executor
+                            .fetch_failed_job_digest(pr, &repo, &head, &name)
+                            .map(|found| {
+                                quorum_core::ci_digest::render_digest(
+                                    &found.digest,
+                                    &name,
+                                    found.run_id,
+                                    found.job_id,
+                                )
+                            })
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("digest fetch join: {error}")))
+                };
+                let digest = match fetched {
+                    Ok(rendered) => Some(rendered),
+                    Err(error) => {
+                        log(&format!(
+                            "PRE-REVIEW CI GATE: task #{task_id} PR #{pr} — failure digest \
+                             for job {job} at head {head_sha} unavailable: {error}"
+                        ));
+                        None
+                    }
+                };
+                CI_DIGEST_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key, digest.clone());
+                digest
+            }
+        };
+        lines.push(digest.unwrap_or_else(|| {
+            format!("The failure digest for CI job `{job}` couldn't be fetched.")
+        }));
+    }
+    let omitted = jobs.len().saturating_sub(CI_DIGEST_FEEDBACK_MAX_JOBS);
+    if omitted > 0 {
+        lines.push(format!(
+            "Failure digests for {omitted} more failed CI job(s) were not included."
+        ));
+    }
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_pre_review_checks_failure(
     config: &ServeConfig,
@@ -11669,10 +11886,14 @@ async fn handle_pre_review_checks_failure(
     }
 
     let names = failing_checks.join(", ");
-    let feedback = format!(
+    let mut feedback = format!(
         "CI checks failed before review for PR #{pr}: {names}\n\n\
          Fix the failing checks, commit, and submit the existing PR again without pushing."
     );
+    for digest in failed_job_digest_feedback(config, task_id, pr, head_sha, failing_checks).await {
+        feedback.push_str("\n\n");
+        feedback.push_str(&digest);
+    }
 
     let (review_only, no_rework) = {
         let path = config.db_path.clone();
@@ -13723,6 +13944,34 @@ async fn reconcile_merged_continuations(
     }
 }
 
+/// How often the standalone heartbeat refreshes the daemon lock and detects
+/// theft.
+const LOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only override for [`LOCK_HEARTBEAT_INTERVAL`], scoped to one
+    /// `tick_loop` future so lock-theft tests need not wait the full interval.
+    static TEST_LOCK_HEARTBEAT_INTERVAL: Duration;
+}
+
+/// Run `future` (a `tick_loop` call) with a shortened lock heartbeat.
+#[cfg(test)]
+pub(crate) async fn with_test_lock_heartbeat<F: std::future::Future>(
+    interval: Duration,
+    future: F,
+) -> F::Output {
+    TEST_LOCK_HEARTBEAT_INTERVAL.scope(interval, future).await
+}
+
+fn lock_heartbeat_interval() -> Duration {
+    #[cfg(test)]
+    if let Ok(interval) = TEST_LOCK_HEARTBEAT_INTERVAL.try_with(|interval| *interval) {
+        return interval;
+    }
+    LOCK_HEARTBEAT_INTERVAL
+}
+
 async fn tick_loop(
     config: &ServeConfig,
     daemon_pid: i64,
@@ -14082,8 +14331,9 @@ async fn tick_loop_owning_doctor(
         let db = config.db_path.clone();
         let instance = daemon_instance.clone();
         let stolen = lock_stolen.clone();
+        let heartbeat = lock_heartbeat_interval();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut interval = tokio::time::interval(heartbeat);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
@@ -18247,10 +18497,17 @@ async fn tick(
     )
     .await;
     for &(i, idle, limit, awaiting_rereview) in idle_reviewers.iter().rev() {
+        let kind = between_turn_idle_kind(&reviewers[i]);
         let reason = if awaiting_rereview {
             format!(
                 "reviewer idle {idle}s awaiting sticky re-review (busy ceiling {limit}s) — \
                  zombie reaped; a fresh reviewer reviews the reworked head"
+            )
+        } else if kind == IdleReapKind::BusyCeiling {
+            format!(
+                "reviewer exceeded busy ceiling {limit}s ({idle}s after its last daemon-fed turn) \
+                 while its work was still running (outstanding work: {})",
+                outstanding_work_description(&reviewers[i])
             )
         } else {
             format!("reviewer idle {idle}s between turns (limit {limit}s) — zombie reaped")
@@ -18270,7 +18527,11 @@ async fn tick(
             continue;
         }
         let dead = reviewers.remove(i);
-        teardown_reviewer(config, wt_mgr, name_pool, dead, "idle").await;
+        let close_reason = match kind {
+            IdleReapKind::BusyCeiling if !awaiting_rereview => "busy_ceiling",
+            _ => "idle",
+        };
+        teardown_reviewer(config, wt_mgr, name_pool, dead, close_reason).await;
     }
 
     // ── Phase 4: Drain events from active workers ──────────────────────
@@ -18359,7 +18620,7 @@ async fn tick(
     // Phase-aware: workers whose task is already in-review or merging are
     // legitimately idle (awaiting review/merge) — release gracefully without
     // firing AgentFailed (#176).
-    let mut idle_workers: Vec<(usize, u64, u64)> = Vec::new();
+    let mut idle_workers: Vec<(usize, u64, u64, IdleReapKind)> = Vec::new();
     for (i, w) in workers.iter().enumerate() {
         if !slot_is_idle_zombie_candidate(w, idle_timeout, max_busy_idle_secs(&config.limits)) {
             continue;
@@ -18367,10 +18628,10 @@ async fn tick(
         if let Some((idle_secs, idle_limit)) =
             between_turn_idle(w, idle_timeout, max_busy_idle_secs(&config.limits))
         {
-            idle_workers.push((i, idle_secs, idle_limit));
+            idle_workers.push((i, idle_secs, idle_limit, between_turn_idle_kind(w)));
         }
     }
-    for &(i, idle_secs, idle_limit) in idle_workers.iter().rev() {
+    for &(i, idle_secs, idle_limit, kind) in idle_workers.iter().rev() {
         let task_id = workers[i].task_id;
 
         // Look up current task status to distinguish legitimate waits from zombies.
@@ -18405,8 +18666,10 @@ async fn tick(
                 cleanup_slot(config, wt_mgr, name_pool, dead, None, end_reason).await;
             }
             _ => {
-                reap_idle_zombie_worker(config, wt_mgr, name_pool, dead, idle_secs, idle_limit)
-                    .await;
+                reap_idle_zombie_worker(
+                    config, wt_mgr, name_pool, dead, idle_secs, idle_limit, kind,
+                )
+                .await;
             }
         }
     }
@@ -18634,13 +18897,16 @@ async fn tick(
                 &dead.agent_name,
                 &reason,
                 &pending_turn,
+                dead.runner_blocked(),
             )
             .await
             {
                 Ok(tasks::DeadTurnRunnerDisposition::DonePending) => {
+                    log_ignored_runner_blocked(&dead);
                     workers.insert(i, dead);
                 }
                 Ok(tasks::DeadTurnRunnerDisposition::DeliveryRecorded) => {
+                    log_ignored_runner_blocked(&dead);
                     park_or_cleanup_delivered_worker_slot(
                         config, wt_mgr, name_pool, workers, i, dead,
                     )
@@ -18659,9 +18925,15 @@ async fn tick(
                     .await;
                 }
                 Ok(tasks::DeadTurnRunnerDisposition::AgentFailed(_)) => {
+                    log_ignored_runner_blocked(&dead);
                     cleanup_slot(config, wt_mgr, name_pool, dead, None, "failed").await;
                 }
                 Ok(tasks::DeadTurnRunnerDisposition::ReactionParked) => {
+                    log_ignored_runner_blocked(&dead);
+                    cleanup_slot(config, wt_mgr, name_pool, dead, None, "parked").await;
+                }
+                Ok(tasks::DeadTurnRunnerDisposition::RunnerBlockedParked) => {
+                    log_runner_blocked_park(&dead);
                     cleanup_slot(config, wt_mgr, name_pool, dead, None, "parked").await;
                 }
                 Ok(tasks::DeadTurnRunnerDisposition::ProviderBlocked) => {
@@ -18777,6 +19049,9 @@ async fn tick(
         // provider block, so a restart can never observe only one half.
         dead.finalize_pre_authoritative_exit_evidence("worker", &config.limits)
             .await;
+        // Before any lifecycle disposition can make the task admissible
+        // again: a silent external run leaves no resumable session.
+        mark_silent_external_worker_session(&db_path, &dead).await;
         if let Some(session_id) = dead.grok_max_turn_exhaustion() {
             match checkpoint_grok_max_turn_exhaustion(&db_path, &mut dead, &session_id).await {
                 Ok(_) => {
@@ -18881,16 +19156,19 @@ async fn tick(
                 &dead.agent_name,
                 &reason,
                 &retry,
+                dead.runner_blocked(),
             )
             .await
             {
                 Ok(tasks::DeadTurnRunnerDisposition::DonePending) => {
                     // Phase 2 must consume the row while the slot still owns its
                     // branch/worktree. Keep the dead slot until the next tick.
+                    log_ignored_runner_blocked(&dead);
                     workers.insert(i, dead);
                     continue;
                 }
                 Ok(tasks::DeadTurnRunnerDisposition::DeliveryRecorded) => {
+                    log_ignored_runner_blocked(&dead);
                     park_or_cleanup_delivered_worker_slot(
                         config, wt_mgr, name_pool, workers, i, dead,
                     )
@@ -18915,10 +19193,17 @@ async fn tick(
                     continue;
                 }
                 Ok(tasks::DeadTurnRunnerDisposition::AgentFailed(_)) => {
+                    log_ignored_runner_blocked(&dead);
                     cleanup_slot(config, wt_mgr, name_pool, dead, None, "failed").await;
                     continue;
                 }
                 Ok(tasks::DeadTurnRunnerDisposition::ReactionParked) => {
+                    log_ignored_runner_blocked(&dead);
+                    cleanup_slot(config, wt_mgr, name_pool, dead, None, "parked").await;
+                    continue;
+                }
+                Ok(tasks::DeadTurnRunnerDisposition::RunnerBlockedParked) => {
+                    log_runner_blocked_park(&dead);
                     cleanup_slot(config, wt_mgr, name_pool, dead, None, "parked").await;
                     continue;
                 }
@@ -21199,10 +21484,7 @@ const MAX_UNFED_TURNS_PER_FED_TURN: u32 = 8;
 /// `max_task_wall_secs` still bound a provider that keeps itself busy.
 fn between_turn_idle(slot: &SlotState, idle_secs: u64, busy_idle_secs: u64) -> Option<(u64, u64)> {
     let fed_turn_ended = slot.turn_ended_at?;
-    let provider_active = matches!(
-        &slot.proc,
-        SlotProcess::Running(proc) if proc.has_outstanding_work() || proc.unfed_turn_open()
-    );
+    let provider_active = between_turn_idle_kind(slot) == IdleReapKind::BusyCeiling;
     let anchor = if provider_active {
         fed_turn_ended
     } else {
@@ -21214,6 +21496,84 @@ fn between_turn_idle(slot: &SlotState, idle_secs: u64, busy_idle_secs: u64) -> O
         effective_idle_secs(idle_secs, busy_idle_secs, provider_active),
     ))
 }
+
+/// Which between-turn ceiling [`between_turn_idle`] applies, and therefore why
+/// a slot past it is reaped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleReapKind {
+    /// Plain idle ceiling: nothing outstanding and no self-continued turn
+    /// open. The worker is a zombie and the reap spends a recovery attempt.
+    Zombie,
+    /// Busy ceiling: tool/background work outstanding or a self-continued
+    /// turn open. The worker was alive; the bound on self-continuation from
+    /// the last daemon-fed turn stopped it.
+    BusyCeiling,
+}
+
+impl IdleReapKind {
+    fn end_reason(self) -> &'static str {
+        match self {
+            Self::Zombie => "idle_reaped",
+            Self::BusyCeiling => "busy_ceiling",
+        }
+    }
+}
+
+/// The single classification shared by the worker and reviewer between-turn
+/// watchdogs: the busy ceiling applies exactly while the provider is acting.
+fn between_turn_idle_kind(slot: &SlotState) -> IdleReapKind {
+    if matches!(
+        &slot.proc,
+        SlotProcess::Running(proc) if proc.has_outstanding_work() || proc.unfed_turn_open()
+    ) {
+        IdleReapKind::BusyCeiling
+    } else {
+        IdleReapKind::Zombie
+    }
+}
+
+/// Bounded description of what a busy slot was still doing.
+fn outstanding_work_description(slot: &SlotState) -> String {
+    match &slot.proc {
+        SlotProcess::Running(proc) => proc
+            .outstanding_work_summary()
+            .unwrap_or_else(|| "self-continued provider turn in progress".to_string()),
+        _ => "none reported".to_string(),
+    }
+}
+
+/// Watchdog log line and task-note failure cause for a between-turn reap.
+fn worker_idle_reap_text(
+    kind: IdleReapKind,
+    agent: &str,
+    task_id: i64,
+    idle_secs: u64,
+    limit_secs: u64,
+    outstanding: &str,
+) -> (String, String) {
+    match kind {
+        IdleReapKind::Zombie => (
+            format!(
+                "WATCHDOG: worker {agent} idle {idle_secs}s on task #{task_id} (limit {limit_secs}s) — killing zombie"
+            ),
+            format!("worker idle {idle_secs}s between turns (limit {limit_secs}s) — zombie reaped"),
+        ),
+        IdleReapKind::BusyCeiling => (
+            format!(
+                "WATCHDOG: worker {agent} exceeded busy ceiling {limit_secs}s on task #{task_id} (outstanding work: {outstanding})"
+            ),
+            format!(
+                "{BUSY_CEILING_CAUSE_MARKER}{limit_secs}s ({idle_secs}s after its last daemon-fed turn) \
+                 while its work was still running (outstanding work: {outstanding}); stopped at the \
+                 busy ceiling, not a dead worker"
+            ),
+        ),
+    }
+}
+
+/// Stable start of a busy-ceiling failure cause; the resume note finds the
+/// predecessor's cause by it.
+const BUSY_CEILING_CAUSE_MARKER: &str = "worker exceeded busy ceiling ";
 
 /// Refresh `last_provider_activity_at` after one normalized stdout line: a
 /// self-continued turn ended, or outstanding tool/background work went from
@@ -21286,7 +21646,10 @@ async fn feed_worker_turn(
 ) -> std::io::Result<()> {
     if slot.process_kind().turn_mode() == runner::TurnMode::RespawnPerTurn {
         let mut installed_run_id = None;
-        let recovered_startup = slot.pending_turn_kind == "recovered-rework";
+        let recovered_startup = slot.pending_turn_kind == RECOVERED_REWORK_TURN_KIND;
+        // Captured before the pending turn kind is replaced below: the first
+        // turn fed to a worker that restart recovery rebuilt in place.
+        let rebuilt_dormant = is_rebuilt_dormant_worker(slot);
         if !recovered_startup && should_replace_pending_prompt(raw_prompt) {
             slot.pending_prompt = raw_prompt.to_string();
             slot.pending_turn_kind = if slot.pr.is_some() {
@@ -21305,11 +21668,28 @@ async fn feed_worker_turn(
             .as_ref()
             .map(|authority| &authority.cap_run_id)
             .or(slot.cap_run_id.as_ref());
-        let env_vars = managed_run_environment(
+        let mut env_vars = managed_run_environment(
             config,
             &slot.agent_name,
             launch_capability.map(String::as_str),
         );
+        // Spec "Resume or fresh start": an external turn resumes its slot
+        // session or starts fresh with the full role prompt.
+        let mut launch_prompt = std::borrow::Cow::Borrowed(raw_prompt);
+        if slot.process_kind() == runner::AgentKind::External {
+            match prepare_external_worker_feed(slot, raw_prompt, rebuilt_dormant, config).await {
+                Ok((prompt, session)) => {
+                    env_vars = session.environment(&env_vars);
+                    launch_prompt = std::borrow::Cow::Owned(prompt);
+                }
+                Err(error) => {
+                    if let Some(authority) = dormant_authority {
+                        abort_dormant_worker_turn(&config.db_path, &authority.cap_run_id).await;
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
 
         let launch = runner::RunnerProc::launch(
             &runner::LaunchRequest {
@@ -21317,7 +21697,7 @@ async fn feed_worker_turn(
                 model,
                 effort,
                 worktree: &slot.worktree_path,
-                prompt: raw_prompt,
+                prompt: &launch_prompt,
                 environment: &env_vars,
                 mode: runner::LaunchMode::Normal,
                 continuation_id: runner_continuation_id(
@@ -21445,6 +21825,78 @@ async fn feed_worker_turn(
     }
 }
 
+/// `pending_turn_kind` values restart recovery installs on a dormant worker it
+/// rebuilt in place: awaiting review, or with a recovered sticky rework turn.
+/// Only recovery installs `"awaiting-review"`, and the first fed turn
+/// replaces it.
+pub(crate) const REBUILT_AWAITING_REVIEW_TURN_KIND: &str = "awaiting-review";
+pub(crate) const RECOVERED_REWORK_TURN_KIND: &str = "recovered-rework";
+
+/// Whether `slot` is a dormant worker rebuilt in place by restart recovery
+/// whose next turn has not been fed yet (spec "Resume or fresh start",
+/// condition 4: "the next turn of a dormant worker rebuilt in place").
+fn is_rebuilt_dormant_worker(slot: &SlotState) -> bool {
+    matches!(slot.proc, SlotProcess::Dormant { .. })
+        && matches!(
+            slot.pending_turn_kind.as_str(),
+            REBUILT_AWAITING_REVIEW_TURN_KIND | RECOVERED_REWORK_TURN_KIND
+        )
+}
+
+/// The run form of a turn fed to an existing external worker slot (spec
+/// "Resume or fresh start", condition 4).
+fn external_feed_run_form(
+    slot: &SlotState,
+    raw_prompt: &str,
+    rebuilt_dormant: bool,
+) -> WorkerRunForm {
+    if rebuilt_dormant {
+        WorkerRunForm::RebuiltDormantTurn(raw_prompt.to_string())
+    } else if !should_replace_pending_prompt(raw_prompt) {
+        // The bounded same-route refeed after a failed turn.
+        WorkerRunForm::ProviderRetry(raw_prompt.to_string())
+    } else if slot.pr.is_some() {
+        WorkerRunForm::Rework(raw_prompt.to_string())
+    } else {
+        WorkerRunForm::Other
+    }
+}
+
+/// Resume-or-fresh for one external turn on an existing worker slot. Returns
+/// the prompt to send and the prepared session.
+async fn prepare_external_worker_feed(
+    slot: &SlotState,
+    raw_prompt: &str,
+    rebuilt_dormant: bool,
+    config: &ServeConfig,
+) -> std::result::Result<(String, ExternalWorkerSession), runner::RunnerFailure> {
+    let run_id = slot
+        .agent_run_id
+        .ok_or_else(|| session_launch_failure("worker slot has no agent run"))?;
+    let db_path = config.db_path.clone();
+    let profile_id = tokio::task::spawn_blocking(move || {
+        let conn = quorum_core::db::open(&db_path)?;
+        worker_run_profile_id(&conn, run_id)
+    })
+    .await
+    .map_err(|join| session_launch_failure(format!("profile lookup join: {join}")))?
+    .map_err(session_launch_failure)?
+    // No routed profile: condition 2 cannot hold, so the run starts fresh.
+    .unwrap_or_default();
+    let run = external_feed_run_form(slot, raw_prompt, rebuilt_dormant);
+    let session = prepare_external_worker_session(config, slot.task_id, &profile_id, run).await?;
+    let prompt = match &session.resumed_prompt {
+        Some(prompt) => prompt.clone(),
+        // A fresh start sends the full role prompt, then the fed turn.
+        None => {
+            fresh_external_worker_prompt(config, &slot.agent_name, slot.task_id, Some(raw_prompt))
+                .await
+                .map_err(session_launch_failure)?
+        }
+    };
+    Ok((prompt, session))
+}
+
 fn install_reviewer_rereview_pending_turn(slot: &mut SlotState, rereview_turn: &str) {
     slot.pending_prompt = rereview_turn.to_string();
     slot.pending_turn_kind = "rereview".into();
@@ -21550,16 +22002,27 @@ async fn prepare_dormant_worker_turn(
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .ok_or_else(|| QuorumError::Io(format!("task #{task_id} has invalid durable refs")))?;
-        let persisted = runner_state::continuation(&refs, ContinuationSlot::Worker, &provider)
-            .ok_or_else(|| {
-                QuorumError::Io(format!(
-                    "task #{task_id} is missing its persisted {provider} continuation"
-                ))
-            })?;
-        if persisted.id != continuation_id {
-            return Err(QuorumError::Io(format!(
-                "task #{task_id} persisted continuation does not match dormant worker {agent}"
-            )));
+        if provider == runner::AgentKind::External.to_string() {
+            // An external slot has no `runner_continuation*` ref (spec
+            // "Session record"); its continuation is the slot name, and the
+            // session record decides resume or fresh start at launch.
+            if continuation_id != EXTERNAL_WORKER_SLOT.slot_name() {
+                return Err(QuorumError::Io(format!(
+                    "task #{task_id} external continuation does not match dormant worker {agent}"
+                )));
+            }
+        } else {
+            let persisted = runner_state::continuation(&refs, ContinuationSlot::Worker, &provider)
+                .ok_or_else(|| {
+                    QuorumError::Io(format!(
+                        "task #{task_id} is missing its persisted {provider} continuation"
+                    ))
+                })?;
+            if persisted.id != continuation_id {
+                return Err(QuorumError::Io(format!(
+                    "task #{task_id} persisted continuation does not match dormant worker {agent}"
+                )));
+            }
         }
         if tasks::extract_pr_number(&task.refs) != Some(pr) {
             return Err(QuorumError::Io(format!(
@@ -21882,7 +22345,8 @@ async fn settle_dormant_worker_feed_failure(
     let task_id = workers[worker_index].task_id;
     let agent = workers[worker_index].agent_name.clone();
     let reason = format!("dormant continuation launch failed: {error}");
-    match dispose_dead_turn_runner_worker(&config.db_path, task_id, &agent, &reason, &pending).await
+    match dispose_dead_turn_runner_worker(&config.db_path, task_id, &agent, &reason, &pending, None)
+        .await
     {
         Ok(tasks::DeadTurnRunnerDisposition::AgentFailed(_)) => {
             let worker = workers.remove(worker_index);
@@ -21896,7 +22360,10 @@ async fn settle_dormant_worker_feed_failure(
             cleanup_slot(config, wt_mgr, name_pool, worker, None, "failed").await;
             Ok(DormantWorkerFeedFailureDisposition::Settled)
         }
-        Ok(tasks::DeadTurnRunnerDisposition::ReactionParked) => {
+        Ok(
+            tasks::DeadTurnRunnerDisposition::ReactionParked
+            | tasks::DeadTurnRunnerDisposition::RunnerBlockedParked,
+        ) => {
             let worker = workers.remove(worker_index);
             settle_dormant_worker_turn_identity(
                 &config.db_path,
@@ -21969,6 +22436,10 @@ fn runner_continuation_identity(slot: &SlotState) -> std::io::Result<(&str, &str
         ));
     }
     let expected = slot.process_kind();
+    // An external slot's kind is its durable runner; the model is opaque.
+    if expected == runner::AgentKind::External {
+        return Ok((&slot.model, &slot.effort));
+    }
     match runner::AgentKind::for_model(&slot.model) {
         Ok(actual) if actual == expected => Ok((&slot.model, &slot.effort)),
         Ok(actual) => Err(std::io::Error::new(
@@ -21996,7 +22467,9 @@ fn runner_continuation_id<'a>(
         runner::AgentKind::Claude => Some(claude_session_id),
         runner::AgentKind::Codex => provider_continuation_id,
         runner::AgentKind::Grok => provider_continuation_id,
-        runner::AgentKind::External => provider_continuation_id,
+        // The external runner has no provider continuation; its slot session
+        // is resumed through the session file (spec "Resume or fresh start").
+        runner::AgentKind::External => None,
     }
 }
 
@@ -22036,6 +22509,528 @@ async fn persist_runner_continuation(
         )),
         Err(e) => log(&format!(
             "persist_runner_continuation join error for task #{task_id}: {e}"
+        )),
+    }
+}
+
+// ── External worker sessions ───────────────────────────────────────────────
+// Spec `docs/2026-11-20-external-cli-runner-technical-spec.md`, "Session
+// record", "Resume or fresh start", and "Daemon rules". The daemon handles the
+// session file only through `session_store` (fstatat/unlinkat on the slot
+// directory descriptor); it never opens or reads it.
+
+/// The slot an external worker run belongs to.
+const EXTERNAL_WORKER_SLOT: ContinuationSlot = ContinuationSlot::Worker;
+
+/// Spec "Session record" > "Journal": an external slot run records its slot
+/// name as `continuation_id`. The external runner has no provider
+/// continuation, so this never reaches the adapter (`runner_continuation_id`).
+fn external_worker_continuation(kind: runner::AgentKind) -> Option<String> {
+    external_slot_continuation(kind, EXTERNAL_WORKER_SLOT)
+}
+
+/// [`external_worker_continuation`] for any slot.
+fn external_slot_continuation(kind: runner::AgentKind, slot: ContinuationSlot) -> Option<String> {
+    (kind == runner::AgentKind::External).then(|| slot.slot_name().to_string())
+}
+
+/// Spec "Resume or fresh start", condition 4, for one slot run (worker or
+/// reviewer). Owned so it can cross into the blocking session-store work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkerRunForm {
+    AnsweredResume {
+        identity: String,
+        text: String,
+    },
+    UnansweredResume,
+    Rework(String),
+    ReviewRemediation(String),
+    /// A reviewer slot continuing an interrupted review (reviewer slots only).
+    ReviewerContinuation(String),
+    ProviderRetry(String),
+    RebuiltDormantTurn(String),
+    /// Every other run (first run, task reopened after failure, ...).
+    Other,
+}
+
+impl WorkerRunForm {
+    fn as_run_kind(&self) -> runner_state::ExternalRunKind<'_> {
+        use runner_state::ExternalRunKind as K;
+        match self {
+            Self::AnsweredResume { identity, text } => K::AnsweredResume { identity, text },
+            Self::UnansweredResume => K::UnansweredResume,
+            Self::Rework(turn_text) => K::Rework { turn_text },
+            Self::ReviewRemediation(turn_text) => K::ReviewRemediation { turn_text },
+            Self::ReviewerContinuation(turn_text) => K::ReviewerContinuation { turn_text },
+            Self::ProviderRetry(turn_text) => K::ProviderRetry { turn_text },
+            Self::RebuiltDormantTurn(turn_text) => K::RebuiltDormantTurn { turn_text },
+            Self::Other => K::Other,
+        }
+    }
+}
+
+/// The run form of an admission whose claim consumed `pending_resume`. The
+/// claim returns its pre-removal refs snapshot. An answer whose note is gone
+/// or malformed falls back to a fresh start, whose prompt carries the notes.
+fn admission_pending_resume_form(
+    conn: &rusqlite::Connection,
+    task_id: i64,
+    admission_refs: Option<&str>,
+) -> Result<Option<WorkerRunForm>> {
+    let Some(pending) = admission_refs
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|refs| refs.get(tasks::PENDING_RESUME_REF).cloned())
+    else {
+        return Ok(None);
+    };
+    match pending.get("kind").and_then(serde_json::Value::as_str) {
+        Some("unanswered") => Ok(Some(WorkerRunForm::UnansweredResume)),
+        Some("answer") => {
+            let Some(note_id) = pending.get("note_id").and_then(serde_json::Value::as_i64) else {
+                return Ok(Some(WorkerRunForm::Other));
+            };
+            let note: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT agent, body FROM task_notes WHERE id=?1 AND task_id=?2",
+                    rusqlite::params![note_id, task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            Ok(Some(
+                match note.and_then(|(agent, body)| {
+                    body.strip_prefix("answer:\n")
+                        .map(|text| (agent, text.to_string()))
+                }) {
+                    Some((agent, text)) => WorkerRunForm::AnsweredResume {
+                        identity: agent.chars().take(NOTE_AUTHOR_LABEL_LIMIT).collect(),
+                        text,
+                    },
+                    None => WorkerRunForm::Other,
+                },
+            ))
+        }
+        _ => Ok(Some(WorkerRunForm::Other)),
+    }
+}
+
+/// A prepared external worker launch.
+#[derive(Debug)]
+struct ExternalWorkerSession {
+    /// The spec's resumed-run prompt; `None` for a fresh start.
+    resumed_prompt: Option<String>,
+    /// The slot directory, exported as `QUORUM_SESSION_DIR`; `None` when
+    /// sessions are disabled.
+    slot_dir: Option<PathBuf>,
+}
+
+impl ExternalWorkerSession {
+    /// The launch environment with the slot directory appended.
+    fn environment(&self, base: &[(String, String)]) -> Vec<(String, String)> {
+        let mut environment = base.to_vec();
+        if let Some(dir) = &self.slot_dir {
+            environment.push((
+                external_launch::SESSION_DIR_ENV.into(),
+                dir.to_string_lossy().into_owned(),
+            ));
+        }
+        environment
+    }
+}
+
+/// Session-store and session-record failures on a launch path are
+/// `NonFailover` (spec "Daemon rules"). Details carry only operation labels.
+fn session_launch_failure(detail: impl std::fmt::Display) -> runner::RunnerFailure {
+    runner::RunnerFailure::classified(
+        runner::FailureDisposition::NonFailover,
+        format!("slot session launch refused: {detail}"),
+        std::io::ErrorKind::Other,
+    )
+}
+
+fn session_file_state(file: session_store::SessionFile) -> runner_state::SessionFileState {
+    match file {
+        session_store::SessionFile::Absent => runner_state::SessionFileState::Missing,
+        session_store::SessionFile::Regular { len: 0 } => runner_state::SessionFileState::Empty,
+        session_store::SessionFile::Regular { .. } => {
+            runner_state::SessionFileState::NonEmptyRegular
+        }
+        session_store::SessionFile::NotRegular => runner_state::SessionFileState::NonRegular,
+    }
+}
+
+/// Read-modify-write a task's refs inside the caller's write transaction.
+/// `edit` returns whether it changed anything; unchanged refs are not written.
+fn edit_task_refs_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: i64,
+    edit: impl FnOnce(&mut serde_json::Value) -> bool,
+) -> Result<()> {
+    let raw: Option<String> = tx
+        .query_row("SELECT refs FROM tasks WHERE id=?1", [task_id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| QuorumError::Io(format!("task #{task_id} disappeared")))?;
+    let mut refs: serde_json::Value = match raw.as_deref() {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|_| QuorumError::Io(format!("task #{task_id} refs are not valid JSON")))?,
+        None => serde_json::json!({}),
+    };
+    if !refs.is_object() {
+        return Err(QuorumError::Io(format!(
+            "task #{task_id} refs are not an object"
+        )));
+    }
+    if edit(&mut refs) {
+        tx.execute(
+            "UPDATE tasks SET refs=?2, updated_at=?3 WHERE id=?1",
+            rusqlite::params![task_id, refs.to_string(), now_unix()],
+        )?;
+    }
+    Ok(())
+}
+
+fn load_task_refs_value(conn: &rusqlite::Connection, task_id: i64) -> Result<serde_json::Value> {
+    let raw: Option<String> = conn
+        .query_row("SELECT refs FROM tasks WHERE id=?1", [task_id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| QuorumError::Io(format!("task #{task_id} disappeared")))?;
+    Ok(raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// The session directory a slot's external runs use (spec "Layout").
+fn session_store_slot(slot: ContinuationSlot) -> session_store::Slot {
+    match slot {
+        ContinuationSlot::Worker => session_store::Slot::Worker,
+        ContinuationSlot::ReviewerR1 => session_store::Slot::ReviewerR1,
+        ContinuationSlot::ReviewerR2 => session_store::Slot::ReviewerR2,
+    }
+}
+
+/// Spec "Session record": write `slot`'s entry for the external run about to
+/// launch and remove that slot's `runner_continuation*` refs, in one write
+/// transaction. Other slots' entries and refs are untouched. The entry is
+/// written only through `runner_state::set_external_session`.
+fn record_external_slot_launch(
+    conn: &mut rusqlite::Connection,
+    task_id: i64,
+    slot: ContinuationSlot,
+    profile_id: &str,
+    fingerprint: &str,
+) -> Result<()> {
+    let tx = quorum_core::db::begin_immediate(conn)?;
+    edit_task_refs_tx(&tx, task_id, |refs| {
+        let before = refs.clone();
+        runner_state::set_external_session(refs, slot, profile_id, fingerprint);
+        runner_state::remove_slot_continuation(refs, slot);
+        *refs != before
+    })?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Resolve resume-or-fresh for one external worker run (spec "Resume or
+/// fresh start"), remove the session file on a fresh start, and write the
+/// session record.
+#[cfg(test)]
+fn prepare_external_worker_session_sync(
+    db_path: &Path,
+    session_base: &Path,
+    spec: &crate::external_runner_spec::ExternalSpec,
+    task_id: i64,
+    profile_id: &str,
+    run: &WorkerRunForm,
+) -> std::result::Result<ExternalWorkerSession, runner::RunnerFailure> {
+    prepare_external_slot_session_sync(
+        db_path,
+        session_base,
+        spec,
+        task_id,
+        EXTERNAL_WORKER_SLOT,
+        profile_id,
+        run,
+    )
+}
+
+/// Resolve resume-or-fresh for one external run on `slot` (spec "Resume or
+/// fresh start"), remove the slot's session file on a fresh start, and write
+/// the slot's session record. Blocking: filesystem and short DB work only, no
+/// transaction is held across the filesystem steps.
+fn prepare_external_slot_session_sync(
+    db_path: &Path,
+    session_base: &Path,
+    spec: &crate::external_runner_spec::ExternalSpec,
+    task_id: i64,
+    slot: ContinuationSlot,
+    profile_id: &str,
+    run: &WorkerRunForm,
+) -> std::result::Result<ExternalWorkerSession, runner::RunnerFailure> {
+    let sessions_enabled = spec.args_session.is_some();
+    let mut conn = quorum_core::db::open(db_path).map_err(session_launch_failure)?;
+    let refs = load_task_refs_value(&conn, task_id).map_err(session_launch_failure)?;
+    let entry = runner_state::external_session(&refs, slot);
+    let slot_dir = if sessions_enabled {
+        Some(
+            session_store::open_slot(session_base, task_id, session_store_slot(slot))
+                .map_err(session_launch_failure)?,
+        )
+    } else {
+        None
+    };
+    let file = match &slot_dir {
+        Some(dir) => session_file_state(dir.session_file().map_err(session_launch_failure)?),
+        None => runner_state::SessionFileState::Missing,
+    };
+    let run_kind = run.as_run_kind();
+    let decision = runner_state::resume_decision(&runner_state::ResumeInputs {
+        sessions_enabled,
+        slot: Some(slot),
+        entry: entry.as_ref(),
+        routed_profile: profile_id,
+        fingerprint: &spec.fingerprint,
+        session_file: file,
+        run: run_kind,
+    });
+    let resumed_prompt = match decision {
+        runner_state::ResumeDecision::Resume => runner_state::resumed_prompt(&run_kind),
+        runner_state::ResumeDecision::Fresh => {
+            if let Some(dir) = &slot_dir {
+                dir.remove_session_file().map_err(session_launch_failure)?;
+            }
+            None
+        }
+    };
+    record_external_slot_launch(&mut conn, task_id, slot, profile_id, &spec.fingerprint)
+        .map_err(session_launch_failure)?;
+    Ok(ExternalWorkerSession {
+        resumed_prompt,
+        slot_dir: slot_dir.map(|dir| dir.path().to_path_buf()),
+    })
+}
+
+async fn prepare_external_worker_session(
+    config: &ServeConfig,
+    task_id: i64,
+    profile_id: &str,
+    run: WorkerRunForm,
+) -> std::result::Result<ExternalWorkerSession, runner::RunnerFailure> {
+    prepare_external_slot_session(config, task_id, EXTERNAL_WORKER_SLOT, profile_id, run).await
+}
+
+async fn prepare_external_slot_session(
+    config: &ServeConfig,
+    task_id: i64,
+    slot: ContinuationSlot,
+    profile_id: &str,
+    run: WorkerRunForm,
+) -> std::result::Result<ExternalWorkerSession, runner::RunnerFailure> {
+    let spec = config
+        .external_runner
+        .clone()
+        .ok_or_else(|| session_launch_failure("no [external_runner] is declared"))?;
+    let db_path = config.db_path.clone();
+    let base = session_base(config);
+    let profile_id = profile_id.to_string();
+    let session = tokio::task::spawn_blocking(move || {
+        prepare_external_slot_session_sync(&db_path, &base, &spec, task_id, slot, &profile_id, &run)
+    })
+    .await
+    .map_err(|join| session_launch_failure(format!("session preparation join: {join}")))??;
+    log(&format!(
+        "task #{task_id}: external {} {} (slot {})",
+        if slot == ContinuationSlot::Worker {
+            "worker"
+        } else {
+            "reviewer"
+        },
+        if session.resumed_prompt.is_some() {
+            "resumes its session"
+        } else {
+            "starts fresh"
+        },
+        slot.slot_name(),
+    ));
+    Ok(session)
+}
+
+/// Spec "Session record" > "Runner change": a worker launching on a built-in
+/// runner removes the worker slot's external entry and unlinks its session
+/// file.
+#[cfg(test)]
+fn discard_external_worker_session_sync(
+    db_path: &Path,
+    session_base: &Path,
+    task_id: i64,
+) -> std::result::Result<(), runner::RunnerFailure> {
+    discard_external_slot_session_sync(db_path, session_base, task_id, EXTERNAL_WORKER_SLOT)
+}
+
+/// Spec "Session record" > "Runner change": a run of `slot` launching on a
+/// built-in runner removes that slot's external entry and unlinks its session
+/// file. A slot with no entry is untouched (no filesystem access), so a daemon
+/// that never ran the external runner behaves exactly as before. Other slots'
+/// entries and files are never touched.
+fn discard_external_slot_session_sync(
+    db_path: &Path,
+    session_base: &Path,
+    task_id: i64,
+    slot: ContinuationSlot,
+) -> std::result::Result<(), runner::RunnerFailure> {
+    let mut conn = quorum_core::db::open(db_path).map_err(session_launch_failure)?;
+    let refs = load_task_refs_value(&conn, task_id).map_err(session_launch_failure)?;
+    let has_entry = refs
+        .get(runner_state::EXTERNAL_SESSIONS_REF)
+        .and_then(|sessions| sessions.get(slot.slot_name()))
+        .is_some();
+    if !has_entry {
+        return Ok(());
+    }
+    session_store::open_slot(session_base, task_id, session_store_slot(slot))
+        .and_then(|dir| dir.remove_session_file())
+        .map_err(session_launch_failure)?;
+    let tx = quorum_core::db::begin_immediate(&mut conn).map_err(session_launch_failure)?;
+    edit_task_refs_tx(&tx, task_id, |refs| {
+        runner_state::remove_external_session(refs, slot);
+        true
+    })
+    .map_err(session_launch_failure)?;
+    tx.commit().map_err(session_launch_failure)?;
+    Ok(())
+}
+
+async fn discard_external_worker_session(
+    config: &ServeConfig,
+    task_id: i64,
+) -> std::result::Result<(), runner::RunnerFailure> {
+    discard_external_slot_session(config, task_id, EXTERNAL_WORKER_SLOT).await
+}
+
+async fn discard_external_slot_session(
+    config: &ServeConfig,
+    task_id: i64,
+    slot: ContinuationSlot,
+) -> std::result::Result<(), runner::RunnerFailure> {
+    let db_path = config.db_path.clone();
+    let base = session_base(config);
+    tokio::task::spawn_blocking(move || {
+        discard_external_slot_session_sync(&db_path, &base, task_id, slot)
+    })
+    .await
+    .map_err(|join| session_launch_failure(format!("session discard join: {join}")))?
+}
+
+/// Runner-change rules and resume-or-fresh for a launch of `kind` on `slot`.
+/// External: returns the prepared session. Built-in: discards any external
+/// session of that slot and returns `None`.
+async fn prepare_slot_session(
+    config: &ServeConfig,
+    kind: runner::AgentKind,
+    task_id: i64,
+    slot: ContinuationSlot,
+    profile_id: &str,
+    run: WorkerRunForm,
+) -> std::result::Result<Option<ExternalWorkerSession>, runner::RunnerFailure> {
+    if kind == runner::AgentKind::External {
+        prepare_external_slot_session(config, task_id, slot, profile_id, run)
+            .await
+            .map(Some)
+    } else {
+        discard_external_slot_session(config, task_id, slot)
+            .await
+            .map(|()| None)
+    }
+}
+
+/// [`prepare_slot_session`] for the worker slot.
+async fn prepare_worker_slot_session(
+    config: &ServeConfig,
+    kind: runner::AgentKind,
+    task_id: i64,
+    profile_id: &str,
+    run: WorkerRunForm,
+) -> std::result::Result<Option<ExternalWorkerSession>, runner::RunnerFailure> {
+    prepare_slot_session(config, kind, task_id, EXTERNAL_WORKER_SLOT, profile_id, run).await
+}
+
+/// The full worker role prompt (task notes included) for a fresh external
+/// start, followed by `turn_text` when the fresh run continues a turn.
+async fn fresh_external_worker_prompt(
+    config: &ServeConfig,
+    agent: &str,
+    task_id: i64,
+    turn_text: Option<&str>,
+) -> Result<String> {
+    let db_path = config.db_path.clone();
+    let task = tokio::task::spawn_blocking(move || -> Result<tasks::Task> {
+        let conn = quorum_core::db::open(&db_path)?;
+        tasks::get(&conn, task_id)?
+            .ok_or_else(|| QuorumError::Io(format!("task #{task_id} disappeared")))
+    })
+    .await
+    .map_err(|join| QuorumError::Io(format!("fresh worker prompt join: {join}")))??;
+    let context = load_worker_task_context(&config.db_path, task_id).await?;
+    let mut prompt = reviewer::build_worker_prompt(
+        agent,
+        task.id,
+        &task.title,
+        task.body.as_deref().unwrap_or(&task.title),
+        config.limits.max_task_cost_usd,
+        &risk::risk_flags(task.refs.as_deref().unwrap_or("")),
+        &context,
+    );
+    if let Some(turn_text) = turn_text {
+        prompt.push_str("\n\n");
+        prompt.push_str(turn_text);
+    }
+    Ok(prompt)
+}
+
+/// Spec "Resume or fresh start": an external worker run that ended before
+/// writing any protocol line marks the slot's entry `usable: false`, so the
+/// slot's next run starts fresh. A run that wrote protocol lines, and every
+/// built-in run, leaves the record unchanged. This is applied to every
+/// external worker run, resumed or fresh: a silent fresh run has no
+/// conversation worth resuming either.
+async fn mark_silent_external_worker_session(db_path: &Path, slot: &SlotState) {
+    mark_silent_external_slot_session(db_path, slot, EXTERNAL_WORKER_SLOT).await;
+}
+
+/// [`mark_silent_external_worker_session`] for any slot: only `session_slot`'s
+/// entry is marked.
+async fn mark_silent_external_slot_session(
+    db_path: &Path,
+    slot: &SlotState,
+    session_slot: ContinuationSlot,
+) {
+    if slot.external_saw_protocol_line() != Some(false) {
+        return;
+    }
+    let path = db_path.to_path_buf();
+    let task_id = slot.task_id;
+    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut conn = quorum_core::db::open(&path)?;
+        let tx = quorum_core::db::begin_immediate(&mut conn)?;
+        edit_task_refs_tx(&tx, task_id, |refs| {
+            runner_state::external_session(refs, session_slot).is_some_and(|entry| entry.usable)
+                && runner_state::mark_external_session_unusable(refs, session_slot)
+        })?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await;
+    let name = session_slot.slot_name();
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log(&format!(
+            "task #{task_id}: marking the external {name} session unusable failed: {error}"
+        )),
+        Err(error) => log(&format!(
+            "task #{task_id}: external {name} session marking join failed: {error}"
         )),
     }
 }
@@ -22658,6 +23653,25 @@ async fn checkpoint_grok_max_turn_exhaustion(
     Ok(retry)
 }
 
+/// Metadata-only diagnostic: a delivery or an explicit `react` outranked the
+/// external runner's blocked outcome, whose question is discarded (spec
+/// "Blocked outcome", precedence 1 and 2).
+fn log_ignored_runner_blocked(slot: &SlotState) {
+    if slot.runner_blocked().is_some() {
+        log(&format!(
+            "worker {} blocked outcome on task #{} ignored: a delivery or explicit reaction takes precedence",
+            slot.agent_name, slot.task_id
+        ));
+    }
+}
+
+fn log_runner_blocked_park(slot: &SlotState) {
+    log(&format!(
+        "worker {} blocked outcome parked task #{} as needs-info",
+        slot.agent_name, slot.task_id
+    ));
+}
+
 /// Phase 4b disposition for a dead turn-oriented worker.
 ///
 /// A turn-oriented process exits at turn end, so a successful `quorum submit`
@@ -22672,11 +23686,13 @@ async fn dispose_dead_turn_runner_worker(
     agent: &str,
     reason: &str,
     retry: &PendingTurn,
+    runner_blocked: Option<&tasks::RunnerBlocked>,
 ) -> Result<tasks::DeadTurnRunnerDisposition> {
     let p = db_path.to_path_buf();
     let agent = agent.to_string();
     let retry = retry.clone();
     let reason = reason.to_string();
+    let runner_blocked = runner_blocked.cloned();
     let disposition =
         tokio::task::spawn_blocking(move || -> Result<tasks::DeadTurnRunnerDisposition> {
             let mut conn = quorum_core::db::open(&p)?;
@@ -22689,6 +23705,7 @@ async fn dispose_dead_turn_runner_worker(
                     reason,
                 },
                 &retry,
+                runner_blocked.as_ref(),
                 now_unix(),
             )
         })
@@ -22832,10 +23849,13 @@ async fn renew_active_worker_task_leases(db_path: &Path, workers: &[SlotState]) 
 /// operator-configured limit. Extracted so the production decision is
 /// testable: a regression that lets the watchdog kill a dormant awaiting-
 /// review slot must break the same predicate the tick loop consults.
-/// Reap a genuine idle-zombie worker (Phase 4-idle): fail its assignment and
-/// release the slot. The failure is sweep-aware, so a lease that lapsed while
-/// the worker idled is settled by the committed reap rather than a rejected
-/// second `AgentFailed`.
+/// Reap a worker past its between-turn ceiling (Phase 4-idle): fail its
+/// assignment and release the slot. The failure is sweep-aware, so a lease
+/// that lapsed while the worker idled is settled by the committed reap rather
+/// than a rejected second `AgentFailed`. A plain-idle zombie spends a recovery
+/// attempt; a busy-ceiling reap does not while the task's busy-ceiling wall
+/// stays within `max_task_wall_secs` (see
+/// `tasks::fail_worker_assignment_at_busy_ceiling`).
 async fn reap_idle_zombie_worker(
     config: &ServeConfig,
     wt_mgr: &WorktreeManager,
@@ -22843,6 +23863,7 @@ async fn reap_idle_zombie_worker(
     dead: SlotState,
     idle_secs: u64,
     idle_timeout: u64,
+    kind: IdleReapKind,
 ) {
     // A reaction committed after the last mailbox snapshot is still honored.
     if park_worker_on_reaction(&config.db_path, &dead).await
@@ -22855,18 +23876,48 @@ async fn reap_idle_zombie_worker(
         cleanup_slot(config, wt_mgr, name_pool, dead, None, "parked").await;
         return;
     }
-    log(&format!(
-        "WATCHDOG: worker {} idle {}s on task #{} (limit {}s) — killing zombie",
-        dead.agent_name, idle_secs, dead.task_id, idle_timeout
-    ));
-    fail_worker_assignment_settled(
-        &config.db_path,
+    let (line, reason) = worker_idle_reap_text(
+        kind,
         &dead.agent_name,
         dead.task_id,
-        &format!("worker idle {idle_secs}s between turns (limit {idle_timeout}s) — zombie reaped"),
-    )
-    .await;
-    cleanup_slot(config, wt_mgr, name_pool, dead, None, "idle_reaped").await;
+        idle_secs,
+        idle_timeout,
+        &outstanding_work_description(&dead),
+    );
+    log(&line);
+    match kind {
+        IdleReapKind::Zombie => {
+            fail_worker_assignment_settled(
+                &config.db_path,
+                &dead.agent_name,
+                dead.task_id,
+                &reason,
+            )
+            .await;
+        }
+        IdleReapKind::BusyCeiling => {
+            let charge = WorkerFailureCharge::BusyCeiling {
+                slot_wall_secs: dead.task_started_at.elapsed().as_secs(),
+                max_task_wall_secs: config.limits.max_task_wall_secs,
+            };
+            if let Some(tasks::WorkerFailureOutcome::Applied(transition)) =
+                fail_worker_assignment_with(
+                    &config.db_path,
+                    &dead.agent_name,
+                    dead.task_id,
+                    &reason,
+                    charge,
+                )
+                .await
+            {
+                log(&format!(
+                    "busy-ceiling reap of {} on task #{}: recovery_attempts now {}",
+                    dead.agent_name, dead.task_id, transition.task.recovery_attempts
+                ));
+            }
+        }
+    }
+    cleanup_slot(config, wt_mgr, name_pool, dead, None, kind.end_reason()).await;
 }
 
 /// Phase 4-react: park every live persistent worker whose turn ended on a
@@ -23063,6 +24114,13 @@ async fn idle_reviewer_reap_candidates(
                  exceeded the busy ceiling ({limit}s) — reaping; the fresh-reviewer path \
                  reviews the reworked head",
                 r.agent_name, r.task_id
+            ));
+        } else if between_turn_idle_kind(r) == IdleReapKind::BusyCeiling {
+            log(&format!(
+                "WATCHDOG: reviewer {} exceeded busy ceiling {limit}s on task #{} (outstanding work: {})",
+                r.agent_name,
+                r.task_id,
+                outstanding_work_description(r)
             ));
         } else {
             log(&format!(
@@ -23753,6 +24811,11 @@ fn require_remediation_continuation(
     // its capability is revoked and rework is retained; recovery resumes only
     // after the thread ID is durable. A shutdown before that event therefore
     // fails closed rather than creating a second fresh turn.
+    // An external worker resumes through its slot session, never a provider
+    // continuation; its continuation is the slot name (spec "Session record").
+    if kind == runner::AgentKind::External {
+        return Ok(external_worker_continuation(kind));
+    }
     if kind.turn_mode() == runner::TurnMode::RespawnPerTurn
         && continuation_id.is_none()
         && (!review_only || has_original_worker)
@@ -24169,7 +25232,19 @@ async fn drain_events(
                     // provider-specific durable handoff has completed.
                     slot.continuation_id = Some(thread_id.clone());
                 }
-                runner::AgentEvent::TurnCompleted { usage, cost_usd } => {
+                runner::AgentEvent::TurnCompleted { .. }
+                | runner::AgentEvent::TurnBlocked { .. } => {
+                    // A blocked turn (external runner, read-write runs only)
+                    // ends the turn like a completion: its usage counts and no
+                    // error refeed follows. The process has already exited;
+                    // Phase 4b parks the task from the retained outcome.
+                    let (usage, cost_usd, blocked) = match agent_event {
+                        runner::AgentEvent::TurnCompleted { usage, cost_usd } => {
+                            (usage, cost_usd, false)
+                        }
+                        runner::AgentEvent::TurnBlocked { usage, .. } => (usage, &None, true),
+                        _ => unreachable!("matched a terminal turn event"),
+                    };
                     let turn_tokens =
                         usage.map_or(0, |u| token_limit_total(u, limits.token_limit_basis));
                     let raw_turn_tokens = usage.map_or(0, |u| {
@@ -24188,7 +25263,9 @@ async fn drain_events(
                         slot.cost_usd = *cost;
                     }
                     let turn_cost_usd = cost_usd.map(|c| (c - prev_cost).max(0.0));
-                    let phase = if role == "worker" {
+                    let phase = if blocked {
+                        "working"
+                    } else if role == "worker" {
                         "awaiting-review"
                     } else {
                         "reviewing"
@@ -25344,11 +26421,15 @@ async fn provision_reviewer_reserved(
     )?;
     let reviewer_model = assignment.model.clone();
     let reviewer_effort = assignment.effort.clone();
-    let reviewer_kind = resolve_provider(&reviewer_model)?;
+    let reviewer_kind = resolve_recorded_provider(&assignment.runner, &reviewer_model)?;
     let reviewer_runner = resolve_profile_runner(&assignment.runner)?;
+    let reviewer_slot = reviewer_continuation_slot(role.is_r2());
+    // An external reviewer records its slot name as its continuation (spec
+    // "Session record" > "Journal"); built-in runs keep their recovery identity.
     let reviewer_continuation_id = recovery
         .as_ref()
-        .and_then(|recovery| recovery.continuation_id.clone());
+        .and_then(|recovery| recovery.continuation_id.clone())
+        .or_else(|| external_slot_continuation(reviewer_kind, reviewer_slot));
     if let Some(recovery) = &recovery {
         if recovery.assignment_id != Some(assignment.id)
             || recovery.model != reviewer_model
@@ -26066,14 +27147,51 @@ async fn provision_reviewer_reserved(
             ));
         }
     }
-    let reviewer_env = managed_run_environment(config, &reviewer_name, Some(cap_run_id.as_str()));
+    let mut reviewer_env =
+        managed_run_environment(config, &reviewer_name, Some(cap_run_id.as_str()));
     let reviewer_agent_bin = agent_bin_for_kind(config, reviewer_kind);
     let continuation_id = runner_continuation_id(
         reviewer_kind,
         &session_id,
         reviewer_continuation_id.as_deref(),
     );
-    let spawn_result = if skip_cooling_assignment {
+    // Spec "Session record", "Resume or fresh start", and "Roles": apply the
+    // runner-change rules to this reviewer's own slot and, for an external
+    // run, choose resume (restart recovery of an interrupted review is the
+    // reviewer continuation) or fresh start before any process exists.
+    // Failures are `NonFailover` and settle through the failed-spawn path.
+    let mut launch_prompt: Option<String> = None;
+    let slot_session: std::result::Result<(), runner::RunnerFailure> = if skip_cooling_assignment {
+        Ok(())
+    } else {
+        let run = if recovery.is_some() {
+            WorkerRunForm::ReviewerContinuation(prompt.clone())
+        } else {
+            WorkerRunForm::Other
+        };
+        match prepare_slot_session(
+            config,
+            reviewer_kind,
+            worker.task_id,
+            reviewer_slot,
+            &assignment.profile_id,
+            run,
+        )
+        .await
+        {
+            Ok(Some(session)) => {
+                reviewer_env = session.environment(&reviewer_env);
+                // A fresh start sends the full review prompt.
+                launch_prompt = session.resumed_prompt;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(failure) => Err(failure),
+        }
+    };
+    let spawn_result = if let Err(failure) = slot_session {
+        Err(failure)
+    } else if skip_cooling_assignment {
         // No provider call: the cooling profile is retired as a classified
         // profile-unavailable launch, which hands this exact persisted run to
         // `activate_reviewer_fallback` for the alternate route.
@@ -26085,7 +27203,7 @@ async fn provision_reviewer_reserved(
                 model: &reviewer_model,
                 effort: &reviewer_effort,
                 worktree: &wt_path,
-                prompt: &prompt,
+                prompt: launch_prompt.as_deref().unwrap_or(&prompt),
                 environment: &reviewer_env,
                 mode: runner::LaunchMode::Normal,
                 continuation_id,
@@ -28216,7 +29334,7 @@ async fn spawn_admitted_worker(
         prompt_text.push_str(context);
     }
 
-    let resolved_kind = match resolve_worker_provider(&resolved_model) {
+    let resolved_kind = match resolve_recorded_provider(&assignment.runner, &resolved_model) {
         Ok(kind) => kind,
         Err(error) => {
             refuse_launch!(format!(
@@ -28336,17 +29454,6 @@ async fn spawn_admitted_worker(
             return Ok(false);
         }
     }
-    let launch = runner::LaunchRequest {
-        runner: resolved_runner,
-        model: &resolved_model,
-        effort: &resolved_effort,
-        worktree: &wt_path,
-        prompt: &prompt_text,
-        environment: &worker_env_vars,
-        mode: runner::LaunchMode::Normal,
-        continuation_id,
-        managed: managed_launch(config, runner::AgentMcpRole::Worker),
-    };
     let responsibility_key = worker_responsibility_key(task.id, task.revision);
     let worker_run_id = {
         let p = db_path.clone();
@@ -28378,7 +29485,98 @@ async fn spawn_admitted_worker(
         .await
         .map_err(|error| QuorumError::Io(format!("worker run persistence join: {error}")))??
     };
-    let spawn_result = if skip_cooling_assignment {
+    // Spec "Session record" and "Resume or fresh start": apply the
+    // runner-change rules and, for an external run, choose resume or fresh
+    // start before any process exists. Failures are `NonFailover` launch
+    // failures and settle through the ordinary failed-spawn path below.
+    let mut worker_env_vars = worker_env_vars;
+    // The prompt actually sent when it differs from the slot's pending turn
+    // text (a resumed prompt, or a rebuilt fresh role prompt). The pending
+    // turn keeps its own text so a later retry never nests role prompts.
+    let mut launch_prompt: Option<String> = None;
+    let slot_session: std::result::Result<(), runner::RunnerFailure> = if skip_cooling_assignment {
+        Ok(())
+    } else {
+        let run_form = if resolved_kind == runner::AgentKind::External {
+            let p = db_path.clone();
+            let task_id = task.id;
+            let admission_refs = task.refs.clone();
+            let pending = tokio::task::spawn_blocking(move || -> Result<Option<WorkerRunForm>> {
+                let conn = quorum_core::db::open(&p)?;
+                admission_pending_resume_form(&conn, task_id, admission_refs.as_deref())
+            })
+            .await
+            .map_err(|join| QuorumError::Io(format!("pending resume join: {join}")))
+            .and_then(|result| result);
+            match pending {
+                Ok(Some(form)) => Ok(form),
+                Ok(None) => Ok(retry_turn.as_ref().map_or(WorkerRunForm::Other, |retry| {
+                    WorkerRunForm::ProviderRetry(retry.prompt.clone())
+                })),
+                Err(error) => Err(session_launch_failure(error)),
+            }
+        } else {
+            Ok(WorkerRunForm::Other)
+        };
+        match run_form {
+            Err(failure) => Err(failure),
+            Ok(run_form) => match prepare_worker_slot_session(
+                config,
+                resolved_kind,
+                task.id,
+                &assignment.profile_id,
+                run_form,
+            )
+            .await
+            {
+                Ok(None) => Ok(()),
+                Ok(Some(session)) => {
+                    worker_env_vars = session.environment(&worker_env_vars);
+                    match (session.resumed_prompt, retry_turn.as_ref()) {
+                        (Some(resumed), _) => {
+                            launch_prompt = Some(resumed);
+                            Ok(())
+                        }
+                        // A fresh start sends the full role prompt. A stored
+                        // retry turn holds only its exact turn text, so the
+                        // role prompt is rebuilt around a non-initial one.
+                        (None, Some(retry)) => fresh_external_worker_prompt(
+                            config,
+                            &agent_name,
+                            task.id,
+                            (retry.turn_kind != "initial").then_some(retry.prompt.as_str()),
+                        )
+                        .await
+                        .map(|prompt| launch_prompt = Some(prompt))
+                        .map_err(session_launch_failure),
+                        (None, None) => Ok(()),
+                    }
+                }
+                Err(failure) => Err(failure),
+            },
+        }
+    };
+    let launch = runner::LaunchRequest {
+        runner: resolved_runner,
+        model: &resolved_model,
+        effort: &resolved_effort,
+        worktree: &wt_path,
+        prompt: launch_prompt.as_deref().unwrap_or(&prompt_text),
+        environment: &worker_env_vars,
+        mode: runner::LaunchMode::Normal,
+        continuation_id,
+        managed: managed_launch(config, runner::AgentMcpRole::Worker),
+    };
+    // An external worker records its slot name as its continuation (spec
+    // "Session record" > "Journal"); built-in runs keep their retry identity.
+    let slot_continuation_id = external_worker_continuation(resolved_kind).or_else(|| {
+        retry_turn
+            .as_ref()
+            .and_then(|retry| retry.continuation_id.clone())
+    });
+    let spawn_result = if let Err(failure) = slot_session {
+        Err(failure)
+    } else if skip_cooling_assignment {
         Err(cooling_profile_failure(&assignment.profile_id))
     } else if resolved_kind == runner::AgentKind::Grok && continuation_id.is_none() {
         // Grok publishes its provider session only in terminal `end`; retain
@@ -28436,9 +29634,7 @@ async fn spawn_admitted_worker(
                     pr: continuation_pr,
                     rework_count: continuation_rework_count,
                     provider: Some(resolved_kind.to_string()),
-                    continuation_id: retry_turn
-                        .as_ref()
-                        .and_then(|retry| retry.continuation_id.clone()),
+                    continuation_id: slot_continuation_id.clone(),
                     local_branch: Some(branch.clone()),
                 };
                 tokio::task::spawn_blocking(move || -> Result<()> {
@@ -28493,9 +29689,7 @@ async fn spawn_admitted_worker(
                 cap_run_id: Some(cap_run_id),
                 r2_origin: false,
                 reviewed_head_sha: None,
-                continuation_id: retry_turn
-                    .as_ref()
-                    .and_then(|retry| retry.continuation_id.clone()),
+                continuation_id: slot_continuation_id,
                 pending_prompt: prompt_text,
                 pending_turn_kind: retry_turn
                     .as_ref()
@@ -28548,9 +29742,7 @@ async fn spawn_admitted_worker(
                 cap_run_id: Some(cap_run_id),
                 r2_origin: false,
                 reviewed_head_sha: None,
-                continuation_id: retry_turn
-                    .as_ref()
-                    .and_then(|retry| retry.continuation_id.clone()),
+                continuation_id: slot_continuation_id,
                 pending_prompt: prompt_text,
                 pending_turn_kind: retry_turn
                     .as_ref()
@@ -29905,39 +31097,42 @@ async fn activate_reviewer_fallback(
         fallback::FallbackInstallOutcome::Installed(intent) => intent,
     };
 
-    let alternate_kind =
-        match resolve_managed_provider(&intent.pending_turn.model, "reviewer fallback") {
-            Ok(kind) if kind.to_string() == intent.pending_turn.provider => kind,
-            Ok(kind) => {
-                let error = format!(
-                    "fallback intent provider '{}' does not match model '{}' resolved as '{kind}'",
-                    intent.pending_turn.provider, intent.pending_turn.model
-                );
-                return settle_failed_reviewer_fallback(
-                    config,
-                    slot,
-                    &intent.capability_run_id,
-                    &session_id,
-                    &intent.worktree,
-                    &intent.pending_turn.provider,
-                    &error,
-                )
-                .await;
-            }
-            Err(error) => {
-                let reason = format!("reviewer fallback route is not executable: {error}");
-                return settle_failed_reviewer_fallback(
-                    config,
-                    slot,
-                    &intent.capability_run_id,
-                    &session_id,
-                    &intent.worktree,
-                    &intent.pending_turn.provider,
-                    &reason,
-                )
-                .await;
-            }
-        };
+    let alternate_kind = match resolve_recorded_managed_provider(
+        &intent.pending_turn.provider,
+        &intent.pending_turn.model,
+        "reviewer fallback",
+    ) {
+        Ok(kind) if kind.to_string() == intent.pending_turn.provider => kind,
+        Ok(kind) => {
+            let error = format!(
+                "fallback intent provider '{}' does not match model '{}' resolved as '{kind}'",
+                intent.pending_turn.provider, intent.pending_turn.model
+            );
+            return settle_failed_reviewer_fallback(
+                config,
+                slot,
+                &intent.capability_run_id,
+                &session_id,
+                &intent.worktree,
+                &intent.pending_turn.provider,
+                &error,
+            )
+            .await;
+        }
+        Err(error) => {
+            let reason = format!("reviewer fallback route is not executable: {error}");
+            return settle_failed_reviewer_fallback(
+                config,
+                slot,
+                &intent.capability_run_id,
+                &session_id,
+                &intent.worktree,
+                &intent.pending_turn.provider,
+                &reason,
+            )
+            .await;
+        }
+    };
     // The selected alternate may itself be cooling down. Retire it as a
     // classified profile-unavailable launch without contacting the provider;
     // each skip adds one durable profile exclusion, so this walk is bounded by
@@ -29980,6 +31175,30 @@ async fn activate_reviewer_fallback(
             profile_cooldown,
         ))
         .await;
+    }
+    // Spec "Session record" > "Runner change": a reviewer failing over onto a
+    // built-in runner drops its own slot's external session first. The
+    // external runner is never a fallback alternate (`routed_provider_executable`).
+    if alternate_kind != runner::AgentKind::External {
+        if let Err(error) = discard_external_slot_session(
+            config,
+            slot.task_id,
+            reviewer_continuation_slot(slot.r2_origin),
+        )
+        .await
+        {
+            let reason = format!("reviewer fallback launch failed: {error}");
+            return settle_failed_reviewer_fallback(
+                config,
+                slot,
+                &intent.capability_run_id,
+                &session_id,
+                &intent.worktree,
+                &intent.pending_turn.provider,
+                &reason,
+            )
+            .await;
+        }
     }
     let environment = managed_run_environment(
         config,
@@ -30295,6 +31514,7 @@ async fn settle_failed_worker_fallback(
             reason,
         },
         pending_turn,
+        None,
         now_unix(),
     )?;
     drop(conn);
@@ -30600,6 +31820,7 @@ async fn activate_worker_fallback_with(
                 &slot.agent_name,
                 &block,
                 &pending_turn,
+                None,
                 now_unix(),
             )?;
             return Ok(WorkerFallbackActivation::Settled);
@@ -30615,7 +31836,10 @@ async fn activate_worker_fallback_with(
         continuation_id: None,
         requested: intent.pending_turn.requested,
     };
-    let alternate_kind = match resolve_worker_provider(&intent.pending_turn.model) {
+    let alternate_kind = match resolve_recorded_provider(
+        &intent.pending_turn.provider,
+        &intent.pending_turn.model,
+    ) {
         Ok(kind) if kind.to_string() == intent.pending_turn.provider => kind,
         Ok(kind) => {
             let reason = format!(
@@ -30702,6 +31926,23 @@ async fn activate_worker_fallback_with(
             false,
         ))
         .await;
+    }
+    // Spec "Session record" > "Runner change": a worker failing over onto a
+    // built-in runner drops the slot's external session first. The external
+    // runner is never a fallback alternate (`routed_provider_executable`).
+    if alternate_kind != runner::AgentKind::External {
+        if let Err(error) = discard_external_worker_session(config, slot.task_id).await {
+            return settle_failed_worker_fallback(
+                config,
+                slot,
+                intent.agent_run_id,
+                &intent.capability_run_id,
+                &alternate_pending,
+                format!("fallback launch failed: {error}"),
+                "fallback_launch_failed",
+            )
+            .await;
+        }
     }
     let environment = managed_run_environment(
         config,
@@ -30884,7 +32125,11 @@ async fn resume_pending_fallbacks(
         let intent = recovery.intent;
         let entry = recovery.entry;
         let agent_name = recovery.agent;
-        let kind = resolve_managed_provider(&intent.pending_turn.model, "fallback recovery")?;
+        let kind = resolve_recorded_managed_provider(
+            &intent.pending_turn.provider,
+            &intent.pending_turn.model,
+            "fallback recovery",
+        )?;
         if kind.to_string() != intent.pending_turn.provider {
             return Err(QuorumError::Io(format!(
                 "fallback recovery provider '{}' does not match model '{}'",
@@ -31553,6 +32798,9 @@ async fn cleanup_slot_inner(
     end_reason: &str,
     terminal_action: Option<TerminalUsageAction>,
 ) {
+    // Every other end of a worker run (watchdog kill, refused feed, drain)
+    // passes here while its process is still observable.
+    mark_silent_external_worker_session(&config.db_path, &state).await;
     let mut usage = managed_usage_record(&state, "worker");
     log(&format!(
         "tearing down worker {} (task #{}{})",
@@ -31636,12 +32884,60 @@ async fn fail_worker_assignment(
     task_id: i64,
     reason: &str,
 ) -> Option<tasks::WorkerFailureOutcome> {
+    fail_worker_assignment_with(
+        db_path,
+        agent,
+        task_id,
+        reason,
+        WorkerFailureCharge::Charged,
+    )
+    .await
+}
+
+/// How a worker failure is charged against the task's recovery budget.
+#[derive(Clone, Copy, Debug)]
+enum WorkerFailureCharge {
+    Charged,
+    /// Busy-ceiling reap: waived while within the task's wall ceiling.
+    BusyCeiling {
+        slot_wall_secs: u64,
+        max_task_wall_secs: Option<u64>,
+    },
+}
+
+async fn fail_worker_assignment_with(
+    db_path: &Path,
+    agent: &str,
+    task_id: i64,
+    reason: &str,
+    charge: WorkerFailureCharge,
+) -> Option<tasks::WorkerFailureOutcome> {
     let p = db_path.to_path_buf();
     let actor = agent.to_string();
     let failure_reason = reason.to_string();
     let result = tokio::task::spawn_blocking(move || {
         let mut conn = quorum_core::db::open(&p)?;
-        tasks::fail_worker_assignment(&mut conn, &actor, task_id, &failure_reason, now_unix())
+        match charge {
+            WorkerFailureCharge::Charged => tasks::fail_worker_assignment(
+                &mut conn,
+                &actor,
+                task_id,
+                &failure_reason,
+                now_unix(),
+            ),
+            WorkerFailureCharge::BusyCeiling {
+                slot_wall_secs,
+                max_task_wall_secs,
+            } => tasks::fail_worker_assignment_at_busy_ceiling(
+                &mut conn,
+                &actor,
+                task_id,
+                &failure_reason,
+                slot_wall_secs,
+                max_task_wall_secs,
+                now_unix(),
+            ),
+        }
     })
     .await;
     let event_debug = format!(
@@ -32065,6 +33361,14 @@ async fn teardown_reviewer_with_terminal_action(
     end_reason: &str,
     terminal_action: Option<TerminalUsageAction>,
 ) -> Option<serde_json::Value> {
+    // Every end of a reviewer run passes here while its process is still
+    // observable: a silent external run leaves its slot no resumable session.
+    mark_silent_external_slot_session(
+        &config.db_path,
+        &state,
+        reviewer_continuation_slot(state.r2_origin),
+    )
+    .await;
     let mut usage = managed_usage_record(&state, "reviewer");
     log(&format!("tearing down reviewer {}", state.agent_name));
 
@@ -32903,6 +34207,8 @@ async fn spawn_remediation_worker(
     // Acquire the remediation lease BEFORE any other write that could invoke
     // sweep. Without this, an intervening sweep_on_write sees a rework task
     // with no active claim and reaps it to open (#199).
+    // The claim consumes `pending_resume` and returns its pre-removal refs.
+    let remediation_admission_refs: Option<String>;
     {
         match claim_remediation_for_worker(
             db_path.clone(),
@@ -32912,7 +34218,7 @@ async fn spawn_remediation_worker(
         )
         .await
         {
-            Ok(Some(_)) => {}
+            Ok(Some(claimed)) => remediation_admission_refs = claimed.refs,
             Ok(None) => {
                 log(&format!(
                     "remediation: claim lost for task #{task_id} — task no longer eligible"
@@ -33365,7 +34671,7 @@ async fn spawn_remediation_worker(
             None => {
                 let assignment =
                     fresh_assignment.expect("workerless remediation has a fresh assignment");
-                resolve_worker_provider(&assignment.model).and_then(|kind| {
+                resolve_recorded_provider(&assignment.runner, &assignment.model).and_then(|kind| {
                     let runner = resolve_profile_runner(&assignment.runner)?;
                     Ok((
                         assignment.model.clone(),
@@ -33570,6 +34876,68 @@ async fn spawn_remediation_worker(
         }
     };
 
+    // Spec "Session record" and "Resume or fresh start" for the remediation
+    // turn; a failure settles through the failed-spawn path below.
+    let mut remediation_env = remediation_env;
+    let mut launch_prompt: Option<String> = None;
+    let remediation_session: std::result::Result<(), runner::RunnerFailure> = {
+        let run_form = if remediation_kind == runner::AgentKind::External {
+            let p = db_path.clone();
+            let refs = remediation_admission_refs.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<WorkerRunForm>> {
+                let conn = quorum_core::db::open(&p)?;
+                admission_pending_resume_form(&conn, task_id, refs.as_deref())
+            })
+            .await
+            .map_err(|join| QuorumError::Io(format!("pending resume join: {join}")))
+            .and_then(|result| result)
+            .map(|pending| {
+                pending.unwrap_or_else(|| WorkerRunForm::ReviewRemediation(prompt.clone()))
+            })
+            .map_err(session_launch_failure)
+        } else {
+            Ok(WorkerRunForm::Other)
+        };
+        let profile_id = worker_assignment
+            .as_ref()
+            .map(|assignment| assignment.profile_id.clone())
+            .unwrap_or_default();
+        match run_form {
+            Err(failure) => Err(failure),
+            Ok(run_form) => {
+                match prepare_worker_slot_session(
+                    config,
+                    remediation_kind,
+                    task_id,
+                    &profile_id,
+                    run_form,
+                )
+                .await
+                {
+                    Ok(None) => Ok(()),
+                    Ok(Some(session)) => {
+                        remediation_env = session.environment(&remediation_env);
+                        match session.resumed_prompt {
+                            Some(resumed) => {
+                                launch_prompt = Some(resumed);
+                                Ok(())
+                            }
+                            None => fresh_external_worker_prompt(
+                                config,
+                                &agent_name,
+                                task_id,
+                                Some(&prompt),
+                            )
+                            .await
+                            .map(|fresh| launch_prompt = Some(fresh))
+                            .map_err(session_launch_failure),
+                        }
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
+        }
+    };
     let launch_continuation_id =
         runner_continuation_id(remediation_kind, &session_id, continuation_id.as_deref());
     let fresh_grok_handoff =
@@ -33579,13 +34947,15 @@ async fn spawn_remediation_worker(
         model: &remediation_model,
         effort: &remediation_effort,
         worktree: &wt_path,
-        prompt: &prompt,
+        prompt: launch_prompt.as_deref().unwrap_or(&prompt),
         environment: &remediation_env,
         mode: runner::LaunchMode::Normal,
         continuation_id: launch_continuation_id,
         managed: managed_launch(config, runner::AgentMcpRole::Worker),
     };
-    let spawn_result = if fresh_grok_handoff {
+    let spawn_result = if let Err(failure) = remediation_session {
+        Err(failure)
+    } else if fresh_grok_handoff {
         // A workerless review-only task begins its first managed Grok turn in
         // lifecycle rework, but it has no provider session to resume. Retain
         // the exact fresh-worker request so Grok's terminal-only session ID
@@ -34686,7 +36056,8 @@ mod tests {
         let done = task_with("done");
         let cancelled = task_with("cancelled");
         drop(conn);
-        let config = pre_review_checks_config(db_path.clone(), root.path().to_path_buf());
+        let mut config = pre_review_checks_config(db_path.clone(), root.path().to_path_buf());
+        config.session_base = root.path().join("sessions");
         let base = session_base(&config);
         assert_eq!(base, root.path().join("sessions"));
 
@@ -34728,6 +36099,7 @@ mod tests {
                     .collect(),
             },
             worktree_base: repo_dir.clone(),
+            session_base: repo_dir.with_file_name("sessions"),
             repo_dir,
             names_file: None,
             agent_bin: None,
@@ -34763,6 +36135,7 @@ mod tests {
             max_active_graphs: 2,
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
+            external_runner: None,
         }
     }
 
@@ -37800,6 +39173,355 @@ mod tests {
         assert_eq!(intent.checks, vec!["container (absent)".to_string()]);
     }
 
+    /// Counts `fetch_failed_job_digest` calls; returns a fixed digest or a
+    /// rate-limit failure.
+    struct DigestCountingExecutor {
+        fail: bool,
+        fetched: std::sync::Mutex<Vec<(i64, String, String)>>,
+    }
+
+    impl DigestCountingExecutor {
+        fn new(fail: bool) -> Arc<Self> {
+            Arc::new(Self {
+                fail,
+                fetched: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.fetched.lock().unwrap().len()
+        }
+    }
+
+    impl merge::MergeExecutor for DigestCountingExecutor {
+        fn merge(
+            &self,
+            _pr: i64,
+            _repo_dir: &Path,
+            _ctx: &merge::MergeContext,
+        ) -> merge::MergeResult {
+            merge::MergeResult {
+                success: true,
+                message: String::new(),
+                failure_kind: None,
+            }
+        }
+
+        fn fetch_failed_job_digest(
+            &self,
+            pr: i64,
+            _repo_dir: &Path,
+            head_sha: &str,
+            job_name: &str,
+        ) -> std::result::Result<merge::FailedJobDigest, merge::CiDigestFetchError> {
+            self.fetched
+                .lock()
+                .unwrap()
+                .push((pr, head_sha.to_string(), job_name.to_string()));
+            if self.fail {
+                return Err(merge::CiDigestFetchError::RateLimited);
+            }
+            let log =
+                "test tests::boom ... FAILED\n##[error]Process completed with exit code 101.\n";
+            Ok(merge::FailedJobDigest {
+                run_id: 4242,
+                job_id: 9191,
+                digest: quorum_core::ci_digest::digest_job_log(log.as_bytes()).unwrap(),
+            })
+        }
+    }
+
+    fn digest_test_config(
+        db_path: &Path,
+        dir: &Path,
+        executor: Arc<DigestCountingExecutor>,
+    ) -> ServeConfig {
+        let mut config = pre_review_ci_test_config(db_path.to_path_buf(), dir.to_path_buf());
+        config.merge_executor = executor;
+        config
+    }
+
+    async fn run_pre_review_checks_failure(
+        config: &ServeConfig,
+        task_id: i64,
+        pr: i64,
+        head: &str,
+        failing_checks: &[String],
+    ) {
+        handle_pre_review_checks_failure(
+            config,
+            &WorktreeManager::new(),
+            &mut Pool::new_generated(),
+            &mut Vec::new(),
+            &mut LifetimeRoster::new(),
+            &mut ProfileCooldown::new(),
+            task_id,
+            pr,
+            head,
+            failing_checks,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn pre_review_ci_base_feedback(pr: i64, names: &str) -> String {
+        format!(
+            "CI checks failed before review for PR #{pr}: {names}\n\n\
+             Fix the failing checks, commit, and submit the existing PR again without pushing."
+        )
+    }
+
+    #[tokio::test]
+    async fn pre_review_ci_failure_feedback_appends_digest_fetched_once_per_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ci-digest-feedback.db");
+        let pr = 1015;
+        let task_id = seed_in_review_conflict_task(&db_path, pr, Some(CONFLICT_HEAD));
+        let executor = DigestCountingExecutor::new(false);
+        let config = digest_test_config(&db_path, dir.path(), executor.clone());
+        let checks: Vec<String> = vec![
+            "test".into(),
+            "lint (FAILURE)".into(),
+            "container (absent)".into(),
+        ];
+        run_pre_review_checks_failure(&config, task_id, pr, CONFLICT_HEAD, &checks).await;
+
+        assert_eq!(
+            *executor.fetched.lock().unwrap(),
+            vec![
+                (pr, CONFLICT_HEAD.to_string(), "test".to_string()),
+                (pr, CONFLICT_HEAD.to_string(), "lint".to_string()),
+            ],
+            "only failed (not absent) jobs are fetched, by check-run name"
+        );
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.status, "rework");
+        assert_eq!(task.rework_round, 1);
+        let intent = tasks::ci_remediation_intent(task.refs.as_deref())
+            .unwrap()
+            .expect("durable remediation intent");
+        assert_eq!(intent.head_sha, CONFLICT_HEAD);
+        assert_eq!(intent.checks, checks);
+        let base = pre_review_ci_base_feedback(pr, "test, lint (FAILURE), container (absent)");
+        assert!(
+            intent.feedback.starts_with(&base),
+            "today's feedback text leads: {}",
+            intent.feedback
+        );
+        for expected in [
+            "CI job failure digest\njob: test\nrun id: 4242\njob id: 9191",
+            "CI job failure digest\njob: lint\nrun id: 4242\njob id: 9191",
+            "tests::boom",
+        ] {
+            assert!(
+                intent.feedback.contains(expected),
+                "missing {expected:?}: {}",
+                intent.feedback
+            );
+        }
+        assert!(!intent.feedback.contains("couldn't be fetched"));
+        assert!(!intent.feedback.contains("job: container"));
+
+        // Repeated handling of the same (PR, head, job) is served from cache.
+        for _ in 0..3 {
+            let lines =
+                failed_job_digest_feedback(&config, task_id, pr, CONFLICT_HEAD, &checks).await;
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].contains("job: test"));
+        }
+        assert_eq!(executor.calls(), 2, "cached keys are never refetched");
+
+        // A new head is a new key.
+        let new_head = "1111111111111111111111111111111111111111";
+        failed_job_digest_feedback(&config, task_id, pr, new_head, &checks).await;
+        assert_eq!(executor.calls(), 4);
+        assert_eq!(
+            executor.fetched.lock().unwrap()[2],
+            (pr, new_head.to_string(), "test".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn review_only_pre_review_ci_park_feedback_carries_job_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ci-digest-review-only.db");
+        let now = now_unix();
+        let pr = 1019;
+        let task_id = {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            let task_id = tasks::create(
+                &mut conn,
+                "owner",
+                "review-only",
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(pr),
+                now,
+            )
+            .unwrap();
+            tasks::update_refs_daemon(
+                &mut conn,
+                task_id,
+                &format!(
+                    r#"{{"pr":{pr},"cx_est":3,"cx_size":"M","cx_ready":true,
+                        "cx_not_ready_reason":null,"cx_by":"test:v2"}}"#
+                ),
+                now,
+            )
+            .unwrap();
+            task_id
+        };
+        let executor = DigestCountingExecutor::new(false);
+        let config = digest_test_config(&db_path, dir.path(), executor.clone());
+        run_pre_review_checks_failure(&config, task_id, pr, CONFLICT_HEAD, &["test".into()]).await;
+
+        assert_eq!(executor.calls(), 1);
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let parked = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(parked.status, "failed");
+        let refs: serde_json::Value =
+            serde_json::from_str(parked.refs.as_deref().unwrap()).unwrap();
+        assert_eq!(refs[tasks::PARKED_REF], true);
+        let reason = refs[tasks::PARKED_REASON_REF].as_str().unwrap();
+        assert!(reason.starts_with(&pre_review_ci_base_feedback(pr, "test")));
+        assert!(
+            reason.contains("CI job failure digest\njob: test\nrun id: 4242\njob id: 9191"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_review_ci_digest_fetch_failure_falls_back_and_still_enters_rework() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ci-digest-fetch-failure.db");
+        let pr = 1016;
+        let task_id = seed_in_review_conflict_task(&db_path, pr, Some(CONFLICT_HEAD));
+        let executor = DigestCountingExecutor::new(true);
+        let config = digest_test_config(&db_path, dir.path(), executor.clone());
+        let checks: Vec<String> = vec!["test".into()];
+        run_pre_review_checks_failure(&config, task_id, pr, CONFLICT_HEAD, &checks).await;
+
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(
+            task.status, "rework",
+            "remediation proceeds without a digest"
+        );
+        assert_eq!(task.rework_round, 1);
+        let intent = tasks::ci_remediation_intent(task.refs.as_deref())
+            .unwrap()
+            .expect("durable remediation intent");
+        assert_eq!(
+            intent.feedback,
+            format!(
+                "{}\n\nThe failure digest for CI job `test` couldn't be fetched.",
+                pre_review_ci_base_feedback(pr, "test")
+            ),
+            "fallback carries no error internals"
+        );
+        assert_eq!(executor.calls(), 1);
+
+        // The failure is cached too: no refetch on later handling.
+        let lines = failed_job_digest_feedback(&config, task_id, pr, CONFLICT_HEAD, &checks).await;
+        assert_eq!(
+            lines,
+            vec!["The failure digest for CI job `test` couldn't be fetched.".to_string()]
+        );
+        assert_eq!(executor.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn all_absent_pre_review_checks_fetch_no_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ci-digest-all-absent.db");
+        let pr = 1017;
+        let task_id = seed_in_review_conflict_task(&db_path, pr, Some(CONFLICT_HEAD));
+        let executor = DigestCountingExecutor::new(false);
+        let config = digest_test_config(&db_path, dir.path(), executor.clone());
+        let checks: Vec<String> = vec!["container (absent)".into(), "shell-tests (absent)".into()];
+        run_pre_review_checks_failure(&config, task_id, pr, CONFLICT_HEAD, &checks).await;
+
+        assert_eq!(executor.calls(), 0, "absent jobs have no log to fetch");
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.status, "rework");
+        let intent = tasks::ci_remediation_intent(task.refs.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            intent.feedback,
+            pre_review_ci_base_feedback(pr, "container (absent), shell-tests (absent)")
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_review_ci_digest_feedback_is_bounded_in_job_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ci-digest-bounded.db");
+        let executor = DigestCountingExecutor::new(false);
+        let config = digest_test_config(&db_path, dir.path(), executor.clone());
+        let checks: Vec<String> = (0..CI_DIGEST_FEEDBACK_MAX_JOBS + 2)
+            .map(|i| format!("job-{i}"))
+            .collect();
+        let lines = failed_job_digest_feedback(&config, 1, 1018, CONFLICT_HEAD, &checks).await;
+        assert_eq!(executor.calls(), CI_DIGEST_FEEDBACK_MAX_JOBS);
+        assert_eq!(lines.len(), CI_DIGEST_FEEDBACK_MAX_JOBS + 1);
+        assert_eq!(
+            lines.last().unwrap(),
+            "Failure digests for 2 more failed CI job(s) were not included."
+        );
+        let total: usize = lines.iter().map(String::len).sum();
+        assert!(
+            total <= CI_DIGEST_FEEDBACK_MAX_JOBS * quorum_core::ci_digest::DIGEST_MAX_BYTES + 128,
+            "combined digest text is bounded: {total}"
+        );
+    }
+
+    #[test]
+    fn ci_digest_cache_evicts_oldest_beyond_entry_cap() {
+        let mut cache = CiDigestCache::default();
+        let key = |i: usize| {
+            (
+                PathBuf::from("/db"),
+                1,
+                format!("head-{i}"),
+                "job".to_string(),
+            )
+        };
+        for i in 0..CI_DIGEST_CACHE_MAX_ENTRIES + 5 {
+            cache.insert(key(i), Some(format!("digest-{i}")));
+        }
+        assert_eq!(cache.entries.len(), CI_DIGEST_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.order.len(), CI_DIGEST_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.get(&key(0)), None, "oldest entry evicted");
+        assert_eq!(
+            cache.get(&key(CI_DIGEST_CACHE_MAX_ENTRIES + 4)),
+            Some(Some(format!("digest-{}", CI_DIGEST_CACHE_MAX_ENTRIES + 4)))
+        );
+        // Re-inserting a live key neither duplicates nor overwrites it.
+        let last = key(CI_DIGEST_CACHE_MAX_ENTRIES + 4);
+        cache.insert(last.clone(), None);
+        assert_eq!(cache.order.len(), CI_DIGEST_CACHE_MAX_ENTRIES);
+        assert!(cache.get(&last).unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_check_job_name_maps_gate_labels_to_check_runs() {
+        assert_eq!(failed_check_job_name("container (absent)"), None);
+        assert_eq!(failed_check_job_name("test"), Some("test"));
+        assert_eq!(failed_check_job_name("fmt (SKIPPED)"), Some("fmt"));
+        assert_eq!(failed_check_job_name("e2e (TIMED_OUT)"), Some("e2e"));
+        assert_eq!(
+            failed_check_job_name("test (ubuntu-latest)"),
+            Some("test (ubuntu-latest)"),
+            "matrix rollup names keep their suffix"
+        );
+    }
+
     #[tokio::test]
     async fn ineligible_ci_remediation_claim_loss_is_consumed_once_across_reconciler_ticks() {
         let dir = tempfile::tempdir().unwrap();
@@ -38758,6 +40480,7 @@ mod tests {
             },
             repo_dir: root.to_path_buf(),
             worktree_base: root.to_path_buf(),
+            session_base: root.with_file_name("sessions"),
             names_file: None,
             agent_bin: Some(runner_program.to_string_lossy().into_owned()),
             merge_executor,
@@ -38792,6 +40515,7 @@ mod tests {
             max_active_graphs: 2,
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
+            external_runner: None,
         }
     }
 
@@ -39688,6 +41412,7 @@ mod tests {
                         claude_allowed_tools: "",
                         codex_sandbox: "danger-full-access",
                         grok: Default::default(),
+                        external: None,
                     },
                 )
                 .await
@@ -43421,6 +45146,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -44746,13 +46472,14 @@ mod tests {
 
         let mut child = tokio::process::Command::new("sh")
             .args(["-c", "sleep 2"])
+            .process_group(0)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let proc = runner::RunnerProc::Claude(agent::AgentProc::from_parts(
+        let proc = runner::RunnerProc::Claude(agent::AgentProc::from_parts_in_own_group(
             child,
             stdin,
             BufReader::new(stdout),
@@ -44790,19 +46517,20 @@ mod tests {
         body.push('\n');
         std::fs::write(&path, body).unwrap();
         let script = format!("cat '{}'; {then}", path.display());
+        // Own process group so `kill_and_reap` ends the `then` tail instead of
+        // waiting it out.
         let mut child = tokio::process::Command::new("sh")
             .args(["-c", &script])
+            .process_group(0)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        slot_with_process(runner::RunnerProc::Claude(agent::AgentProc::from_parts(
-            child,
-            stdin,
-            BufReader::new(stdout),
-        )))
+        slot_with_process(runner::RunnerProc::Claude(
+            agent::AgentProc::from_parts_in_own_group(child, stdin, BufReader::new(stdout)),
+        ))
     }
 
     fn fixture_prefix_through(fixture: &str, kind: &str, subtype: Option<&str>) -> Vec<String> {
@@ -45339,6 +47067,68 @@ mod tests {
         idle.kill_and_reap().await;
     }
 
+    /// Incident #476: the busy ceiling and the plain idle ceiling are distinct
+    /// reap reasons with distinct end reasons and wording.
+    #[tokio::test]
+    async fn idle_reap_classification_distinguishes_busy_ceiling_from_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let started =
+            fixture_prefix_through(CLAUDE_BETWEEN_TURNS_FIXTURE, "system", Some("task_started"));
+        let mut lines: Vec<&str> = started.iter().map(String::as_str).collect();
+        lines.push(r#"{"type":"result","result":"started"}"#);
+        let mut busy = claude_replay_slot(dir.path(), &lines, "sleep 5");
+        run_turn_then_observe_between_turns(&mut busy, dir.path()).await;
+        assert_eq!(between_turn_idle_kind(&busy), IdleReapKind::BusyCeiling);
+        assert_eq!(IdleReapKind::BusyCeiling.end_reason(), "busy_ceiling");
+        let outstanding = outstanding_work_description(&busy);
+        assert_eq!(outstanding, "background Bash: sleep 10 && echo bg-done2");
+        let (line, reason) = worker_idle_reap_text(
+            IdleReapKind::BusyCeiling,
+            "Cleat",
+            476,
+            3601,
+            3600,
+            &outstanding,
+        );
+        assert_eq!(
+            line,
+            "WATCHDOG: worker Cleat exceeded busy ceiling 3600s on task #476 \
+             (outstanding work: background Bash: sleep 10 && echo bg-done2)"
+        );
+        assert!(reason.starts_with(BUSY_CEILING_CAUSE_MARKER), "{reason}");
+        assert!(
+            reason.contains("3601s after its last daemon-fed turn"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Bash: sleep 10 && echo bg-done2"),
+            "{reason}"
+        );
+        assert!(
+            !line.contains("zombie") && !reason.contains("zombie"),
+            "{reason}"
+        );
+        busy.kill_and_reap().await;
+
+        let idle = make_dummy_slot_async().await;
+        assert_eq!(between_turn_idle_kind(&idle), IdleReapKind::Zombie);
+        assert_eq!(IdleReapKind::Zombie.end_reason(), "idle_reaped");
+        let (line, reason) = worker_idle_reap_text(
+            IdleReapKind::Zombie,
+            "Cleat",
+            476,
+            901,
+            900,
+            &outstanding_work_description(&idle),
+        );
+        assert!(line.ends_with("— killing zombie"), "{line}");
+        assert_eq!(
+            reason,
+            "worker idle 901s between turns (limit 900s) — zombie reaped"
+        );
+        idle.kill_and_reap().await;
+    }
+
     /// boostmyagents #841: the fed turn ends with a background task running;
     /// it finishes more than `max_idle_secs` later. The worker must get the
     /// full idle window to react to the completion, not be reaped at once.
@@ -45584,6 +47374,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -45699,6 +47490,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -45960,6 +47752,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -46521,6 +48314,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -47583,6 +49377,7 @@ printf '%s\n' '{"type":"end","stopReason":"EndTurn","sessionId":"grok-session-te
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -49714,6 +51509,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -49966,6 +51762,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Spool",
             "process exited",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -50123,6 +51920,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                     .map(|level| (level.to_string(), pool.clone()))
                     .collect(),
             },
+            session_base: repo_dir.with_file_name("sessions"),
             repo_dir: repo_dir.clone(),
             worktree_base: repo_dir,
             names_file: None,
@@ -50163,6 +51961,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             max_active_graphs: 2,
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
+            external_runner: None,
         }
     }
 
@@ -50777,6 +52576,74 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 .contains("refusing provider migration"),
             "a runner must never continue through a different provider adapter"
         );
+    }
+
+    /// The routed collector's primary binary comes from the profile's runner,
+    /// not its model: a model string is not a runner name, and resolving it
+    /// as one silently dropped the configured binary (falling back to PATH).
+    #[cfg(unix)]
+    #[test]
+    fn routed_collector_request_uses_the_profile_runner_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = launch_test_repo(dir.path());
+        let (runner, _) = retry_test_claude_runner(dir.path());
+        let config = claude_only_retry_test_config(dir.path(), &repo, &runner);
+        let task_id = seed_retry_test_task(&config, "in-review", serde_json::json!(null));
+
+        let request = routed_collector_request(&config, 77, task_id, None, 0).unwrap();
+
+        let expected = config.agent_bin.clone();
+        assert!(expected.is_some());
+        assert_eq!(request.agent_bin, expected);
+        assert_eq!(request.collector_runner, "claude");
+        let routing = request.routing.as_ref().unwrap();
+        assert_eq!(
+            routing.agent_bins.get("c-claude").cloned().flatten(),
+            expected
+        );
+    }
+
+    #[test]
+    fn external_runner_kind_comes_from_durable_record_not_model() {
+        // "gpt-5" maps to Codex through for_model; an external record must
+        // resolve External regardless.
+        assert_eq!(
+            resolve_recorded_provider("external", "gpt-5").unwrap(),
+            runner::AgentKind::External
+        );
+        assert_eq!(
+            resolve_recorded_managed_provider("external", "gpt-5", "reviewer recovery").unwrap(),
+            runner::AgentKind::External
+        );
+        assert_eq!(
+            resolve_original_remediation_provider(Some("external"), "gpt-5").unwrap(),
+            runner::AgentKind::External
+        );
+        // Built-in records keep the model-derived kind and its mismatch check.
+        assert_eq!(
+            resolve_recorded_provider("codex", "gpt-5").unwrap(),
+            runner::AgentKind::Codex
+        );
+        assert_eq!(
+            resolve_recorded_provider("claude", "gpt-5").unwrap(),
+            runner::AgentKind::Codex
+        );
+        assert!(resolve_recorded_provider("claude", "unknown-model").is_err());
+        assert!(resolve_original_remediation_provider(Some("claude"), "gpt-5").is_err());
+        assert!(
+            resolve_recorded_managed_provider("grok", "grok-4.5", "reviewer recovery").is_err()
+        );
+
+        let mut slot = make_dummy_slot();
+        slot.proc =
+            SlotProcess::dormant(runner::AgentKind::External, Some("external-session")).unwrap();
+        slot.model = "gpt-5".into();
+        assert_eq!(
+            runner_continuation_identity(&slot).unwrap(),
+            ("gpt-5", "high")
+        );
+        let entry = slot_journal_entry(&slot, "worker", "working");
+        assert_eq!(entry.provider.as_deref(), Some("external"));
     }
 
     #[test]
@@ -51580,6 +53447,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -52793,6 +54661,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -65035,7 +66904,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let mut name_pool = Pool::new_generated();
         let slot = drain_test_slot(DRAIN_AUTHOR, 1, worktree, DRAIN_AUTHOR_CAP, None).await;
 
-        reap_idle_zombie_worker(&config, &wt_mgr, &mut name_pool, slot, 900, 600).await;
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut name_pool,
+            slot,
+            900,
+            600,
+            IdleReapKind::Zombie,
+        )
+        .await;
 
         let conn = quorum_core::db::open(&db_path).unwrap();
         let task = tasks::get(&conn, 1).unwrap().unwrap();
@@ -65070,7 +66948,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let mut name_pool = Pool::new_generated();
         let slot = drain_test_slot(DRAIN_AUTHOR, 1, worktree, DRAIN_AUTHOR_CAP, None).await;
 
-        reap_idle_zombie_worker(&config, &wt_mgr, &mut name_pool, slot, 900, 600).await;
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut name_pool,
+            slot,
+            900,
+            600,
+            IdleReapKind::Zombie,
+        )
+        .await;
 
         let conn = quorum_core::db::open(&db_path).unwrap();
         let task = tasks::get(&conn, 1).unwrap().unwrap();
@@ -65098,10 +66985,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             drain_test_slot(DRAIN_AUTHOR, 1, worktree, DRAIN_AUTHOR_CAP, Some(run_id)).await;
         slot.pr = None;
         // Alive across the whole park/reap pass, like a persistent provider
-        // child between turns. Test-only `from_parts` children have no process
-        // group to kill, so teardown waits for this bounded exit.
+        // child between turns. Its own process group lets teardown kill it
+        // rather than wait for this bounded exit.
         let mut child = tokio::process::Command::new("sleep")
             .arg("2")
+            .process_group(0)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -65110,11 +66998,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let stdout = child.stdout.take().unwrap();
         let short_lived = std::mem::replace(
             &mut slot.proc,
-            SlotProcess::running(runner::RunnerProc::Claude(agent::AgentProc::from_parts(
-                child,
-                stdin,
-                tokio::io::BufReader::new(stdout),
-            ))),
+            SlotProcess::running(runner::RunnerProc::Claude(
+                agent::AgentProc::from_parts_in_own_group(
+                    child,
+                    stdin,
+                    tokio::io::BufReader::new(stdout),
+                ),
+            )),
         );
         short_lived.kill_and_reap().await;
         assert_eq!(
@@ -65259,7 +67149,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             append_worker_reaction_row(&db_path, state, "which config should I use?");
             assert!(slot_is_idle_zombie_candidate(&slot, 900, 3600), "{state}");
 
-            reap_idle_zombie_worker(&config, &wt_mgr, &mut name_pool, slot, 901, 900).await;
+            reap_idle_zombie_worker(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                slot,
+                901,
+                900,
+                IdleReapKind::Zombie,
+            )
+            .await;
 
             assert_parked_without_recovery(&db_path, run_id, state);
         }
@@ -65295,7 +67194,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             let mut slot = workers.remove(0);
             slot.turn_ended_at =
                 Some(std::time::Instant::now() - std::time::Duration::from_secs(901));
-            reap_idle_zombie_worker(&config, &wt_mgr, &mut name_pool, slot, 901, 900).await;
+            reap_idle_zombie_worker(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                slot,
+                901,
+                900,
+                IdleReapKind::Zombie,
+            )
+            .await;
 
             let conn = quorum_core::db::open(&db_path).unwrap();
             let task = tasks::get(&conn, 1).unwrap().unwrap();
@@ -66044,6 +67952,292 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         config
     }
 
+    /// One daemon worker turn through the external runner: the
+    /// `[external_runner]` declaration is resolved exactly as `main` does,
+    /// the fake CLI is the `agent_bin`, and the daemon's normal dispatch and
+    /// drain path records the terminal turn's usage on the agent run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_worker_turn_runs_end_to_end_and_records_usage() {
+        const FAKE_CLI: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/serve/testdata/external/fake_cli.sh"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let repo = launch_test_repo(dir.path());
+        let declaration = crate::external_runner_spec::tests::VALID.replacen(
+            "executable = \"/usr/local/bin/fake-cli\"\n",
+            "",
+            1,
+        );
+        assert!(!declaration.contains("executable"));
+        let file_cfg: crate::serve_config::ServeFileConfig =
+            toml::from_str(&format!("agent_bin = \"{FAKE_CLI}\"\n{declaration}")).unwrap();
+        let spec = crate::serve_config::resolve_external_runner(&file_cfg)
+            .unwrap()
+            .expect("declared");
+
+        let mut config = claude_only_retry_test_config(dir.path(), &repo, Path::new(FAKE_CLI));
+        config.agent_bin = Some(FAKE_CLI.into());
+        config.external_runner = Some(Arc::new(spec));
+        config.model_profiles = std::collections::BTreeMap::from([(
+            "x-ext".into(),
+            crate::serve_config::ModelProfile {
+                runner: "external".into(),
+                model: "m-1".into(),
+                effort: "high".into(),
+            },
+        )]);
+        let pool = std::collections::BTreeMap::from([("x-ext".to_string(), 100)]);
+        config.routing = crate::serve_config::RoutingPolicy {
+            classifier: pool.clone(),
+            planner: pool.clone(),
+            arbiter: pool.clone(),
+            collector: pool.clone(),
+            worker: (1..=5)
+                .map(|level| (level.to_string(), pool.clone()))
+                .collect(),
+            reviewer: (1..=5)
+                .map(|level| (level.to_string(), pool.clone()))
+                .collect(),
+        };
+        let task_id = {
+            let mut conn = quorum_core::db::open(&config.db_path).unwrap();
+            tasks::create(
+                &mut conn,
+                "owner",
+                "external worker task",
+                Some("one external worker turn"),
+                0,
+                None,
+                Some(
+                    r#"{"cx_est":3,"cx_size":"M","cx_ready":true,"cx_not_ready_reason":null,"cx_by":"test:v2"}"#,
+                ),
+                None,
+                None,
+                now_unix(),
+            )
+            .unwrap()
+        };
+
+        let (mut workers, spawned) = dispatch_retry_test_worker(&config).await;
+        assert!(spawned, "the external worker launches");
+        assert_eq!(workers.len(), 1);
+        let mut slot = workers.pop().unwrap();
+        assert_eq!(slot.task_id, task_id);
+        assert_eq!(slot.process_kind(), runner::AgentKind::External);
+        let run_id = slot.agent_run_id.expect("worker run recorded");
+
+        let expected = runner::TokenUsage {
+            input_tokens: 13,
+            uncached_input_tokens: 10,
+            cached_input_tokens: 2,
+            cache_write_input_tokens: 1,
+            output_tokens: 5,
+            reasoning_tokens: 0,
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while slot.token_usage != expected {
+                drain_events(&mut slot, &config.db_path, "worker", &config.limits)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the external turn must complete through the daemon drain");
+        assert_eq!(slot.last_terminal_usage, expected);
+
+        let conn = quorum_core::db::open(&config.db_path).unwrap();
+        assert_eq!(
+            quorum_core::token_usage::usage_for_agent_run(&conn, run_id)
+                .unwrap()
+                .expect("usage row recorded for the external run"),
+            runner::try_durable_token_usage(expected).unwrap()
+        );
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.assignee.as_deref(), Some(slot.agent_name.as_str()));
+        drop(conn);
+        slot.kill_and_reap().await;
+    }
+
+    /// Spec "Blocked outcome": an external worker whose CLI ends with the
+    /// declared blocked status is parked as needs-info by the daemon's
+    /// normal tick (Phase 4 drain, then the Phase 4b exit park), with the
+    /// question note, `daemon_parked_by`, and the slot released.
+    #[cfg(unix)]
+    #[test]
+    fn external_worker_blocked_outcome_parks_needs_info_through_the_tick() {
+        // A whole tick future exceeds the default test-thread stack.
+        std::thread::Builder::new()
+            .name("external-blocked-tick".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(external_worker_blocked_tick_body())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn external_worker_blocked_tick_body() {
+        use std::os::unix::fs::PermissionsExt;
+        const FAKE_CLI: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/serve/testdata/external/fake_cli.sh"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let repo = launch_test_repo(dir.path());
+        // The scenario is selected by a wrapper, so no process-wide
+        // environment is mutated under the threaded test harness.
+        let wrapper = dir.path().join("blocked-cli.sh");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nFAKE_CLI_SCENARIO=blocked exec '{FAKE_CLI}' \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = wrapper.to_str().unwrap().to_string();
+        let declaration = crate::external_runner_spec::tests::VALID.replacen(
+            "executable = \"/usr/local/bin/fake-cli\"\n",
+            "",
+            1,
+        );
+        let file_cfg: crate::serve_config::ServeFileConfig =
+            toml::from_str(&format!("agent_bin = \"{wrapper}\"\n{declaration}")).unwrap();
+        let spec = crate::serve_config::resolve_external_runner(&file_cfg)
+            .unwrap()
+            .expect("declared");
+
+        let mut config = claude_only_retry_test_config(dir.path(), &repo, Path::new(&wrapper));
+        config.agent_bin = Some(wrapper.clone());
+        config.external_runner = Some(Arc::new(spec));
+        config.model_profiles = std::collections::BTreeMap::from([(
+            "x-ext".into(),
+            crate::serve_config::ModelProfile {
+                runner: "external".into(),
+                model: "m-1".into(),
+                effort: "high".into(),
+            },
+        )]);
+        let pool = std::collections::BTreeMap::from([("x-ext".to_string(), 100)]);
+        config.routing = crate::serve_config::RoutingPolicy {
+            classifier: pool.clone(),
+            planner: pool.clone(),
+            arbiter: pool.clone(),
+            collector: pool.clone(),
+            worker: (1..=5)
+                .map(|level| (level.to_string(), pool.clone()))
+                .collect(),
+            reviewer: (1..=5)
+                .map(|level| (level.to_string(), pool.clone()))
+                .collect(),
+        };
+        let task_id = {
+            let mut conn = quorum_core::db::open(&config.db_path).unwrap();
+            tasks::create(
+                &mut conn,
+                "owner",
+                "external blocked task",
+                Some("one external worker turn that asks a question"),
+                0,
+                None,
+                Some(
+                    r#"{"cx_est":3,"cx_size":"M","cx_ready":true,"cx_not_ready_reason":null,"cx_by":"test:v2"}"#,
+                ),
+                None,
+                None,
+                now_unix(),
+            )
+            .unwrap()
+        };
+
+        let (mut workers, spawned) = dispatch_retry_test_worker(&config).await;
+        assert!(spawned, "the external worker launches");
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].process_kind(), runner::AgentKind::External);
+        let agent_name = workers[0].agent_name.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while workers[0].try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the fake CLI exits after its blocked terminal");
+
+        let wt_mgr = WorktreeManager::new();
+        let mut name_pool = Pool::new_generated();
+        name_pool.acquire_named(&agent_name).unwrap();
+        let mut reviewers = Vec::new();
+        let mut lifetime_roster = LifetimeRoster::new();
+        lifetime_roster.register(&agent_name);
+        tick(
+            &config,
+            &wt_mgr,
+            &mut name_pool,
+            &mut workers,
+            &mut reviewers,
+            &mut branch_sync::BranchSyncChecks::default(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut PoisonTracker::new(),
+            &mut ClaimSkipLogLimiter::new(),
+            &mut ClaimSkipLogLimiter::new(),
+            &mut UnrecordableStrikes::new(),
+            &mut ReviewerRespawnBackoff::new(),
+            &mut ProfileCooldown::new(),
+            &mut ReviewerSlotQueue::default(),
+            &mut DrainState::new(),
+            &mut lifetime_roster,
+            &mut None,
+            &mut DecompositionCoordinator::default(),
+            &mut 0,
+            &mut None,
+            &mut None,
+            &mut std::collections::HashSet::new(),
+            &collector::CollectorTracker::default(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        )
+        .await
+        .unwrap();
+
+        assert!(workers.is_empty(), "the parked worker slot is released");
+        let conn = quorum_core::db::open(&config.db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        assert!(task.assignee.is_none());
+        let refs: serde_json::Value = serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
+        assert_eq!(refs[tasks::PARKED_REF], true);
+        assert_eq!(
+            refs[tasks::PARKED_REASON_REF],
+            tasks::NEEDS_INFO_PARK_REASON
+        );
+        assert_eq!(refs[tasks::PARKED_BY_REF], tasks::RUNNER_BLOCKED_PARKED_BY);
+        assert!(
+            refs.get(runner_state::PROVIDER_BLOCK_REF).is_none(),
+            "{refs}"
+        );
+        let note: String = conn
+            .query_row(
+                "SELECT body FROM task_notes
+                 WHERE task_id=?1 AND agent='daemon' AND body LIKE 'parked:%'",
+                [task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            note,
+            format!(
+                "parked: needs-info\n\nworker {agent_name} question:\nWhich schema version?\ntwo migrations conflict"
+            )
+        );
+    }
+
     /// Task #306 (Cleat, run 907): the reopened task still carried Pivot's
     /// durable initial handoff, yet a fresh initial Grok worker was launched
     /// whose terminal identity could never persist. Refuse before any run or
@@ -66483,6 +68677,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Spool",
             "process exited",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -66536,6 +68731,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Spool",
             "provider quota exhausted",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -66590,6 +68786,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Spool",
             "process exited",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -66639,6 +68836,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Replacement",
             "provider quota exhausted",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -66692,6 +68890,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Replacement",
             "process exited",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -66745,6 +68944,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Spool",
             "process exited",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -66792,6 +68992,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "Spool",
             "process exited",
             &dead_codex_retry(),
+            None,
         )
         .await
         .unwrap();
@@ -67392,13 +69593,21 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[test]
     fn planning_and_claim_partition_classified_shapes() {
+        // Migrate once and give every shape a fresh copy: 80 full migration
+        // runs dominated this test's wall time. Dropping the only connection
+        // checkpoints the WAL, so the copied main file is the whole database.
+        let dir = tempfile::tempdir().unwrap();
+        let template = dir.path().join("template.db");
+        drop(quorum_core::db::open(&template).unwrap());
+        assert!(!dir.path().join("template.db-wal").exists());
         for size in ["S", "M", "L", "XL"] {
             for cx_est in 1..=5 {
                 for flag_count in [0, 1] {
                     for continue_pr in [None, Some(500)] {
                         let dir = tempfile::tempdir().unwrap();
-                        let mut conn =
-                            quorum_core::db::open(&dir.path().join("partition.db")).unwrap();
+                        let path = dir.path().join("partition.db");
+                        std::fs::copy(&template, &path).unwrap();
+                        let mut conn = quorum_core::db::open(&path).unwrap();
                         conn.execute(
                             "INSERT INTO tasks(
                                 title,status,priority,created_by,created_at,updated_at,refs,
@@ -74642,29 +76851,50 @@ exec /bin/cat '{stdout}'
         std::fs::set_permissions(&git_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&tar_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let error = frozen_planner_view_with_options(
-            repo.path(),
-            &frozen,
-            &git_wrapper,
-            &tar_wrapper,
-            // The full suite runs many real-process canaries concurrently;
-            // leave enough headroom for the preliminary git check and both
-            // wrappers to be scheduled before exercising the deadline path.
-            Duration::from_secs(15),
-            1024 * 1024,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("timed out"), "{error}");
-        for pid_file in [&archive_pid, &tar_pid] {
-            let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
-            assert_eq!(
-                unsafe { libc::kill(pid, 0) },
-                -1,
-                "{} was not reaped",
-                pid_file.display()
-            );
+        // The deadline is pure wall time in the passing case. Try a short one
+        // first; the full suite runs many real-process canaries concurrently,
+        // so fall back to a CI-tolerant deadline only when the preliminary git
+        // check and both wrappers were not all scheduled before it fired.
+        let timeouts = [Duration::from_secs(2), Duration::from_secs(15)];
+        for (attempt, timeout) in timeouts.into_iter().enumerate() {
+            for pid_file in [&archive_pid, &tar_pid] {
+                let _ = std::fs::remove_file(pid_file);
+            }
+            let error = frozen_planner_view_with_options(
+                repo.path(),
+                &frozen,
+                &git_wrapper,
+                &tar_wrapper,
+                timeout,
+                1024 * 1024,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("timed out"), "{error}");
+            let pids =
+                [&archive_pid, &tar_pid].map(|pid_file| std::fs::read_to_string(pid_file).ok());
+            if pids.iter().any(Option::is_none) {
+                // A wrapper that never started may still have been reaped; check
+                // whichever did start, then retry with the longer deadline.
+                assert!(
+                    attempt + 1 < timeouts.len(),
+                    "wrappers never all started within {timeout:?}"
+                );
+            }
+            for (pid_file, pid) in [&archive_pid, &tar_pid].iter().zip(&pids) {
+                let Some(pid) = pid else { continue };
+                let pid: i32 = pid.parse().unwrap();
+                assert_eq!(
+                    unsafe { libc::kill(pid, 0) },
+                    -1,
+                    "{} was not reaped",
+                    pid_file.display()
+                );
+            }
+            if pids.iter().all(Option::is_some) {
+                return;
+            }
         }
     }
 
@@ -75557,6 +77787,302 @@ exec /bin/cat '{stdout}'
         workers.remove(0)
     }
 
+    #[cfg(unix)]
+    fn task_recovery_state(db_path: &Path, task_id: i64) -> (String, i64) {
+        let conn = quorum_core::db::open(db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        (task.status, task.recovery_attempts)
+    }
+
+    #[cfg(unix)]
+    fn daemon_notes(db_path: &Path, task_id: i64) -> Vec<String> {
+        let conn = quorum_core::db::open(db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT body FROM task_notes WHERE task_id=?1 AND agent='daemon' ORDER BY id")
+            .unwrap();
+        stmt.query_map([task_id], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Incident #476: a live worker whose background verification outlives
+    /// the busy ceiling is reaped as `busy_ceiling`, spends no recovery
+    /// attempt, and its successor is told why and what to do differently.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn busy_ceiling_reap_spends_no_recovery_attempt_and_explains_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = recover_fixture_repo(dir.path());
+        let db_path = dir.path().join("quorum.db");
+        let task_id = recover_fixture_task(&db_path);
+        let mut config = pre_review_ci_test_config(db_path.clone(), repo.clone());
+        config.worktree_base = dir.path().join("worktrees");
+        config.limits.max_task_wall_secs = Some(14_400);
+        // The worker starts a background Bash command, ends its fed turn,
+        // and keeps the child alive.
+        let started =
+            fixture_prefix_through(CLAUDE_BETWEEN_TURNS_FIXTURE, "system", Some("task_started"));
+        let replay = dir.path().join("busy.jsonl");
+        std::fs::write(
+            &replay,
+            format!(
+                "{}\n{{\"type\":\"result\",\"result\":\"started\"}}\n",
+                started.join("\n")
+            ),
+        )
+        .unwrap();
+        config.agent_bin = Some(
+            write_fake_gh_script(
+                dir.path(),
+                "busy-worker",
+                &format!(
+                    "#!/bin/sh\ncat '{}'\nwhile IFS= read -r _; do :; done\n",
+                    replay.display()
+                ),
+            )
+            .to_string_lossy()
+            .into_owned(),
+        );
+        let wt_mgr = WorktreeManager::new();
+        let mut names = Pool::new_generated();
+
+        let mut first = recover_spawn(&config, &wt_mgr, &mut names).await;
+        std::fs::write(first.worktree_path.join("state.txt"), "half-verified\n").unwrap();
+        for _ in 0..200 {
+            drain_events(&mut first, &db_path, "worker", &config.limits)
+                .await
+                .unwrap();
+            if !first.draining {
+                break;
+            }
+        }
+        assert!(!first.draining, "the fed turn ends");
+        assert!(first.has_outstanding_provider_work());
+        first.turn_ended_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3601));
+        assert!(slot_is_idle_zombie_candidate(&first, 900, 3600));
+        let (idle_secs, limit) = between_turn_idle(&first, 900, 3600).unwrap();
+        assert_eq!(limit, 3600, "the busy ceiling was selected");
+        let kind = between_turn_idle_kind(&first);
+        assert_eq!(kind, IdleReapKind::BusyCeiling);
+
+        reap_idle_zombie_worker(&config, &wt_mgr, &mut names, first, idle_secs, limit, kind).await;
+
+        assert_eq!(
+            task_recovery_state(&db_path, task_id),
+            ("open".to_string(), 0),
+            "a busy-ceiling reap within the task wall spends no recovery attempt"
+        );
+        let refs = recover_refs_for(&repo, task_id);
+        assert_eq!(refs.len(), 1, "work preservation is unchanged: {refs:?}");
+        assert!(refs[0].0.ends_with("/busy_ceiling"), "{}", refs[0].0);
+        let notes = daemon_notes(&db_path, task_id);
+        let reap_note = notes
+            .iter()
+            .find(|n| n.starts_with(tasks::BUSY_CEILING_NOTE_PREFIX))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(
+            reap_note.contains("exceeded busy ceiling 3600s"),
+            "{reap_note}"
+        );
+        assert!(!reap_note.contains("zombie"), "{reap_note}");
+        {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            let end_reason: String = conn
+                .query_row(
+                    "SELECT end_reason FROM agent_runs WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(end_reason, "busy_ceiling");
+        }
+
+        config.agent_bin = Some(
+            fake_stdin_holding_agent(dir.path(), "hold-worker")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let second = recover_spawn(&config, &wt_mgr, &mut names).await;
+        assert_eq!(
+            std::fs::read_to_string(second.worktree_path.join("state.txt")).unwrap(),
+            "half-verified\n",
+            "resume-from-ref is unchanged"
+        );
+        let notes = daemon_notes(&db_path, task_id);
+        let resume = notes
+            .iter()
+            .find(|n| n.contains("resumed from"))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(
+            resume.contains(
+                "stopped at the busy ceiling while its background work was still running"
+            ),
+            "{resume}"
+        );
+        assert!(
+            resume.contains("Bash: sleep 10 && echo bg-done2"),
+            "{resume}"
+        );
+        assert!(resume.contains(&format!("{idle_secs}s after its last daemon-fed turn")));
+        assert!(resume.contains("once in the foreground"), "{resume}");
+        second.kill_and_reap().await;
+    }
+
+    /// A plain idle zombie still spends a recovery attempt and still fails
+    /// the task once the budget is exhausted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plain_idle_zombie_reap_still_spends_recovery_and_fails_when_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = recover_fixture_repo(dir.path());
+        let db_path = dir.path().join("quorum.db");
+        let task_id = recover_fixture_task(&db_path);
+        let mut config = pre_review_ci_test_config(db_path.clone(), repo);
+        config.worktree_base = dir.path().join("worktrees");
+        config.limits.max_task_wall_secs = Some(14_400);
+        config.agent_bin = Some(
+            fake_stdin_holding_agent(dir.path(), "hold-worker")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let wt_mgr = WorktreeManager::new();
+        let mut names = Pool::new_generated();
+
+        let first = recover_spawn(&config, &wt_mgr, &mut names).await;
+        assert_eq!(between_turn_idle_kind(&first), IdleReapKind::Zombie);
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            first,
+            901,
+            900,
+            IdleReapKind::Zombie,
+        )
+        .await;
+        assert_eq!(
+            task_recovery_state(&db_path, task_id),
+            ("open".to_string(), 1)
+        );
+
+        {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE tasks SET recovery_attempts=?2 WHERE id=?1",
+                rusqlite::params![task_id, tasks::MAX_RECOVERY_ATTEMPTS],
+            )
+            .unwrap();
+        }
+        let last = recover_spawn(&config, &wt_mgr, &mut names).await;
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            last,
+            901,
+            900,
+            IdleReapKind::Zombie,
+        )
+        .await;
+        assert_eq!(task_recovery_state(&db_path, task_id).0, "failed");
+    }
+
+    /// The task wall ceiling still bounds busy-ceiling reaps: once their
+    /// cumulative slot time passes `max_task_wall_secs`, each reap is charged
+    /// and the exhausted budget fails the task.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wall_ceiling_exhaustion_fails_task_even_when_every_reap_is_busy_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = recover_fixture_repo(dir.path());
+        let db_path = dir.path().join("quorum.db");
+        let task_id = recover_fixture_task(&db_path);
+        let mut config = pre_review_ci_test_config(db_path.clone(), repo);
+        config.worktree_base = dir.path().join("worktrees");
+        config.limits.max_task_wall_secs = Some(5000);
+        config.agent_bin = Some(
+            fake_stdin_holding_agent(dir.path(), "hold-worker")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let wt_mgr = WorktreeManager::new();
+        let mut names = Pool::new_generated();
+        let reap_busy = |mut slot: SlotState| {
+            slot.task_started_at = std::time::Instant::now() - std::time::Duration::from_secs(3700);
+            slot
+        };
+
+        let first = reap_busy(recover_spawn(&config, &wt_mgr, &mut names).await);
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            first,
+            3601,
+            3600,
+            IdleReapKind::BusyCeiling,
+        )
+        .await;
+        assert_eq!(
+            task_recovery_state(&db_path, task_id),
+            ("open".to_string(), 0),
+            "3700s of 5000s: within the wall"
+        );
+
+        let second = reap_busy(recover_spawn(&config, &wt_mgr, &mut names).await);
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            second,
+            3601,
+            3600,
+            IdleReapKind::BusyCeiling,
+        )
+        .await;
+        assert_eq!(
+            task_recovery_state(&db_path, task_id),
+            ("open".to_string(), 1),
+            "7400s of 5000s: past the wall, the reap is charged"
+        );
+
+        for _ in 1..tasks::MAX_RECOVERY_ATTEMPTS {
+            let next = reap_busy(recover_spawn(&config, &wt_mgr, &mut names).await);
+            reap_idle_zombie_worker(
+                &config,
+                &wt_mgr,
+                &mut names,
+                next,
+                3601,
+                3600,
+                IdleReapKind::BusyCeiling,
+            )
+            .await;
+        }
+        assert_eq!(
+            task_recovery_state(&db_path, task_id),
+            ("open".to_string(), tasks::MAX_RECOVERY_ATTEMPTS)
+        );
+        let last = reap_busy(recover_spawn(&config, &wt_mgr, &mut names).await);
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            last,
+            3601,
+            3600,
+            IdleReapKind::BusyCeiling,
+        )
+        .await;
+        assert_eq!(
+            task_recovery_state(&db_path, task_id).0,
+            "failed",
+            "the wall ceiling remains the bound that fails the task"
+        );
+    }
+
     /// Incident 412/422: an idle-reaped worker's finished but uncommitted
     /// (and committed-but-unpushed) code must survive teardown and seed the
     /// next worker for the same task.
@@ -75587,7 +78113,16 @@ exec /bin/cat '{stdout}'
         std::fs::write(wt.join("state.txt"), "finished\n").unwrap();
         std::fs::write(wt.join("new_module.rs"), "pub fn done() {}\n").unwrap();
 
-        reap_idle_zombie_worker(&config, &wt_mgr, &mut names, first, 999, 10).await;
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            first,
+            999,
+            10,
+            IdleReapKind::Zombie,
+        )
+        .await;
 
         assert!(!wt.exists(), "reap still releases the checkout");
         assert!(
@@ -75695,7 +78230,16 @@ exec /bin/cat '{stdout}'
         let first = recover_spawn(&config, &wt_mgr, &mut names).await;
         let wt = first.worktree_path.clone();
         std::fs::write(wt.join("state.txt"), "precious\n").unwrap();
-        reap_idle_zombie_worker(&config, &wt_mgr, &mut names, first, 999, 10).await;
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            first,
+            999,
+            10,
+            IdleReapKind::Zombie,
+        )
+        .await;
         let refs = recover_refs_for(&repo, task_id);
         assert_eq!(refs.len(), 1, "{refs:?}");
         assert!(!wt.exists());
@@ -75763,7 +78307,16 @@ exec /bin/cat '{stdout}'
         let branch = first.branch.clone();
         std::fs::write(wt.join("state.txt"), "precious\n").unwrap();
 
-        reap_idle_zombie_worker(&config, &failing, &mut names, first, 999, 10).await;
+        reap_idle_zombie_worker(
+            &config,
+            &failing,
+            &mut names,
+            first,
+            999,
+            10,
+            IdleReapKind::Zombie,
+        )
+        .await;
 
         assert!(wt.exists(), "a failed snapshot must not force-remove");
         assert_eq!(
@@ -76103,7 +78656,16 @@ exec /bin/cat '{stdout}'
         // First run records the allocation, then is reaped with no work.
         let first = recover_spawn(&config, &wt_mgr, &mut names).await;
         let wt = first.worktree_path.clone();
-        reap_idle_zombie_worker(&config, &wt_mgr, &mut names, first, 999, 10).await;
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            first,
+            999,
+            10,
+            IdleReapKind::Zombie,
+        )
+        .await;
         assert!(!wt.exists());
         assert!(recover_refs_for(&repo, task_id).is_empty());
 
@@ -76232,9 +78794,14 @@ exec /bin/cat '{stdout}'
             std::fs::read_to_string(wt2.join("state.txt")).unwrap(),
             "base edit\n"
         );
-        let note =
-            worker_recover::recover_resume_note("Forge", "PR head", &resume, restored.as_ref())
-                .unwrap();
+        let note = worker_recover::recover_resume_note(
+            "Forge",
+            "PR head",
+            &resume,
+            restored.as_ref(),
+            None,
+        )
+        .unwrap();
         assert!(note.contains("FAILED"), "{note}");
         assert!(note.contains(&snap.refname), "{note}");
     }
@@ -76261,7 +78828,16 @@ exec /bin/cat '{stdout}'
 
         let first = recover_spawn(&config, &wt_mgr, &mut names).await;
         std::fs::write(first.worktree_path.join("state.txt"), "old attempt\n").unwrap();
-        reap_idle_zombie_worker(&config, &wt_mgr, &mut names, first, 999, 10).await;
+        reap_idle_zombie_worker(
+            &config,
+            &wt_mgr,
+            &mut names,
+            first,
+            999,
+            10,
+            IdleReapKind::Zombie,
+        )
+        .await;
         assert_eq!(recover_refs_for(&repo, task_id).len(), 1);
         {
             let conn = quorum_core::db::open(&db_path).unwrap();
@@ -76296,5 +78872,1288 @@ exec /bin/cat '{stdout}'
         assert_eq!(skipped, 1);
         drop(conn);
         second.kill_and_reap().await;
+    }
+
+    // ── External worker sessions (spec "Session record", "Resume or fresh
+    // start") ──────────────────────────────────────────────────────────────
+
+    /// Reusable session-recording fake CLI (see the script header).
+    const SESSION_RECORDING_CLI: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/session_recording_cli.sh"
+    );
+
+    /// A daemon config routing every role to one external profile `x-ext`
+    /// whose CLI is the session-recording fixture, plus one task.
+    struct SessionHarness {
+        dir: tempfile::TempDir,
+        config: ServeConfig,
+        obs: PathBuf,
+        task_id: i64,
+    }
+
+    impl SessionHarness {
+        fn spec(&self) -> &crate::external_runner_spec::ExternalSpec {
+            self.config.external_runner.as_deref().unwrap()
+        }
+
+        fn slot_dir(&self) -> PathBuf {
+            self.config
+                .session_base
+                .join(self.task_id.to_string())
+                .join("worker")
+        }
+
+        fn session_file(&self) -> PathBuf {
+            self.slot_dir().join("session")
+        }
+
+        /// What the fixture recorded for run `n`.
+        fn observed(&self, n: usize, what: &str) -> String {
+            std::fs::read_to_string(self.obs.join(format!("run.{n}.{what}")))
+                .unwrap_or_else(|e| panic!("run {n} {what} not recorded: {e}"))
+        }
+
+        fn runs(&self) -> usize {
+            std::fs::read_to_string(self.obs.join("runs"))
+                .map(|runs| runs.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn refs(&self) -> serde_json::Value {
+            task_refs_json(&self.config.db_path, self.task_id)
+        }
+
+        fn edit_refs(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+            let mut refs = self.refs();
+            edit(&mut refs);
+            let conn = quorum_core::db::open(&self.config.db_path).unwrap();
+            conn.execute(
+                "UPDATE tasks SET refs=?2 WHERE id=?1",
+                rusqlite::params![self.task_id, refs.to_string()],
+            )
+            .unwrap();
+        }
+
+        /// Seed the worker entry and, when `file` is set, the session file.
+        fn seed(&self, profile: &str, fingerprint: &str, usable: bool, file: Option<&[u8]>) {
+            self.edit_refs(|refs| {
+                runner_state::set_external_session(
+                    refs,
+                    ContinuationSlot::Worker,
+                    profile,
+                    fingerprint,
+                );
+                if !usable {
+                    runner_state::mark_external_session_unusable(refs, ContinuationSlot::Worker);
+                }
+            });
+            if let Some(file) = file {
+                session_store::open_slot(
+                    &self.config.session_base,
+                    self.task_id,
+                    session_store::Slot::Worker,
+                )
+                .unwrap();
+                std::fs::write(self.session_file(), file).unwrap();
+            }
+        }
+
+        /// Seed a resumable state: usable entry for the routed profile and
+        /// the current fingerprint, and a non-empty session file.
+        fn seed_resumable(&self) {
+            let fingerprint = self.spec().fingerprint.clone();
+            self.seed("x-ext", &fingerprint, true, Some(b"conversation\n"));
+        }
+
+        fn worker_entry(&self) -> Option<runner_state::ExternalSessionEntry> {
+            runner_state::external_session(&self.refs(), ContinuationSlot::Worker)
+        }
+
+        /// Park the task needs-info and restore it with `answer` (task-answer)
+        /// or without one (task-retry).
+        fn restore_needs_info(&self, answer: Option<&str>) {
+            let mut conn = quorum_core::db::open(&self.config.db_path).unwrap();
+            park_needs_info_for_resume(&conn, self.task_id, "open");
+            match answer {
+                Some(answer) => assert!(matches!(
+                    tasks::answer_parked(&mut conn, self.task_id, "owner", answer, 2).unwrap(),
+                    tasks::AnswerOutcome::Answered { .. }
+                )),
+                None => assert!(
+                    tasks::retry_parked(&mut conn, self.task_id, "owner", true, 2)
+                        .unwrap()
+                        .is_some()
+                ),
+            }
+        }
+
+        fn journal_provider_and_continuation(&self, agent: &str) -> (String, Option<String>) {
+            let conn = quorum_core::db::open(&self.config.db_path).unwrap();
+            conn.query_row(
+                "SELECT provider, continuation_id FROM journal WHERE agent=?1",
+                [agent],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    fn session_harness(scenario: &str, sessions_enabled: bool) -> SessionHarness {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = launch_test_repo(dir.path());
+        let obs = dir.path().join("observe");
+        std::fs::create_dir(&obs).unwrap();
+        // The scenario is selected by a wrapper, so no process-wide
+        // environment is mutated under the threaded test harness.
+        let wrapper = dir.path().join("session-cli.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nSESSION_CLI_OBSERVE='{}' SESSION_CLI_SCENARIO={scenario} exec '{SESSION_RECORDING_CLI}' \"$@\"\n",
+                obs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = wrapper.to_str().unwrap().to_string();
+        let base = if sessions_enabled {
+            crate::external_runner_spec::tests::with_session()
+        } else {
+            crate::external_runner_spec::tests::VALID.to_string()
+        };
+        let declaration = base.replacen("executable = \"/usr/local/bin/fake-cli\"\n", "", 1);
+        let file_cfg: crate::serve_config::ServeFileConfig =
+            toml::from_str(&format!("agent_bin = \"{wrapper}\"\n{declaration}")).unwrap();
+        let spec = crate::serve_config::resolve_external_runner(&file_cfg)
+            .unwrap()
+            .expect("declared");
+        assert_eq!(spec.args_session.is_some(), sessions_enabled);
+
+        let mut config = claude_only_retry_test_config(dir.path(), &repo, Path::new(&wrapper));
+        config.agent_bin = Some(wrapper);
+        config.external_runner = Some(Arc::new(spec));
+        config.session_base = dir.path().join("sessions");
+        config.model_profiles = std::collections::BTreeMap::from([(
+            "x-ext".into(),
+            crate::serve_config::ModelProfile {
+                runner: "external".into(),
+                model: "m-1".into(),
+                effort: "high".into(),
+            },
+        )]);
+        let pool = std::collections::BTreeMap::from([("x-ext".to_string(), 100)]);
+        config.routing = crate::serve_config::RoutingPolicy {
+            classifier: pool.clone(),
+            planner: pool.clone(),
+            arbiter: pool.clone(),
+            collector: pool.clone(),
+            worker: (1..=5)
+                .map(|level| (level.to_string(), pool.clone()))
+                .collect(),
+            reviewer: (1..=5)
+                .map(|level| (level.to_string(), pool.clone()))
+                .collect(),
+        };
+        let task_id = {
+            let mut conn = quorum_core::db::open(&config.db_path).unwrap();
+            tasks::create(
+                &mut conn,
+                "owner",
+                "external session task",
+                Some("one external worker run"),
+                0,
+                None,
+                Some(
+                    r#"{"cx_est":3,"cx_size":"M","cx_ready":true,"cx_not_ready_reason":null,"cx_by":"test:v2"}"#,
+                ),
+                None,
+                None,
+                now_unix(),
+            )
+            .unwrap()
+        };
+        SessionHarness {
+            dir,
+            config,
+            obs,
+            task_id,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_worker_exit(slot: &mut SlotState) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while slot.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the fake CLI exits");
+    }
+
+    /// Dispatch one worker through the production admission and wait for its
+    /// fake CLI to exit.
+    #[cfg(unix)]
+    async fn dispatch_session_worker(h: &SessionHarness) -> SlotState {
+        let (mut workers, spawned) = dispatch_retry_test_worker(&h.config).await;
+        assert!(spawned, "the external worker launches");
+        let mut slot = workers.pop().unwrap();
+        assert_eq!(slot.process_kind(), runner::AgentKind::External);
+        wait_for_worker_exit(&mut slot).await;
+        slot
+    }
+
+    #[cfg(unix)]
+    async fn expected_fresh_prompt(h: &SessionHarness, agent: &str, turn: Option<&str>) -> String {
+        fresh_external_worker_prompt(&h.config, agent, h.task_id, turn)
+            .await
+            .unwrap()
+    }
+
+    /// A plain admission is a fresh start even over a resumable record: the
+    /// stale session file is removed before launch, the CLI gets the full
+    /// role prompt with task notes, the record names the routed profile and
+    /// current fingerprint, the worker `runner_continuation*` refs are gone,
+    /// and the journal row records provider `external` and the slot name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_fresh_admission_removes_session_file_and_writes_the_record() {
+        let h = session_harness("success", true);
+        h.seed_resumable();
+        h.edit_refs(|refs| {
+            runner_state::set_continuation(
+                refs,
+                ContinuationSlot::Worker,
+                &ContinuationIdentity {
+                    provider: "codex".into(),
+                    id: "thread-old".into(),
+                },
+            );
+            refs["codex_thread_id"] = "thread-legacy".into();
+            runner_state::set_continuation(
+                refs,
+                ContinuationSlot::ReviewerR1,
+                &ContinuationIdentity {
+                    provider: "claude".into(),
+                    id: "r1".into(),
+                },
+            );
+        });
+        {
+            let conn = quorum_core::db::open(&h.config.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO task_notes(task_id, ts, agent, body) VALUES (?1, 1, 'owner', 'note: prefer small commits')",
+                [h.task_id],
+            )
+            .unwrap();
+        }
+
+        let slot = dispatch_session_worker(&h).await;
+        assert_eq!(h.runs(), 1);
+        assert_eq!(h.observed(1, "session"), "absent");
+        assert_eq!(h.observed(1, "dir"), h.slot_dir().to_str().unwrap());
+        let prompt = h.observed(1, "prompt");
+        assert_eq!(
+            prompt,
+            expected_fresh_prompt(&h, &slot.agent_name, None).await
+        );
+        assert!(prompt.contains("note: prefer small commits"), "{prompt}");
+        // The CLI saved its new session over a removed one.
+        assert_eq!(std::fs::read(h.session_file()).unwrap(), b"turn 1\n");
+
+        let refs = h.refs();
+        assert_eq!(
+            refs[runner_state::EXTERNAL_SESSIONS_REF],
+            serde_json::json!({"worker": {
+                "profile": "x-ext",
+                "fingerprint": h.spec().fingerprint,
+                "usable": true
+            }})
+        );
+        assert!(refs.get(runner_state::CONTINUATION_REF).is_none(), "{refs}");
+        assert!(refs.get("codex_thread_id").is_none(), "{refs}");
+        assert_eq!(
+            refs[runner_state::REVIEWER_R1_CONTINUATION_REF]["id"],
+            "r1",
+            "other slots keep their continuations"
+        );
+        assert_eq!(
+            h.journal_provider_and_continuation(&slot.agent_name),
+            ("external".into(), Some("worker".into()))
+        );
+        assert_eq!(slot.continuation_id.as_deref(), Some("worker"));
+        slot.kill_and_reap().await;
+    }
+
+    /// The two `pending_resume` admissions resume with the exact spec
+    /// prompts, and the CLI finds its session file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_pending_resume_admissions_resume_with_exact_prompts() {
+        for (answer, expected) in [
+            (
+                Some("use option B\nthanks"),
+                "Answer from owner:\nuse option B\nthanks",
+            ),
+            (
+                None,
+                "No answer was provided. Continue with your best judgment, or ask again.",
+            ),
+        ] {
+            let h = session_harness("success", true);
+            h.seed_resumable();
+            h.restore_needs_info(answer);
+            let slot = dispatch_session_worker(&h).await;
+            assert_eq!(h.observed(1, "session"), "13", "{answer:?}");
+            assert_eq!(h.observed(1, "prompt"), expected);
+            assert_eq!(
+                std::fs::read(h.session_file()).unwrap(),
+                b"conversation\nturn 1\n"
+            );
+            let refs = h.refs();
+            assert!(refs.get(tasks::PENDING_RESUME_REF).is_none(), "{refs}");
+            assert!(h.worker_entry().unwrap().usable);
+            slot.kill_and_reap().await;
+        }
+    }
+
+    /// Conditions 1-3: any mismatch turns a resumable admission into a fresh
+    /// start whose CLI finds no session file and receives the full prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_resume_requires_sessions_entry_profile_fingerprint_and_file() {
+        type Seed = fn(&SessionHarness);
+        let cases: [(&str, bool, Seed); 7] = [
+            ("sessions disabled", false, |h| h.seed_resumable()),
+            ("no entry", true, |h| {
+                session_store::open_slot(
+                    &h.config.session_base,
+                    h.task_id,
+                    session_store::Slot::Worker,
+                )
+                .unwrap();
+                std::fs::write(h.session_file(), b"conversation\n").unwrap();
+            }),
+            ("unusable", true, |h| {
+                let f = h.spec().fingerprint.clone();
+                h.seed("x-ext", &f, false, Some(b"conversation\n"));
+            }),
+            ("profile change", true, |h| {
+                let f = h.spec().fingerprint.clone();
+                h.seed("x-other", &f, true, Some(b"conversation\n"));
+            }),
+            ("fingerprint change", true, |h| {
+                h.seed("x-ext", "0123abcd", true, Some(b"conversation\n"));
+            }),
+            ("missing file", true, |h| {
+                let f = h.spec().fingerprint.clone();
+                h.seed("x-ext", &f, true, None);
+            }),
+            ("zero-byte file", true, |h| {
+                let f = h.spec().fingerprint.clone();
+                h.seed("x-ext", &f, true, Some(b""));
+            }),
+        ];
+        for (name, sessions, seed) in cases {
+            let h = session_harness("success", sessions);
+            seed(&h);
+            h.restore_needs_info(None);
+            let slot = dispatch_session_worker(&h).await;
+            assert_eq!(h.observed(1, "session"), "absent", "{name}");
+            assert_eq!(
+                h.observed(1, "prompt"),
+                expected_fresh_prompt(&h, &slot.agent_name, None).await,
+                "{name}"
+            );
+            let entry = h.worker_entry().unwrap();
+            assert_eq!(
+                (entry.profile.as_str(), entry.usable),
+                ("x-ext", true),
+                "{name}"
+            );
+            assert_eq!(entry.fingerprint, h.spec().fingerprint, "{name}");
+            if sessions {
+                assert_eq!(
+                    std::fs::read(h.session_file()).unwrap(),
+                    b"turn 1\n",
+                    "{name}"
+                );
+            } else {
+                assert_eq!(h.observed(1, "dir"), "", "{name}");
+                assert_eq!(
+                    std::fs::read(h.session_file()).unwrap(),
+                    b"conversation\n",
+                    "{name}: a disabled session store is not touched"
+                );
+            }
+            slot.kill_and_reap().await;
+        }
+    }
+
+    /// Condition 4 for the continued-turn forms: each resumes with its turn
+    /// text and keeps the session file; `Other` starts fresh and removes it.
+    #[cfg(unix)]
+    #[test]
+    fn external_continued_turn_forms_resume_with_turn_text() {
+        let h = session_harness("success", true);
+        let turn = "Review feedback:\n- fix the race\n";
+        for form in [
+            WorkerRunForm::Rework(turn.into()),
+            WorkerRunForm::ReviewRemediation(turn.into()),
+            WorkerRunForm::ProviderRetry(turn.into()),
+            WorkerRunForm::RebuiltDormantTurn(turn.into()),
+        ] {
+            h.seed_resumable();
+            let session = prepare_external_worker_session_sync(
+                &h.config.db_path,
+                &h.config.session_base,
+                h.spec(),
+                h.task_id,
+                "x-ext",
+                &form,
+            )
+            .unwrap();
+            assert_eq!(session.resumed_prompt.as_deref(), Some(turn), "{form:?}");
+            assert_eq!(session.slot_dir.as_deref(), Some(h.slot_dir().as_path()));
+            assert_eq!(std::fs::read(h.session_file()).unwrap(), b"conversation\n");
+        }
+        let session = prepare_external_worker_session_sync(
+            &h.config.db_path,
+            &h.config.session_base,
+            h.spec(),
+            h.task_id,
+            "x-ext",
+            &WorkerRunForm::Other,
+        )
+        .unwrap();
+        assert_eq!(session.resumed_prompt, None);
+        assert!(!h.session_file().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_feed_run_forms_follow_condition_four() {
+        let mut slot = make_dummy_slot();
+        slot.pr = None;
+        let refeed = "Your previous turn was interrupted by a transport/API error (attempt 1/3).";
+        assert_eq!(
+            external_feed_run_form(&slot, "t", true),
+            WorkerRunForm::RebuiltDormantTurn("t".into())
+        );
+        assert_eq!(
+            external_feed_run_form(&slot, refeed, false),
+            WorkerRunForm::ProviderRetry(refeed.into())
+        );
+        assert_eq!(
+            external_feed_run_form(&slot, "t", false),
+            WorkerRunForm::Other
+        );
+        slot.pr = Some(7);
+        assert_eq!(
+            external_feed_run_form(&slot, "t", false),
+            WorkerRunForm::Rework("t".into())
+        );
+    }
+
+    /// Fresh-start removal failure, and a symlink at a session path
+    /// component, fail the launch `NonFailover` without writing the record.
+    #[cfg(unix)]
+    #[test]
+    fn external_session_removal_failure_is_non_failover() {
+        let h = session_harness("success", true);
+        h.seed("x-other", "stale", true, None);
+        let before = h.refs();
+        let mut deep = h.session_file();
+        for _ in 0..=128 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let failure = prepare_external_worker_session_sync(
+            &h.config.db_path,
+            &h.config.session_base,
+            h.spec(),
+            h.task_id,
+            "x-ext",
+            &WorkerRunForm::Other,
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.disposition(),
+            runner::FailureDisposition::NonFailover
+        );
+        assert!(
+            failure.detail().contains("session file"),
+            "{}",
+            failure.detail()
+        );
+        assert_eq!(h.refs(), before, "a refused launch writes no record");
+
+        let target = h.dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::remove_dir_all(h.config.session_base.join(h.task_id.to_string())).unwrap();
+        std::os::unix::fs::symlink(&target, h.config.session_base.join(h.task_id.to_string()))
+            .unwrap();
+        let failure = prepare_external_worker_session_sync(
+            &h.config.db_path,
+            &h.config.session_base,
+            h.spec(),
+            h.task_id,
+            "x-ext",
+            &WorkerRunForm::Other,
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.disposition(),
+            runner::FailureDisposition::NonFailover
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(h.refs(), before);
+    }
+
+    /// Runner change to a built-in runner: the worker entry is removed and
+    /// its session file unlinked; other slots are kept; a task without an
+    /// entry is untouched and no session directory is created.
+    #[cfg(unix)]
+    #[test]
+    fn built_in_launch_discards_only_the_worker_external_session() {
+        let h = session_harness("success", true);
+        assert!(discard_external_worker_session_sync(
+            &h.config.db_path,
+            &h.config.session_base,
+            h.task_id
+        )
+        .is_ok());
+        assert!(!h.config.session_base.exists());
+
+        h.seed_resumable();
+        h.edit_refs(|refs| {
+            runner_state::set_external_session(refs, ContinuationSlot::ReviewerR1, "x-ext", "f")
+        });
+        discard_external_worker_session_sync(&h.config.db_path, &h.config.session_base, h.task_id)
+            .unwrap();
+        assert!(h.worker_entry().is_none());
+        assert!(!h.session_file().exists());
+        assert!(runner_state::external_session(&h.refs(), ContinuationSlot::ReviewerR1).is_some());
+    }
+
+    /// External to Grok: the external launch removed the worker
+    /// continuation, so a fresh Grok worker is not refused; its launch drops
+    /// the external entry and unlinks the session file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_to_grok_runner_change_launches_and_drops_the_session() {
+        let mut h = session_harness("success", true);
+        h.edit_refs(|refs| {
+            runner_state::set_continuation(
+                refs,
+                ContinuationSlot::Worker,
+                &ContinuationIdentity {
+                    provider: "codex".into(),
+                    id: "thread-old".into(),
+                },
+            );
+        });
+        let external = dispatch_session_worker(&h).await;
+        external.kill_and_reap().await;
+        assert!(h.session_file().exists());
+        assert!(h.worker_entry().is_some());
+        assert_eq!(
+            grok_fresh_initial_launch_conflict(h.task_id, Some(&h.refs().to_string())),
+            None
+        );
+        // The task comes back for a new worker, now routed to Grok.
+        {
+            let conn = quorum_core::db::open(&h.config.db_path).unwrap();
+            // A new revision gets a new durable worker assignment.
+            conn.execute(
+                "UPDATE tasks SET status='open', assignee=NULL, revision=revision+1 WHERE id=?1",
+                [h.task_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE claims SET active=0 WHERE target=?1",
+                [format!("task#{}", h.task_id)],
+            )
+            .unwrap();
+        }
+        let grok = fake_stdin_holding_agent(h.dir.path(), "fake-grok");
+        h.config.agent_bin = Some(grok.to_string_lossy().into_owned());
+        h.config.model_profiles = std::collections::BTreeMap::from([(
+            "x-ext".into(),
+            crate::serve_config::ModelProfile {
+                runner: "grok".into(),
+                model: "grok-4.5".into(),
+                effort: "high".into(),
+            },
+        )]);
+        let (mut workers, spawned) = dispatch_retry_test_worker(&h.config).await;
+        assert!(spawned, "the Grok worker launches");
+        assert_eq!(workers[0].process_kind(), runner::AgentKind::Grok);
+        assert!(h.worker_entry().is_none());
+        assert!(!h.session_file().exists());
+        for worker in workers.drain(..) {
+            worker.kill_and_reap().await;
+        }
+    }
+
+    /// External dead turn -> provider retry -> delivery: the staged retry
+    /// turn names provider `external` and continuation `worker`, and clearing
+    /// it on delivery must not promote it into `runner_continuation`, so a
+    /// later fresh Grok worker is not refused (spec "Session record": the
+    /// external runner never writes `runner_continuation*`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_retry_delivery_does_not_promote_a_continuation_that_refuses_grok() {
+        let mut h = session_harness("success", true);
+        let dead = dispatch_session_worker(&h).await;
+        let agent = dead.agent_name.clone();
+        // The same pending turn the Phase 4 dead-turn branch builds.
+        let pending_turn = PendingTurn {
+            provider: dead.process_kind().to_string(),
+            model: dead.model.clone(),
+            effort: dead.effort.clone(),
+            prompt: dead.pending_prompt.clone(),
+            turn_kind: dead.pending_turn_kind.clone(),
+            continuation_id: dead.continuation_id.clone(),
+            requested: false,
+        };
+        dead.kill_and_reap().await;
+        assert_eq!(pending_turn.provider, "external");
+        assert_eq!(pending_turn.continuation_id.as_deref(), Some("worker"));
+        let disposition = dispose_dead_turn_runner_worker(
+            &h.config.db_path,
+            h.task_id,
+            &agent,
+            "runner provider/protocol failure",
+            &pending_turn,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            disposition,
+            tasks::DeadTurnRunnerDisposition::ProviderBlocked
+        );
+        assert_eq!(
+            h.refs()[runner_state::RETRY_REF]["continuation_id"],
+            "worker"
+        );
+        {
+            let mut conn = quorum_core::db::open(&h.config.db_path).unwrap();
+            tasks::retry_provider_blocked(&mut conn, h.task_id, "owner", now_unix())
+                .unwrap()
+                .expect("the parked external turn is retried");
+        }
+
+        let retried = dispatch_session_worker(&h).await;
+        let retried_agent = retried.agent_name.clone();
+        retried.kill_and_reap().await;
+        assert!(h.refs().get(runner_state::RETRY_REF).is_some());
+        fire_event_result(
+            &h.config.db_path,
+            &retried_agent,
+            h.task_id,
+            &Event::SignaledDone { pr: "77".into() },
+        )
+        .await
+        .unwrap();
+        let refs = h.refs();
+        assert!(refs.get(runner_state::RETRY_REF).is_none(), "{refs}");
+        assert!(refs.get(runner_state::CONTINUATION_REF).is_none(), "{refs}");
+        assert_eq!(
+            grok_fresh_initial_launch_conflict(h.task_id, Some(&refs.to_string())),
+            None
+        );
+
+        {
+            let conn = quorum_core::db::open(&h.config.db_path).unwrap();
+            conn.execute(
+                "UPDATE tasks SET status='open', assignee=NULL, revision=revision+1 WHERE id=?1",
+                [h.task_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE claims SET active=0 WHERE target=?1",
+                [format!("task#{}", h.task_id)],
+            )
+            .unwrap();
+        }
+        let grok = fake_stdin_holding_agent(h.dir.path(), "fake-grok");
+        h.config.agent_bin = Some(grok.to_string_lossy().into_owned());
+        h.config.model_profiles = std::collections::BTreeMap::from([(
+            "x-ext".into(),
+            crate::serve_config::ModelProfile {
+                runner: "grok".into(),
+                model: "grok-4.5".into(),
+                effort: "high".into(),
+            },
+        )]);
+        let (mut workers, spawned) = dispatch_retry_test_worker(&h.config).await;
+        assert!(
+            spawned,
+            "the Grok worker launches after an external retry delivery"
+        );
+        assert_eq!(workers[0].process_kind(), runner::AgentKind::Grok);
+        for worker in workers.drain(..) {
+            worker.kill_and_reap().await;
+        }
+    }
+
+    /// Rework fed to a live external slot resumes with the turn text; after
+    /// the declaration fingerprint changes it starts fresh with the full role
+    /// prompt followed by the turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_rework_feed_resumes_then_starts_fresh_on_fingerprint_change() {
+        let h = session_harness("success", true);
+        let mut slot = dispatch_session_worker(&h).await;
+        assert_eq!(h.observed(1, "session"), "absent");
+        slot.pr = Some(7);
+        let turn = "Review feedback:\n- handle the empty case\n";
+        feed_worker_turn(&mut slot, turn, &h.config).await.unwrap();
+        wait_for_worker_exit(&mut slot).await;
+        assert_eq!(h.observed(2, "session"), "7");
+        assert_eq!(h.observed(2, "prompt"), turn);
+        assert_eq!(
+            h.journal_provider_and_continuation(&slot.agent_name),
+            ("external".into(), Some("worker".into()))
+        );
+
+        h.seed("x-ext", "0123abcd", true, None);
+        feed_worker_turn(&mut slot, turn, &h.config).await.unwrap();
+        wait_for_worker_exit(&mut slot).await;
+        assert_eq!(h.observed(3, "session"), "absent");
+        assert_eq!(
+            h.observed(3, "prompt"),
+            expected_fresh_prompt(&h, &slot.agent_name, Some(turn)).await
+        );
+        assert_eq!(h.worker_entry().unwrap().fingerprint, h.spec().fingerprint);
+        slot.kill_and_reap().await;
+    }
+
+    /// A resume that ends before any protocol line marks the entry unusable
+    /// through the daemon's normal tick; one that wrote protocol lines leaves
+    /// it unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn external_silent_resume_marks_the_session_unusable_through_the_tick() {
+        std::thread::Builder::new()
+            .name("external-session-tick".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        external_session_tick_case("refuse_resume", false).await;
+                        external_session_tick_case("success", true).await;
+                    })
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn external_session_tick_case(scenario: &str, usable_after: bool) {
+        let h = session_harness(scenario, true);
+        h.seed_resumable();
+        h.restore_needs_info(None);
+        let slot = dispatch_session_worker(&h).await;
+        assert_eq!(h.observed(1, "session"), "13", "{scenario}");
+        let agent_name = slot.agent_name.clone();
+        let mut workers = vec![slot];
+        let wt_mgr = WorktreeManager::new();
+        let mut name_pool = Pool::new_generated();
+        name_pool.acquire_named(&agent_name).unwrap();
+        let mut reviewers = Vec::new();
+        let mut lifetime_roster = LifetimeRoster::new();
+        lifetime_roster.register(&agent_name);
+        tick(
+            &h.config,
+            &wt_mgr,
+            &mut name_pool,
+            &mut workers,
+            &mut reviewers,
+            &mut branch_sync::BranchSyncChecks::default(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut PoisonTracker::new(),
+            &mut ClaimSkipLogLimiter::new(),
+            &mut ClaimSkipLogLimiter::new(),
+            &mut UnrecordableStrikes::new(),
+            &mut ReviewerRespawnBackoff::new(),
+            &mut ProfileCooldown::new(),
+            &mut ReviewerSlotQueue::default(),
+            &mut DrainState::new(),
+            &mut lifetime_roster,
+            &mut None,
+            &mut DecompositionCoordinator::default(),
+            &mut 0,
+            &mut None,
+            &mut None,
+            &mut std::collections::HashSet::new(),
+            &collector::CollectorTracker::default(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.runs(), 1, "{scenario}: no further run within the tick");
+        let entry = h.worker_entry().expect("the record survives the failure");
+        assert_eq!(entry.usable, usable_after, "{scenario}");
+        assert_eq!(entry.profile, "x-ext");
+        for worker in workers.drain(..) {
+            worker.kill_and_reap().await;
+        }
+    }
+
+    // ── External reviewer slot sessions (spec "Session record", "Resume or
+    // fresh start", "Roles": R1 uses `reviewer-r1`, R2 uses `reviewer-r2`) ──
+
+    /// The PR head every session reviewer reviews; publication lookups fail
+    /// before any `gh` child, so the reviewer provisions from `main`.
+    #[cfg(unix)]
+    struct SessionReviewExecutor(String);
+
+    #[cfg(unix)]
+    impl merge::MergeExecutor for SessionReviewExecutor {
+        fn merge(
+            &self,
+            _pr: i64,
+            _repo_dir: &Path,
+            _ctx: &merge::MergeContext,
+        ) -> merge::MergeResult {
+            merge::MergeResult {
+                success: true,
+                message: String::new(),
+                failure_kind: None,
+            }
+        }
+
+        fn head_sha(&self, _pr: i64, _repo_dir: &Path) -> Option<String> {
+            Some(self.0.clone())
+        }
+
+        fn publication_credentials(&self) -> Arc<dyn GithubCredentialSource> {
+            Arc::new(crate::github_credentials::FakeCredentialSource::failing(
+                crate::github_credentials::GithubCredentialError::LookupFailed {
+                    reason: "no publication identity in this fixture".into(),
+                },
+            ))
+        }
+    }
+
+    const SESSION_REVIEW_PR: i64 = 77;
+
+    impl SessionHarness {
+        fn reviewer_slot_dir(&self, slot: ContinuationSlot) -> PathBuf {
+            self.config
+                .session_base
+                .join(self.task_id.to_string())
+                .join(slot.slot_name())
+        }
+
+        fn reviewer_session_file(&self, slot: ContinuationSlot) -> PathBuf {
+            self.reviewer_slot_dir(slot).join("session")
+        }
+
+        fn entry(&self, slot: ContinuationSlot) -> Option<runner_state::ExternalSessionEntry> {
+            runner_state::external_session(&self.refs(), slot)
+        }
+
+        /// Seed `slot`'s resumable entry and session file.
+        fn seed_slot_resumable(&self, slot: ContinuationSlot, contents: &[u8]) {
+            let fingerprint = self.spec().fingerprint.clone();
+            self.edit_refs(|refs| {
+                runner_state::set_external_session(refs, slot, "x-ext", &fingerprint);
+            });
+            session_store::open_slot(
+                &self.config.session_base,
+                self.task_id,
+                session_store_slot(slot),
+            )
+            .unwrap();
+            std::fs::write(self.reviewer_session_file(slot), contents).unwrap();
+        }
+    }
+
+    /// A session harness whose task is in review on PR 77 at `main`'s head.
+    #[cfg(unix)]
+    fn session_review_harness(scenario: &str) -> SessionHarness {
+        let mut h = session_harness(scenario, true);
+        let head = launch_test_git(&h.config.repo_dir, &["rev-parse", "main"])
+            .trim()
+            .to_string();
+        h.config.merge_executor = Arc::new(SessionReviewExecutor(head));
+        let mut conn = quorum_core::db::open(&h.config.db_path).unwrap();
+        let now = now_unix();
+        tasks::claim(&mut conn, "Author", Some(h.task_id), &[], 3600, now - 2)
+            .unwrap()
+            .unwrap();
+        tasks::apply_event(
+            &mut conn,
+            "Author",
+            h.task_id,
+            &Event::SignaledDone {
+                pr: SESSION_REVIEW_PR.to_string(),
+            },
+            now - 1,
+        )
+        .unwrap();
+        h
+    }
+
+    /// Provision one reviewer through the production path and wait for its
+    /// fake CLI to exit. `recover` is daemon-restart recovery of the slot's
+    /// interrupted review (the reviewer continuation).
+    #[cfg(unix)]
+    async fn provision_session_reviewer(
+        h: &SessionHarness,
+        role: &ReviewRole,
+        recover: bool,
+    ) -> SlotState {
+        let head = h
+            .config
+            .merge_executor
+            .head_sha(SESSION_REVIEW_PR, &h.config.repo_dir)
+            .unwrap();
+        let wt_mgr = WorktreeManager::new();
+        let mut names = Pool::new_generated();
+        let mut reviewers = Vec::new();
+        let outcome = provision_reviewer(
+            &h.config,
+            &wt_mgr,
+            &mut names,
+            &mut reviewers,
+            &mut LifetimeRoster::new(),
+            &mut UnrecordableStrikes::new(),
+            &mut ReviewerRespawnBackoff::new(),
+            &mut ProfileCooldown::new(),
+            SESSION_REVIEW_PR,
+            ReviewCounterpart {
+                agent_name: "Author",
+                task_id: h.task_id,
+                branch: "main",
+            },
+            role,
+            &head,
+            recover,
+            if role.is_r2() {
+                ReviewerSlotClaim::InheritR1
+            } else {
+                ReviewerSlotClaim::Fresh
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ReviewerProvisionOutcome::Attached),
+            "{outcome:?}"
+        );
+        let mut slot = reviewers.pop().unwrap();
+        wait_for_worker_exit(&mut slot).await;
+        slot
+    }
+
+    /// End a reviewer process as a daemon restart would: the run stays open
+    /// (interrupted) and startup cleanup has removed its worktree and branch.
+    #[cfg(unix)]
+    async fn interrupt_session_reviewer(h: &SessionHarness, slot: SlotState) {
+        let (worktree, branch) = (slot.worktree_path.clone(), slot.branch.clone());
+        slot.kill_and_reap().await;
+        launch_test_git(
+            &h.config.repo_dir,
+            &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+        );
+        launch_test_git(&h.config.repo_dir, &["branch", "-D", &branch]);
+    }
+
+    fn session_r2_role(r1: &SlotState) -> ReviewRole {
+        ReviewRole::R2 {
+            r1_reviewer: r1.agent_name.clone(),
+            r1_run_id: r1.agent_run_id,
+        }
+    }
+
+    /// R1 and R2 each launch fresh in their own slot directory, write only
+    /// their own entry, remove only their own `runner_continuation*` refs,
+    /// and never read or alter the worker slot's file or entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_r1_and_r2_use_isolated_slot_sessions() {
+        let h = session_review_harness("success");
+        h.seed_resumable();
+        let worker_before = h.worker_entry().unwrap();
+        h.edit_refs(|refs| {
+            for slot in [ContinuationSlot::ReviewerR1, ContinuationSlot::ReviewerR2] {
+                runner_state::set_continuation(
+                    refs,
+                    slot,
+                    &ContinuationIdentity {
+                        provider: "codex".into(),
+                        id: format!("thread-{}", slot.slot_name()),
+                    },
+                );
+            }
+            refs["codex_reviewer_r1_thread_id"] = "thread-legacy-r1".into();
+            runner_state::set_continuation(
+                refs,
+                ContinuationSlot::Worker,
+                &ContinuationIdentity {
+                    provider: "codex".into(),
+                    id: "thread-worker".into(),
+                },
+            );
+        });
+
+        let r1 = provision_session_reviewer(&h, &ReviewRole::R1, false).await;
+        assert_eq!(r1.process_kind(), runner::AgentKind::External);
+        assert_eq!(h.runs(), 1);
+        assert_eq!(h.observed(1, "session"), "absent");
+        assert_eq!(
+            h.observed(1, "dir"),
+            h.reviewer_slot_dir(ContinuationSlot::ReviewerR1)
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(h.observed(1, "prompt"), r1.pending_prompt);
+        assert_eq!(
+            std::fs::read(h.reviewer_session_file(ContinuationSlot::ReviewerR1)).unwrap(),
+            b"turn 1\n"
+        );
+        let refs = h.refs();
+        assert!(
+            refs.get(runner_state::REVIEWER_R1_CONTINUATION_REF)
+                .is_none(),
+            "{refs}"
+        );
+        assert!(refs.get("codex_reviewer_r1_thread_id").is_none(), "{refs}");
+        assert_eq!(
+            refs[runner_state::REVIEWER_R2_CONTINUATION_REF]["id"],
+            "thread-reviewer-r2"
+        );
+        assert_eq!(refs[runner_state::CONTINUATION_REF]["id"], "thread-worker");
+        let r1_entry = h.entry(ContinuationSlot::ReviewerR1).unwrap();
+        assert_eq!(
+            (r1_entry.profile.as_str(), r1_entry.usable),
+            ("x-ext", true)
+        );
+        assert_eq!(r1_entry.fingerprint, h.spec().fingerprint);
+        assert!(h.entry(ContinuationSlot::ReviewerR2).is_none());
+        assert_eq!(
+            h.journal_provider_and_continuation(&r1.agent_name),
+            ("external".into(), Some("reviewer-r1".into()))
+        );
+        assert_eq!(r1.continuation_id.as_deref(), Some("reviewer-r1"));
+
+        let r2_role = session_r2_role(&r1);
+        r1.kill_and_reap().await;
+        let r2 = provision_session_reviewer(&h, &r2_role, false).await;
+        assert_eq!(h.runs(), 2);
+        assert_eq!(h.observed(2, "session"), "absent");
+        assert_eq!(
+            h.observed(2, "dir"),
+            h.reviewer_slot_dir(ContinuationSlot::ReviewerR2)
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(h.reviewer_session_file(ContinuationSlot::ReviewerR2)).unwrap(),
+            b"turn 2\n"
+        );
+        assert!(h
+            .refs()
+            .get(runner_state::REVIEWER_R2_CONTINUATION_REF)
+            .is_none());
+        assert!(h.entry(ContinuationSlot::ReviewerR2).unwrap().usable);
+        assert_eq!(
+            h.journal_provider_and_continuation(&r2.agent_name),
+            ("external".into(), Some("reviewer-r2".into()))
+        );
+        // Neither reviewer touched the other's slot or the worker's.
+        assert_eq!(
+            std::fs::read(h.reviewer_session_file(ContinuationSlot::ReviewerR1)).unwrap(),
+            b"turn 1\n"
+        );
+        assert_eq!(h.entry(ContinuationSlot::ReviewerR1), Some(r1_entry));
+        assert_eq!(std::fs::read(h.session_file()).unwrap(), b"conversation\n");
+        assert_eq!(h.worker_entry(), Some(worker_before));
+        assert_eq!(
+            h.refs()[runner_state::CONTINUATION_REF]["id"],
+            "thread-worker"
+        );
+        r2.kill_and_reap().await;
+    }
+
+    /// Restart recovery of an interrupted external review is the reviewer
+    /// continuation: it resumes the slot's session with the review turn text.
+    /// A later ordinary provision of the same slot starts fresh and removes
+    /// the stale session file first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_reviewer_continuation_resumes_and_other_runs_start_fresh() {
+        for (slot, r2) in [
+            (ContinuationSlot::ReviewerR1, false),
+            (ContinuationSlot::ReviewerR2, true),
+        ] {
+            let h = session_review_harness("success");
+            let r1 = provision_session_reviewer(&h, &ReviewRole::R1, false).await;
+            let role = if r2 {
+                session_r2_role(&r1)
+            } else {
+                ReviewRole::R1
+            };
+            let base = h.runs();
+            let first = if r2 {
+                r1.kill_and_reap().await;
+                let first = provision_session_reviewer(&h, &role, false).await;
+                interrupt_session_reviewer(&h, first).await;
+                h.runs()
+            } else {
+                interrupt_session_reviewer(&h, r1).await;
+                base
+            };
+            let first_prompt = h.observed(first, "prompt");
+            let size_before = std::fs::metadata(h.reviewer_session_file(slot))
+                .unwrap()
+                .len();
+
+            // The run stays open (interrupted); a restarted daemon recovers it.
+            let recovered = provision_session_reviewer(&h, &role, true).await;
+            let n = h.runs();
+            assert_eq!(n, first + 1, "{slot:?}");
+            assert_eq!(
+                h.observed(n, "session"),
+                size_before.to_string(),
+                "{slot:?}"
+            );
+            assert_eq!(h.observed(n, "prompt"), first_prompt, "{slot:?}");
+            assert_eq!(
+                h.observed(n, "dir"),
+                h.reviewer_slot_dir(slot).to_str().unwrap()
+            );
+            assert!(h.entry(slot).unwrap().usable);
+            recovered.kill_and_reap().await;
+
+            // A non-recovery provision is a fresh start on the same slot.
+            {
+                let conn = quorum_core::db::open(&h.config.db_path).unwrap();
+                conn.execute(
+                    "UPDATE agent_runs SET ended_at=?2, end_reason='failed'
+                     WHERE task_id=?1 AND role='reviewer' AND ended_at IS NULL",
+                    rusqlite::params![h.task_id, now_unix()],
+                )
+                .unwrap();
+            }
+            let fresh = provision_session_reviewer(&h, &role, false).await;
+            let n = h.runs();
+            assert_eq!(h.observed(n, "session"), "absent", "{slot:?}");
+            assert_eq!(
+                std::fs::read(h.reviewer_session_file(slot)).unwrap(),
+                format!("turn {n}\n").as_bytes(),
+                "{slot:?}"
+            );
+            fresh.kill_and_reap().await;
+        }
+    }
+
+    /// A resumed reviewer whose CLI refuses its session before any protocol
+    /// line marks only its own slot's entry unusable at teardown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn silent_external_reviewer_resume_marks_only_its_slot_unusable() {
+        let h = session_review_harness("refuse_resume");
+        let r1 = provision_session_reviewer(&h, &ReviewRole::R1, false).await;
+        interrupt_session_reviewer(&h, r1).await;
+        h.seed_resumable();
+        h.seed_slot_resumable(ContinuationSlot::ReviewerR2, b"r2 conversation\n");
+        let recovered = provision_session_reviewer(&h, &ReviewRole::R1, true).await;
+        assert_eq!(h.observed(2, "session"), "7");
+        teardown_reviewer(
+            &h.config,
+            &WorktreeManager::new(),
+            &mut Pool::new_generated(),
+            recovered,
+            "failed",
+        )
+        .await;
+        assert!(!h.entry(ContinuationSlot::ReviewerR1).unwrap().usable);
+        assert!(h.entry(ContinuationSlot::ReviewerR2).unwrap().usable);
+        assert!(h.worker_entry().unwrap().usable);
+    }
+
+    /// Runner change, external -> built-in, per reviewer slot: a reviewer
+    /// launching on a built-in runner drops only its own slot's entry and
+    /// session file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn built_in_reviewer_launch_discards_only_its_slot_session() {
+        let mut h = session_review_harness("success");
+        let claude = fake_stdin_holding_agent(h.dir.path(), "fake-claude");
+        h.config.agent_bin = Some(claude.to_string_lossy().into_owned());
+        h.config.model_profiles = std::collections::BTreeMap::from([(
+            "x-ext".into(),
+            crate::serve_config::ModelProfile {
+                runner: "claude".into(),
+                model: RETRY_TEST_CLAUDE_MODEL.into(),
+                effort: "high".into(),
+            },
+        )]);
+        h.seed_resumable();
+        h.seed_slot_resumable(ContinuationSlot::ReviewerR1, b"r1 conversation\n");
+        h.seed_slot_resumable(ContinuationSlot::ReviewerR2, b"r2 conversation\n");
+
+        let head = h
+            .config
+            .merge_executor
+            .head_sha(SESSION_REVIEW_PR, &h.config.repo_dir)
+            .unwrap();
+        let mut reviewers = Vec::new();
+        let outcome = provision_reviewer(
+            &h.config,
+            &WorktreeManager::new(),
+            &mut Pool::new_generated(),
+            &mut reviewers,
+            &mut LifetimeRoster::new(),
+            &mut UnrecordableStrikes::new(),
+            &mut ReviewerRespawnBackoff::new(),
+            &mut ProfileCooldown::new(),
+            SESSION_REVIEW_PR,
+            ReviewCounterpart {
+                agent_name: "Author",
+                task_id: h.task_id,
+                branch: "main",
+            },
+            &ReviewRole::R1,
+            &head,
+            false,
+            ReviewerSlotClaim::Fresh,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ReviewerProvisionOutcome::Attached),
+            "{outcome:?}"
+        );
+        assert_eq!(reviewers[0].process_kind(), runner::AgentKind::Claude);
+        assert_eq!(h.runs(), 0, "the external CLI never ran");
+        assert!(h.entry(ContinuationSlot::ReviewerR1).is_none());
+        assert!(!h
+            .reviewer_session_file(ContinuationSlot::ReviewerR1)
+            .exists());
+        assert_eq!(
+            std::fs::read(h.reviewer_session_file(ContinuationSlot::ReviewerR2)).unwrap(),
+            b"r2 conversation\n"
+        );
+        assert!(h.entry(ContinuationSlot::ReviewerR2).is_some());
+        assert_eq!(std::fs::read(h.session_file()).unwrap(), b"conversation\n");
+        assert!(h.worker_entry().is_some());
+        for reviewer in reviewers.drain(..) {
+            reviewer.kill_and_reap().await;
+        }
     }
 }

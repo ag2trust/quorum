@@ -1777,6 +1777,8 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 .and_then(|c| c.sandbox.clone())
                 .unwrap_or_else(|| "danger-full-access".to_string());
             let grok = serve_config::resolve_grok_adapter(file_cfg.grok.as_ref())?;
+            let external_runner =
+                serve_config::resolve_external_runner(&file_cfg)?.map(std::sync::Arc::new);
             let agent_mcp = serve_config::resolve_agent_mcp(&file_cfg)?;
 
             // Print the resolved config banner.
@@ -1821,6 +1823,15 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             );
 
             let db = paths::ensure_repo_dir(&r_repo.value)?;
+
+            let state_dir = db
+                .parent()
+                .ok_or_else(|| QuorumError::Io("quorum.db path has no parent directory".into()))?;
+            let r_session_base = serve_config::resolve_session_base(
+                file_cfg.session_base.as_deref(),
+                state_dir,
+                std::path::Path::new(&r_wt.value),
+            )?;
 
             let merge_executor: std::sync::Arc<dyn serve::merge::MergeExecutor> =
                 if let Some(cmd) = merge_cmd {
@@ -1876,6 +1887,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 cap: r_cap.value,
                 repo_dir: std::path::PathBuf::from(r_repo_dir.value),
                 worktree_base: std::path::PathBuf::from(r_wt.value),
+                session_base: r_session_base,
                 names_file: r_names.value.map(std::path::PathBuf::from),
                 agent_bin: r_agent_bin.value,
                 codex_sandbox,
@@ -1923,6 +1935,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 // Set by `run_serve` once the agent MCP listener is bound.
                 agent_mcp_url: None,
                 review_publication: None,
+                external_runner,
             };
             Ok(serve::run_serve(config, agent_mcp)?)
         }

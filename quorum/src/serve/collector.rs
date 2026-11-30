@@ -1780,6 +1780,7 @@ async fn spawn_and_run_classifier(
             claude_allowed_tools: "",
             codex_sandbox: &request.codex_sandbox,
             grok: Default::default(),
+            external: None,
         },
     )
     .await;
@@ -5534,6 +5535,7 @@ esac
                     .collect(),
             },
             repo_dir: repo,
+            session_base: root.join("sessions"),
             worktree_base,
             names_file: None,
             agent_bin: Some(bin.to_string_lossy().into_owned()),
@@ -5573,6 +5575,7 @@ esac
             max_active_graphs: 2,
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
+            external_runner: None,
         };
         (config, instance)
     }
@@ -5595,11 +5598,16 @@ esac
                 let result = rt.block_on(async {
                     let (config, instance) = matrix_config(&root);
                     std::fs::write(root.join("ready"), "").unwrap();
-                    super::super::tick_loop(
-                        &config,
-                        std::process::id() as i64,
-                        instance,
-                        super::super::planner::WritablePathResolver::default(),
+                    // A short lock heartbeat lets lock theft be observed
+                    // promptly instead of after the production 10s interval.
+                    super::super::with_test_lock_heartbeat(
+                        Duration::from_millis(200),
+                        super::super::tick_loop(
+                            &config,
+                            std::process::id() as i64,
+                            instance,
+                            super::super::planner::WritablePathResolver::default(),
+                        ),
                     )
                     .await
                 });

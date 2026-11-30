@@ -750,6 +750,7 @@ mod tests {
                     .collect(),
             },
             repo_dir: repo,
+            session_base: root.join("sessions"),
             worktree_base,
             names_file: None,
             agent_bin: Some(bin.to_string_lossy().into_owned()),
@@ -789,6 +790,7 @@ mod tests {
             max_active_graphs: 2,
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
+            external_runner: None,
         };
         (config, instance)
     }
@@ -813,11 +815,16 @@ mod tests {
         fixture: &LoopFixture,
         trigger: impl FnOnce(&LoopFixture),
     ) -> (quorum_core::error::Result<i32>, i32) {
-        let exit_loop = super::super::tick_loop(
-            &fixture.config,
-            std::process::id() as i64,
-            fixture.instance.clone(),
-            super::super::planner::WritablePathResolver::default(),
+        // A short lock heartbeat lets lock theft be observed promptly
+        // instead of after the production 10s interval.
+        let exit_loop = super::super::with_test_lock_heartbeat(
+            Duration::from_millis(200),
+            super::super::tick_loop(
+                &fixture.config,
+                std::process::id() as i64,
+                fixture.instance.clone(),
+                super::super::planner::WritablePathResolver::default(),
+            ),
         );
         let driver = async {
             let row = wait_for_doctor_row(&fixture.config.db_path).await;
