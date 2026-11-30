@@ -2920,7 +2920,14 @@ mod tests {
             attempt_rows(&conn),
             vec![
                 ("att-g1".into(), 1, "revoked".into(), None, 20, 23),
-                ("att-g2".into(), 2, "active".into(), Some("run-a".into()), 24, 24),
+                (
+                    "att-g2".into(),
+                    2,
+                    "active".into(),
+                    Some("run-a".into()),
+                    24,
+                    24
+                ),
             ]
         );
         assert_eq!(
@@ -2995,7 +3002,14 @@ mod tests {
             rows,
             vec![
                 ("att-a".into(), 0, "revoked".into(), None, 20, 22),
-                ("att-b".into(), 0, "active".into(), Some("run-b".into()), 20, 20),
+                (
+                    "att-b".into(),
+                    0,
+                    "active".into(),
+                    Some("run-b".into()),
+                    20,
+                    20
+                ),
             ]
         );
     }
