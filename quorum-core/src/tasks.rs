@@ -4660,6 +4660,18 @@ where
             completion_provenance,
         ],
     )?;
+    // A new lifecycle generation is a new turn: release every collaboration
+    // attempt still bound to the earlier generation in this same transaction,
+    // so a run that stays live into the new turn is rebound to a fresh attempt
+    // on its next call instead of being left with no usable GitHub tools.
+    if rework_round != task.rework_round {
+        crate::collaboration_admission::revoke_superseded_generation_attempts(
+            &tx,
+            id,
+            rework_round,
+            now,
+        )?;
+    }
     // The merge-gate observation is only meaningful while merging; every
     // lifecycle exit (done, rework, in-review, failed, cancelled) drops it in
     // this same transaction. Terminal writes go through the shared terminal

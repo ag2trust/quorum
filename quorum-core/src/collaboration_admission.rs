@@ -1903,6 +1903,52 @@ pub(crate) fn revoke_dead_run_attempts(tx: &Connection, now: i64, limit: i64) ->
     Ok(attempt_ids.len())
 }
 
+/// Terminalize every `active` attempt of `task_id` bound to a lifecycle
+/// generation other than `generation`, the task's new `rework_round`. The
+/// daemon calls this in the same transaction as the lifecycle write that
+/// advances the generation, so a run that stays live across the new turn (a
+/// sticky worker resumed for the next rework round) is rebound: its stale
+/// binding is released and its next collaboration call issues a fresh attempt
+/// for the new generation. A stale attempt is otherwise inert yet stays bound,
+/// which leaves the live run with every GitHub operation rejected as
+/// `AttemptGenerationSuperseded`.
+///
+/// The stale binding is never reused: it is revoked exactly as
+/// [`revoke_dead_run_attempts`] revokes a dead run's binding (retention ended,
+/// provably unsent rows cancelled, claimed or possibly-sent rows keep their
+/// disposition). Returns the number of attempts terminalized.
+pub(crate) fn revoke_superseded_generation_attempts(
+    tx: &Connection,
+    task_id: i64,
+    generation: i64,
+    now: i64,
+) -> Result<usize> {
+    let attempt_ids: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT attempt_id FROM github_collaboration_attempts
+             WHERE task_id=?1 AND state='active' AND lifecycle_generation<>?2",
+        )?;
+        let rows = statement
+            .query_map(params![task_id, generation], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for attempt_id in &attempt_ids {
+        tx.execute(
+            "UPDATE github_collaboration_attempts
+             SET state='revoked', active_run_id=NULL, expires_at=MIN(expires_at, ?2),
+                 updated_at=?2
+             WHERE attempt_id=?1 AND state='active'",
+            params![attempt_id, now],
+        )?;
+        cancel_unsent_operations(tx, attempt_id, now)?;
+    }
+    if !attempt_ids.is_empty() {
+        crate::review_publication_slots::sync_in_tx(tx, now)?;
+    }
+    Ok(attempt_ids.len())
+}
+
 /// Cancel an attempt's queued rows that provably never reached GitHub.
 fn cancel_unsent_operations(tx: &Connection, attempt_id: &str, now: i64) -> Result<usize> {
     Ok(tx.execute(
@@ -2812,9 +2858,12 @@ mod tests {
     /// stays live while its rework push goes to review and failing checks
     /// start the next rework round for the same author. The run regains
     /// authority under `rework_round` 2, but its attempt is bound to round 1.
-    /// The stale binding is still never reused; the code is now precise.
+    /// Task #507: the daemon's generation-advancing transition rebinds the
+    /// live run in the same transaction — the stale attempt is revoked (never
+    /// reused) and the run's next call is admitted on a fresh attempt bound to
+    /// the new generation.
     #[test]
-    fn candidate_cause_1_rework_round_advance_under_a_live_worker_supersedes_its_attempt() {
+    fn candidate_cause_1_rework_round_advance_under_a_live_worker_rebinds_its_attempt() {
         use crate::lifecycle::Event;
         let (_dir, mut conn) = open_tmp();
         insert_worker_task(&conn, 1, "Worker", WORKER_PR);
@@ -2832,25 +2881,8 @@ mod tests {
             ensure(&mut conn, "run-a", worker, "att-x", 22),
             RunAttemptResolution::Rejected(CollaborationAdmissionError::CapabilityRejected)
         );
-        let checks_failed = Event::ChecksFailed {
-            checks: vec!["container".into()],
-        };
-        let advanced = crate::tasks::apply_event(&mut conn, "daemon", 1, &checks_failed, 23)
-            .unwrap()
-            .task;
-        assert_eq!(
-            (advanced.status.as_str(), advanced.rework_round),
-            ("rework", 2)
-        );
-
-        assert_eq!(
-            ensure(&mut conn, "run-a", worker, "att-g2", 24),
-            RunAttemptResolution::Rejected(
-                CollaborationAdmissionError::AttemptGenerationSuperseded
-            )
-        );
-        // The incident's durable signature: one untouched row, still active
-        // and bound to the live run at the earlier generation.
+        // Negative path: a transition that keeps the generation leaves the
+        // live run's binding untouched.
         assert_eq!(
             attempt_rows(&conn),
             vec![(
@@ -2861,6 +2893,124 @@ mod tests {
                 20,
                 20
             )]
+        );
+        let checks_failed = Event::ChecksFailed {
+            checks: vec!["container".into()],
+        };
+        let advanced = crate::tasks::apply_event(&mut conn, "daemon", 1, &checks_failed, 23)
+            .unwrap()
+            .task;
+        assert_eq!(
+            (advanced.status.as_str(), advanced.rework_round),
+            ("rework", 2)
+        );
+        // The same transaction revoked the round-1 binding and released the
+        // live run, so no stale attempt remains bound to it.
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![("att-g1".into(), 1, "revoked".into(), None, 20, 23)]
+        );
+
+        // The live run is admitted again on a fresh round-2 attempt.
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-g2", 24)),
+            "att-g2"
+        );
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![
+                ("att-g1".into(), 1, "revoked".into(), None, 20, 23),
+                (
+                    "att-g2".into(),
+                    2,
+                    "active".into(),
+                    Some("run-a".into()),
+                    24,
+                    24
+                ),
+            ]
+        );
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-g3", 25)),
+            "att-g2"
+        );
+    }
+
+    /// Task #507 negative path: the generation guard itself is unchanged. A
+    /// binding from an earlier generation that the daemon did not release is
+    /// still rejected with the precise code, never reused for the new turn.
+    #[test]
+    fn earlier_generation_binding_outside_a_daemon_transition_stays_rejected() {
+        let (_dir, mut conn) = open_tmp();
+        insert_worker_task(&conn, 1, "Worker", WORKER_PR);
+        insert_live_worker(&mut conn, 1, "Worker", "run-a", 10);
+        let worker = CollaborationRole::Worker;
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-g0", 20)),
+            "att-g0"
+        );
+        conn.execute("UPDATE tasks SET rework_round=1 WHERE id=1", [])
+            .unwrap();
+        assert_eq!(
+            ensure(&mut conn, "run-a", worker, "att-g1", 21),
+            RunAttemptResolution::Rejected(
+                CollaborationAdmissionError::AttemptGenerationSuperseded
+            )
+        );
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![(
+                "att-g0".into(),
+                0,
+                "active".into(),
+                Some("run-a".into()),
+                20,
+                20
+            )]
+        );
+    }
+
+    /// The daemon-side revoke is scoped to the task's stale generations: the
+    /// current generation and other tasks' attempts are untouched.
+    #[test]
+    fn revoke_superseded_generation_attempts_is_scoped_to_stale_generations() {
+        let (_dir, mut conn) = open_tmp();
+        insert_worker_task(&conn, 1, "Worker", WORKER_PR);
+        insert_worker_task(&conn, 2, "Other", WORKER_PR);
+        insert_live_worker(&mut conn, 1, "Worker", "run-a", 10);
+        insert_live_worker(&mut conn, 2, "Other", "run-b", 10);
+        let worker = CollaborationRole::Worker;
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-a", 20)),
+            "att-a"
+        );
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-b", worker, "att-b", 20)),
+            "att-b"
+        );
+        // Same generation: nothing to revoke.
+        assert_eq!(
+            revoke_superseded_generation_attempts(&conn, 1, 0, 21).unwrap(),
+            0
+        );
+        assert_eq!(
+            revoke_superseded_generation_attempts(&conn, 1, 1, 22).unwrap(),
+            1
+        );
+        let rows = attempt_rows(&conn);
+        assert_eq!(
+            rows,
+            vec![
+                ("att-a".into(), 0, "revoked".into(), None, 20, 22),
+                (
+                    "att-b".into(),
+                    0,
+                    "active".into(),
+                    Some("run-b".into()),
+                    20,
+                    20
+                ),
+            ]
         );
     }
 
