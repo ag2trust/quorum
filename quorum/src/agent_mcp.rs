@@ -1497,6 +1497,10 @@ fn tool_error(code: &str) -> CallToolResult {
         "unauthorized" => "run authority rejected",
         "forbidden_operation" => "tool is forbidden for the current run phase",
         "operation_unavailable" => "tool execution is not available in this delivery",
+        "attempt_generation_superseded" => {
+            "collaboration attempt belongs to an earlier task generation or review head"
+        }
+        "attempt_not_active" => "collaboration attempt is no longer active",
         "operation_not_found" => "operation not found",
         "operation_rejected" => "operation read rejected",
         "invalid_operation" => "tool request rejected",
@@ -2247,6 +2251,23 @@ fn required_env(name: &str, max_bytes: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each stale-attempt cause keeps its own tool-error text instead of the
+    /// generic fallback.
+    #[test]
+    fn stale_attempt_codes_render_distinct_tool_errors() {
+        let text = |code: &str| serde_json::to_value(tool_error(code)).unwrap().to_string();
+        let fallback = text("unknown_code");
+        let superseded = text("attempt_generation_superseded");
+        let not_active = text("attempt_not_active");
+        assert!(
+            superseded.contains("earlier task generation"),
+            "{superseded}"
+        );
+        assert!(not_active.contains("no longer active"), "{not_active}");
+        assert_ne!(superseded, fallback);
+        assert_ne!(not_active, fallback);
+    }
 
     /// The adapter's per-phase inventory, which the launch-time role-tool
     /// check reads through `advertised_tool_names`, is exactly the endpoint's
