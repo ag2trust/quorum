@@ -8,8 +8,11 @@
 
 use super::agent::{self, AgentProc, AgentSpec};
 use super::codex_agent::{CodexProc, CodexSpec};
-use super::runner::{AgentEvent, AgentKind, CapturedOutput, RunnerProc};
+use super::runner::{
+    AdapterConfig, AgentEvent, AgentKind, CapturedOutput, LaunchMode, LaunchRequest, RunnerProc,
+};
 use super::session_log::SessionLog;
+use crate::external_runner_spec::ExternalSpec;
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
@@ -341,6 +344,9 @@ pub enum ArbiterPoll {
 /// Spawn only the provider selected by the durable role assignment. There is no
 /// fallback or model substitution. Mirrors `spawn_planner`'s signature and spawn
 /// machinery; `bare` threads the bare-agent flag through the Claude spawn path.
+/// `external` is the daemon's validated `[external_runner]` declaration; an
+/// external Arbiter launch without one is refused by the adapter.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn_arbiter(
     provider: AgentKind,
     model: &str,
@@ -349,6 +355,7 @@ pub async fn spawn_arbiter(
     prompt: &str,
     bare: bool,
     provider_bin: Option<&str>,
+    external: Option<&ExternalSpec>,
 ) -> std::io::Result<ArbiterSlot> {
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(std::io::Error::new(
@@ -375,11 +382,36 @@ pub async fn spawn_arbiter(
                 std::io::ErrorKind::PermissionDenied,
                 "Grok plan-review arbiter refused: managed Grok lifecycle roles are not enabled",
             )),
+            // Spec "Access levels": the Arbiter is an unmanaged launch, so
+            // `managed: None` selects `restricted` — argv is `args` then
+            // `args_restricted` only (no `args_mcp`, no slot `args_session`),
+            // and Quorum adds no tool flags of its own. The shared adapter
+            // and stream mapping refuse a `blocked` outcome outside a
+            // writing role.
             AgentKind::External => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "external runner adapter not built",
-                ))
+                RunnerProc::launch_restricted_until(
+                    &LaunchRequest {
+                        runner: AgentKind::External,
+                        model,
+                        effort,
+                        worktree: repo,
+                        prompt,
+                        environment: &[],
+                        mode: LaunchMode::Restricted,
+                        continuation_id: None,
+                        managed: None,
+                    },
+                    &AdapterConfig {
+                        executable: provider_bin,
+                        claude_bare: bare,
+                        claude_allowed_tools: "",
+                        codex_sandbox: "read-only",
+                        grok: Default::default(),
+                        external,
+                    },
+                    deadline,
+                )
+                .await?
             }
             AgentKind::Claude => {
                 let spec = AgentSpec {
@@ -491,11 +523,18 @@ pub async fn poll_arbiter(slot: &mut ArbiterSlot) -> Option<ArbiterPoll> {
                 return Some(provider_failure(slot, &reason));
             }
         };
+        // The external runner's terminal text arrives only on its exit-check
+        // record (`terminal.final_text`); it is the sole verdict source.
+        let mut external_terminal_text = None;
         let events = match slot.proc.kind() {
             AgentKind::Claude => super::runner::normalize_claude_line(&raw),
             AgentKind::Codex => super::runner::normalize_codex_line(&raw),
             AgentKind::Grok => super::runner::normalize_grok_line(&raw),
-            AgentKind::External => Vec::new(),
+            AgentKind::External => {
+                let line = slot.proc.normalize_line(&raw);
+                external_terminal_text = line.terminal_text;
+                line.events
+            }
         };
         if let Some(session_log) = slot.session_log.as_mut() {
             session_log.log_raw_and_normalized(&raw, &events);
@@ -535,6 +574,21 @@ pub async fn poll_arbiter(slot: &mut ArbiterSlot) -> Option<ArbiterPoll> {
                 ));
             }
         }
+        if slot.proc.kind() == AgentKind::External {
+            // A stream violation or a failed exit check (including `blocked`,
+            // which is refused outside a writing role) is decided by the
+            // shared adapter; surface its fixed disposition and detail.
+            if let Some(failure) = slot.proc.observed_pre_authoritative_failure() {
+                return Some(provider_failure(
+                    slot,
+                    &format!(
+                        "arbiter provider protocol failed ({}): {}",
+                        failure.disposition(),
+                        failure.detail()
+                    ),
+                ));
+            }
+        }
         if slot.proc.kind() == AgentKind::Claude {
             if let Some(super::stream::Event::Result {
                 result, is_error, ..
@@ -557,7 +611,17 @@ pub async fn poll_arbiter(slot: &mut ArbiterSlot) -> Option<ArbiterPoll> {
                 AgentEvent::TurnFailed { .. } => {
                     return Some(provider_failure(slot, "arbiter provider turn failed"));
                 }
+                // The Arbiter has no needs-info park: blocked is a failure.
+                AgentEvent::TurnBlocked { .. } => {
+                    return Some(provider_failure(slot, "arbiter provider reported blocked"));
+                }
                 AgentEvent::TurnCompleted { .. } => {
+                    if slot.proc.kind() == AgentKind::External {
+                        // Only the declared terminal text is judged, never
+                        // intermediate text events.
+                        slot.response_text = external_terminal_text.take().unwrap_or_default();
+                        return Some(parsed_poll(slot));
+                    }
                     if slot.proc.kind() == AgentKind::Codex {
                         // Codex's terminal is the completed turn; the response is
                         // the latest completed agent_message captured below, not
@@ -585,6 +649,9 @@ pub async fn poll_arbiter(slot: &mut ArbiterSlot) -> Option<ArbiterPoll> {
                 }
                 AgentEvent::CompletedAssistantText { text, .. } => {
                     slot.assistant_events = slot.assistant_events.saturating_add(1);
+                    if slot.proc.kind() == AgentKind::External {
+                        continue;
+                    }
                     if text.len() > MAX_RESPONSE_BYTES {
                         return Some(provider_failure(slot, "arbiter response exceeded 64 KiB"));
                     }
@@ -675,6 +742,56 @@ pub async fn poll_arbiter(slot: &mut ArbiterSlot) -> Option<ArbiterPoll> {
     None
 }
 
+/// External-runner Arbiter fixture shared with the daemon tests: the spec
+/// example (with sessions enabled, so a leaked `args_session` is visible)
+/// launched through a wrapper around the adapter's fake CLI.
+#[cfg(all(test, unix))]
+pub(super) mod external_fixture {
+    use crate::external_runner_spec::{tests::with_session, ExternalRunnerFile, ExternalSpec};
+    use std::path::{Path, PathBuf};
+
+    const FAKE_CLI: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/serve/testdata/external/fake_cli.sh"
+    );
+
+    #[derive(serde::Deserialize)]
+    struct Wrapper {
+        external_runner: ExternalRunnerFile,
+    }
+
+    pub fn spec() -> ExternalSpec {
+        let src = with_session().replacen(
+            "max_line_bytes = 1048576",
+            "max_line_bytes = 1048576\nterminal_exit_secs = 5",
+            1,
+        );
+        assert!(src.contains("terminal_exit_secs"));
+        let file = toml::from_str::<Wrapper>(&src).unwrap().external_runner;
+        ExternalSpec::from_file(&file, None).unwrap()
+    }
+
+    /// Write an `agent_bin` wrapper that runs `scenario` and records argv,
+    /// env, and stdin under the returned observation directory.
+    pub fn runner(dir: &Path, scenario: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let observe = dir.join("observe");
+        std::fs::create_dir_all(&observe).unwrap();
+        let runner = dir.join("external-cli");
+        std::fs::write(
+            &runner,
+            format!(
+                "#!/bin/sh\nFAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_CLI}' \"$@\"\n",
+                observe.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (runner, observe)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +864,7 @@ mod tests {
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
         )
         .await
         .unwrap()
@@ -775,6 +893,7 @@ mod tests {
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
         )
         .await
         .unwrap()
@@ -789,6 +908,204 @@ mod tests {
             .join("\n");
         stream.push_str("\n{\"type\":\"result\",\"result\":\"\",\"is_error\":false}\n");
         stream
+    }
+
+    #[cfg(unix)]
+    async fn spawn_external_arbiter(
+        dir: &Path,
+        spec: &ExternalSpec,
+        scenario: &str,
+    ) -> (ArbiterSlot, std::path::PathBuf) {
+        let (runner, observe) = external_fixture::runner(dir, scenario);
+        let slot = spawn_arbiter(
+            AgentKind::External,
+            "m-1",
+            "high",
+            dir,
+            "bounded prompt",
+            false,
+            runner.to_str(),
+            Some(spec),
+        )
+        .await
+        .unwrap();
+        (slot, observe)
+    }
+
+    #[cfg(unix)]
+    async fn external_arbiter_outcome(scenario: &str) -> ArbiterPoll {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = external_fixture::spec();
+        let (mut slot, _) = spawn_external_arbiter(dir.path(), &spec, scenario).await;
+        let outcome = poll_to_terminal(&mut slot).await;
+        slot.kill_and_reap().await;
+        outcome
+    }
+
+    #[cfg(unix)]
+    fn failure_summary(outcome: ArbiterPoll) -> String {
+        match outcome {
+            ArbiterPoll::ProviderFailed { summary, metrics } => {
+                assert_eq!(metrics.provider, "external");
+                summary
+            }
+            other => panic!("expected a provider failure, got {other:?}"),
+        }
+    }
+
+    /// Spec "Access levels": the Arbiter is restricted — `args` then
+    /// `args_restricted`, never `args_mcp` or `args_session` — and its verdict
+    /// is the terminal `final_text`, not an earlier text event.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_arbiter_launches_restricted_and_judges_terminal_final_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = external_fixture::spec();
+        assert!(spec.args_mcp.is_some() && spec.args_session.is_some());
+        let (mut slot, observe) =
+            spawn_external_arbiter(dir.path(), &spec, "arbiter_verdict").await;
+        match poll_to_terminal(&mut slot).await {
+            ArbiterPoll::Done {
+                verdict: ArbiterVerdict::Approve,
+                metrics,
+            } => {
+                assert_eq!(metrics.provider, "external");
+                assert_eq!(metrics.model, "m-1");
+                assert_eq!(metrics.effort, "high");
+                assert_eq!(
+                    metrics.response_bytes,
+                    r#"{"outcome":"approve"}"#.len() as u64
+                );
+                assert_eq!(metrics.assistant_events, 1);
+            }
+            other => panic!("expected the terminal approve verdict, got {other:?}"),
+        }
+        assert_eq!(slot.usage.uncached_input_tokens, 10);
+        assert_eq!(slot.usage.output_tokens, 5);
+        slot.kill_and_reap().await;
+
+        let argv = std::fs::read_to_string(observe.join("argv")).unwrap();
+        let workspace = dir.path().to_str().unwrap();
+        let expected = [
+            "exec",
+            "--workspace",
+            workspace,
+            "--model",
+            "m-1",
+            "--effort",
+            "high",
+            "-",
+            "--tools",
+            "none",
+        ];
+        assert_eq!(argv.lines().collect::<Vec<_>>(), expected);
+        let env = std::fs::read_to_string(observe.join("env")).unwrap();
+        // The declared `run_capability` mapping is omitted: no managed run.
+        assert!(
+            !env.contains("FAKE_MCP_TOKEN="),
+            "no run capability mapping"
+        );
+        assert_eq!(
+            std::fs::read_to_string(observe.join("stdin")).unwrap(),
+            "bounded prompt"
+        );
+    }
+
+    /// The Arbiter has no needs-info park: a `blocked` outcome is a failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_arbiter_blocked_is_a_provider_failure() {
+        let summary = failure_summary(external_arbiter_outcome("blocked").await);
+        assert!(
+            summary.contains(super::super::external_stream::DETAIL_BLOCKED_OUTSIDE_WRITING_ROLE),
+            "{summary}"
+        );
+        assert!(!summary.contains("Which schema version?"), "{summary}");
+    }
+
+    /// Mapping-rejected streams and exits carry the shared adapter's
+    /// disposition and fixed detail, exactly as the worker path classifies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_arbiter_mapping_rejection_fails_with_adapter_disposition() {
+        use super::super::external_stream::{DETAIL_EXIT_CONTRADICTS, DETAIL_UNSUPPORTED_FORMAT};
+        use super::super::runner::FailureDisposition;
+        for (scenario, disposition, detail) in [
+            (
+                "format_mismatch",
+                FailureDisposition::NonFailover,
+                DETAIL_UNSUPPORTED_FORMAT,
+            ),
+            (
+                "contradicting_exit",
+                FailureDisposition::Unclassified,
+                DETAIL_EXIT_CONTRADICTS,
+            ),
+        ] {
+            let summary = failure_summary(external_arbiter_outcome(scenario).await);
+            assert!(
+                summary.contains(&format!("({disposition})")) && summary.contains(detail),
+                "{scenario}: {summary}"
+            );
+        }
+        let summary = failure_summary(external_arbiter_outcome("exit_without_terminal").await);
+        assert!(
+            summary.contains(&format!("({})", FailureDisposition::NonFailover)),
+            "{summary}"
+        );
+        assert!(!summary.contains("stderr-secret-text"), "{summary}");
+    }
+
+    /// An unparseable terminal text fails exactly as the same text from the
+    /// Claude Arbiter does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_arbiter_invalid_verdict_matches_claude_handling() {
+        // The fixture's `success` terminal text is "final answer".
+        let external = failure_summary(external_arbiter_outcome("success").await);
+        let dir = tempfile::tempdir().unwrap();
+        let mut claude = spawn_fake_claude_arbiter(
+            dir.path(),
+            "{\"type\":\"result\",\"result\":\"final answer\",\"is_error\":false}\n",
+        )
+        .await;
+        let claude_summary = match poll_to_terminal(&mut claude).await {
+            ArbiterPoll::ProviderFailed { summary, .. } => summary,
+            other => panic!("expected a provider failure, got {other:?}"),
+        };
+        claude.kill_and_reap().await;
+        assert_eq!(external, claude_summary);
+    }
+
+    /// Without the daemon's `[external_runner]` declaration the launch is
+    /// refused before any process exists.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_arbiter_without_declaration_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runner, observe) = external_fixture::runner(dir.path(), "arbiter_verdict");
+        let error = match spawn_arbiter(
+            AgentKind::External,
+            "m-1",
+            "high",
+            dir.path(),
+            "bounded prompt",
+            false,
+            runner.to_str(),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("an external Arbiter needs the declaration"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(super::super::external_agent::DETAIL_NO_SPEC),
+            "{error}"
+        );
+        assert!(!observe.join("argv").exists());
     }
 
     #[cfg(unix)]
