@@ -150,6 +150,15 @@ case "${FAKE_CLI_SCENARIO:-success}" in
     printf '%s\n' '{"type":"run.completed","status":"completed","final_text":"{\"outcome\":\"approve\"}","usage":{"input":10,"output":5}}'
     exit 0
     ;;
+  # A collector turn: an intermediate message, then the terminal record the
+  # test wrote verbatim to "$obs/terminal". Only the terminal final_text may
+  # be judged.
+  terminal_record)
+    echo "$start"
+    echo '{"type":"item.completed","item":{"type":"message","text":"intermediate text","id":"m1"}}'
+    cat "$obs/terminal"
+    exit 0
+    ;;
   blocked)
     echo "$start"
     echo '{"type":"run.completed","status":"blocked","blocker":{"question":"Which schema version?","reason":"two migrations conflict","summary":"","details":7},"usage":{"input":4,"output":2}}'
