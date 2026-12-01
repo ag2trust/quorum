@@ -3172,6 +3172,7 @@ fn routed_collector_request(
         .links_assignment(&responsibility_key)
         .then_some(route.assignment.id);
     request.routing = Some(collector::CollectorRouting { route, agent_bins });
+    request.external_runner = config.external_runner.clone();
     Ok(request)
 }
 
@@ -52588,11 +52589,22 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let dir = tempfile::tempdir().unwrap();
         let repo = launch_test_repo(dir.path());
         let (runner, _) = retry_test_claude_runner(dir.path());
-        let config = claude_only_retry_test_config(dir.path(), &repo, &runner);
+        let mut config = claude_only_retry_test_config(dir.path(), &repo, &runner);
         let task_id = seed_retry_test_task(&config, "in-review", serde_json::json!(null));
+        assert!(routed_collector_request(&config, 77, task_id, None, 0)
+            .unwrap()
+            .external_runner
+            .is_none());
+        config.external_runner = Some(Arc::new(arbiter::external_fixture::spec()));
 
         let request = routed_collector_request(&config, 77, task_id, None, 0).unwrap();
 
+        // The daemon's `[external_runner]` declaration travels with the
+        // request so a failover onto an external profile can launch it.
+        assert!(Arc::ptr_eq(
+            request.external_runner.as_ref().unwrap(),
+            config.external_runner.as_ref().unwrap()
+        ));
         let expected = config.agent_bin.clone();
         assert!(expected.is_some());
         assert_eq!(request.agent_bin, expected);
