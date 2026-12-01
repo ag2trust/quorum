@@ -126,6 +126,14 @@ case "${FAKE_CLI_SCENARIO:-success}" in
     echo "$start"
     sleep 30
     ;;
+  # A plan-review verdict in the terminal final_text. The earlier message
+  # carries a different, valid verdict: only the terminal text may be judged.
+  arbiter_verdict)
+    echo "$start"
+    printf '%s\n' '{"type":"item.completed","item":{"type":"message","text":"{\"outcome\":\"reject_source\",\"reason\":\"r\",\"required_decision\":\"d\"}","id":"m1"}}'
+    printf '%s\n' '{"type":"run.completed","status":"completed","final_text":"{\"outcome\":\"approve\"}","usage":{"input":10,"output":5}}'
+    exit 0
+    ;;
   blocked)
     echo "$start"
     echo '{"type":"run.completed","status":"blocked","blocker":{"question":"Which schema version?","reason":"two migrations conflict","summary":"","details":7},"usage":{"input":4,"output":2}}'
