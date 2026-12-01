@@ -137,7 +137,7 @@ opus = 100
 # # Every terminal status the CLI can emit, with the exit code it must accompany.
 # [external_runner.statuses]
 # completed      = { outcome = "success",   exit = 0 }
-# blocked        = { outcome = "blocked",   exit = 5 }   # parks the task as needs-info (worker only)
+# blocked        = { outcome = "blocked",   exit = 5 }   # needs-info park for workers only; a failure in planner/classifier/arbiter/collector roles
 # cancelled      = { outcome = "cancelled", exit = 143 }
 # limit_reached  = { outcome = "failure",   exit = 3, disposition = "non_failover" }
 # internal_error = { outcome = "failure",   exit = 1, disposition = "non_failover" }
