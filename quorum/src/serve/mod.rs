@@ -9395,6 +9395,7 @@ async fn spawn_arbiter_review(
         &prompt,
         config.bare_agent,
         agent_bin_for_kind(config, arbiter_kind),
+        config.external_runner.as_deref(),
     )
     .await
     {
@@ -10425,6 +10426,7 @@ async fn tick_decomposition(
             // An absent URL stays empty and `environment()` refuses it before
             // the provider spawns; there is no stdio fallback.
             agent_mcp_url: config.agent_mcp_url.clone().unwrap_or_default(),
+            db_path: config.db_path.clone(),
         };
         match planner::spawn_planner(
             planner_kind,
@@ -10434,6 +10436,7 @@ async fn tick_decomposition(
             &prompt,
             config.bare_agent,
             agent_bin_for_kind(config, planner_kind),
+            config.external_runner.as_deref(),
             Some(&run),
         )
         .await
@@ -74863,6 +74866,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
         )
         .await
         .unwrap();
@@ -74911,6 +74915,70 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(arbiter_gate_child_count(&db_path, source), (0, 0));
         let (durable_proposal, durable_batch) = arbiter_gate_accepted_columns(&db_path, graph);
         assert!(durable_proposal.is_some() && durable_batch.is_some());
+    }
+
+    /// An external-runner Arbiter's terminal `final_text` verdict reaches the
+    /// same daemon consumer as a Claude/Codex verdict: the arbiter-poll block
+    /// applies it through `apply_arbiter_verdict` and materializes the graph.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_arbiter_verdict_reaches_the_daemon_verdict_consumer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("external-arbiter.db");
+        let proposal = arbiter_gate_proposal();
+        let (source, graph) =
+            arbiter_validating_graph(&db_path, "large", Some("split me"), &proposal);
+        let mut config = pre_review_checks_config(db_path.clone(), dir.path().to_path_buf());
+        config.external_runner = Some(Arc::new(arbiter::external_fixture::spec()));
+        let (runner, _) = arbiter::external_fixture::runner(dir.path(), "arbiter_verdict");
+        let slot = arbiter::spawn_arbiter(
+            runner::AgentKind::External,
+            "m-1",
+            "high",
+            dir.path(),
+            "bounded prompt",
+            false,
+            runner.to_str(),
+            config.external_runner.as_deref(),
+        )
+        .await
+        .unwrap();
+        let mut coordinator = DecompositionCoordinator {
+            graph_id: Some(graph),
+            proposal: Some(proposal),
+            classifications: Some(arbiter_gate_classifications()),
+            arbiter_slot: Some(slot),
+            arbiter_source_task_id: Some(source),
+            ..DecompositionCoordinator::default()
+        };
+
+        for _ in 0..200 {
+            tick_decomposition(&config, &WorktreeManager::new(), &mut coordinator)
+                .await
+                .unwrap();
+            if coordinator.arbiter_slot.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            coordinator.arbiter_slot.is_none(),
+            "the external Arbiter never reached its terminal path"
+        );
+
+        let (state, attempts, hold, status) = arbiter_gate_state(&db_path, graph);
+        assert_eq!(state, "active");
+        assert_eq!(attempts, 0);
+        assert!(hold.is_none());
+        assert_eq!(status, "decomposed");
+        assert_eq!(arbiter_gate_child_count(&db_path, source), (2, 2));
+        let verdicts = arbiter_gate_verdicts(&db_path, graph);
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].0, "arbiter-approve");
+        let summary: serde_json::Value = serde_json::from_str(&verdicts[0].1).unwrap();
+        assert_eq!(summary["verdict"], "approve");
+        assert_eq!(summary["provider"], "external");
+        assert_eq!(summary["model"], "m-1");
     }
 
     #[test]
@@ -75422,6 +75490,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             false,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -75774,6 +75843,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "bounded prompt",
             false,
             planner_runner.to_str(),
+            None,
             None,
         )
         .await
@@ -76299,6 +76369,7 @@ exec /bin/cat '{stdout}'
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -77330,6 +77401,7 @@ exec /bin/cat '{stdout}'
             true,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -77369,6 +77441,7 @@ exec /bin/cat '{stdout}'
             "bounded prompt",
             true,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -77497,6 +77570,7 @@ exec /bin/cat '{stdout}'
             true,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -77540,6 +77614,7 @@ exec /bin/cat '{stdout}'
             "bounded prompt",
             true,
             runner.to_str(),
+            None,
         )
         .await
         .unwrap();
