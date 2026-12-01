@@ -5237,10 +5237,10 @@ mod tests {
         let turn_end = poll_to_terminal(&mut slot).await;
         assert!(matches!(turn_end, PlannerTurnEnd::Complete));
         let invalid = r#"{"outcome":"plan","tasks":"not a list"}"#;
-        let expected = rehydrate_submitted_response(invalid)
-            .err()
-            .expect("invalid submission must not rehydrate")
-            .to_string();
+        let Err(expected) = rehydrate_submitted_response(invalid) else {
+            panic!("invalid submission must not rehydrate");
+        };
+        let expected = expected.to_string();
         let PlannerPoll::ProviderFailed(summary) =
             planner_outcome(&mut slot, turn_end, Some(invalid))
         else {
