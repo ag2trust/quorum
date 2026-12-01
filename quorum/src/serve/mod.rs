@@ -10425,6 +10425,7 @@ async fn tick_decomposition(
             // An absent URL stays empty and `environment()` refuses it before
             // the provider spawns; there is no stdio fallback.
             agent_mcp_url: config.agent_mcp_url.clone().unwrap_or_default(),
+            db_path: config.db_path.clone(),
         };
         match planner::spawn_planner(
             planner_kind,
@@ -10434,6 +10435,7 @@ async fn tick_decomposition(
             &prompt,
             config.bare_agent,
             agent_bin_for_kind(config, planner_kind),
+            config.external_runner.as_deref(),
             Some(&run),
         )
         .await
@@ -75420,6 +75422,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             false,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -75770,6 +75773,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "bounded prompt",
             false,
             planner_runner.to_str(),
+            None,
             None,
         )
         .await
@@ -76295,6 +76299,7 @@ exec /bin/cat '{stdout}'
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -77326,6 +77331,7 @@ exec /bin/cat '{stdout}'
             true,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -77365,6 +77371,7 @@ exec /bin/cat '{stdout}'
             "bounded prompt",
             true,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -77492,6 +77499,7 @@ exec /bin/cat '{stdout}'
             "bounded prompt",
             true,
             runner.to_str(),
+            None,
             None,
         )
         .await
