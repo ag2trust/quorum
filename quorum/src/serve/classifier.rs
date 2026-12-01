@@ -955,7 +955,10 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
         else {
             panic!("external classifier did not complete");
         };
-        assert_eq!(response, "", "interim message text must not be the response");
+        assert_eq!(
+            response, "",
+            "interim message text must not be the response"
+        );
         assert!(slot.response_text.is_empty());
         assert!(parse_validated_response(&response, &slot.pending_task_ids).is_err());
         assert_eq!(slot.usage.output_tokens, 5);

@@ -72703,8 +72703,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             },
         )]);
         config.routing.classifier = [("ext".to_string(), 100u8)].into_iter().collect();
-        let (cli, observe) =
-            arbiter::external_fixture::runner(dir.path(), scenario);
+        let (cli, observe) = arbiter::external_fixture::runner(dir.path(), scenario);
         let cli = cli.to_string_lossy().into_owned();
         let provider_bin = move |kind| match kind {
             runner::AgentKind::External => Some(cli.clone()),
@@ -72738,7 +72737,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        assert!(observe.join("argv").exists(), "{scenario}: the external CLI must run");
+        assert!(
+            observe.join("argv").exists(),
+            "{scenario}: the external CLI must run"
+        );
         let conn = quorum_core::db::open(&db_path).unwrap();
         assert_eq!(
             quorum_core::classify::unclassified_tasks(&conn)
@@ -72759,7 +72761,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             "{scenario}: a missing terminal response must be recorded as a classifier failure"
         );
         assert_eq!(state.errors, 1, "{scenario}");
-        assert!(state.backoff.is_some(), "{scenario}: a classifier failure backs off");
+        assert!(
+            state.backoff.is_some(),
+            "{scenario}: a classifier failure backs off"
+        );
     }
 
     #[cfg(unix)]
