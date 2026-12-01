@@ -308,8 +308,16 @@ pub async fn drain_classifier_events(slot: &mut ClassifierSlot) -> Option<Classi
             }
             slot.response_text = text.clone();
         }
+        // An external run's response is only its terminal `final_text`
+        // (`line.terminal_text`, captured above). Interim message text is
+        // never a classification: a `run.completed` without `final_text`
+        // leaves the response empty, which fails validation as a classifier
+        // failure.
+        let external = slot.proc.kind() == AgentKind::External;
         for event in line.events {
             match event {
+                AgentEvent::AssistantText { .. } | AgentEvent::CompletedAssistantText { .. }
+                    if external => {}
                 AgentEvent::TurnFailed { message, .. } => {
                     let message = line.terminal_text.as_deref().unwrap_or(&message);
                     let detail = if message.is_empty() {
@@ -931,6 +939,27 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
         );
         let stdin = std::fs::read_to_string(observe.join("stdin")).unwrap();
         assert!(stdin.contains("classify me"), "{stdin}");
+    }
+
+    /// A successful `run.completed` without `final_text` declares no response:
+    /// the interim message text before it (valid classification JSON) must
+    /// never become the classification.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_classifier_completed_without_final_text_has_an_empty_response() {
+        let (_temp, mut slot, _observe) =
+            spawn_external_classifier("classification_message_then_completed_without_final_text")
+                .await;
+        let Some(ClassifierResult::Done(response)) =
+            drain_classifier_until_terminal(&mut slot).await
+        else {
+            panic!("external classifier did not complete");
+        };
+        assert_eq!(response, "", "interim message text must not be the response");
+        assert!(slot.response_text.is_empty());
+        assert!(parse_validated_response(&response, &slot.pending_task_ids).is_err());
+        assert_eq!(slot.usage.output_tokens, 5);
+        slot.kill_and_reap().await;
     }
 
     #[cfg(unix)]

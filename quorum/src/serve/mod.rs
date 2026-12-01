@@ -72658,7 +72658,20 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     /// interim text as the classification.
     #[cfg(unix)]
     #[tokio::test]
-    async fn external_classifier_exit_without_terminal_never_stores_interim_text() {
+    async fn external_classifier_without_terminal_text_never_stores_interim_text() {
+        // Interim message text classifies task 1 validly in both scenarios:
+        // a clean exit with no terminal, and a successful `run.completed`
+        // with no `final_text` member.
+        for scenario in [
+            "classification_message_then_exit",
+            "classification_message_then_completed_without_final_text",
+        ] {
+            external_classifier_never_stores_interim_text(scenario).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn external_classifier_never_stores_interim_text(scenario: &str) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("external-classifier.db");
         let task_id = {
@@ -72691,7 +72704,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         )]);
         config.routing.classifier = [("ext".to_string(), 100u8)].into_iter().collect();
         let (cli, observe) =
-            arbiter::external_fixture::runner(dir.path(), "classification_message_then_exit");
+            arbiter::external_fixture::runner(dir.path(), scenario);
         let cli = cli.to_string_lossy().into_owned();
         let provider_bin = move |kind| match kind {
             runner::AgentKind::External => Some(cli.clone()),
@@ -72704,7 +72717,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         loop {
             assert!(
                 std::time::Instant::now() < deadline,
-                "external classifier never reached a terminal outcome"
+                "{scenario}: external classifier never reached a terminal outcome"
             );
             tick_classifier(
                 &config,
@@ -72725,14 +72738,14 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        assert!(observe.join("argv").exists(), "the external CLI must run");
+        assert!(observe.join("argv").exists(), "{scenario}: the external CLI must run");
         let conn = quorum_core::db::open(&db_path).unwrap();
         assert_eq!(
             quorum_core::classify::unclassified_tasks(&conn)
                 .unwrap()
                 .len(),
             1,
-            "interim message text must not be stored as the classification"
+            "{scenario}: interim message text must not be stored as the classification"
         );
         let errors: i64 = conn
             .query_row(
@@ -72743,10 +72756,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             .unwrap();
         assert_eq!(
             errors, 1,
-            "the exit without a terminal must be recorded as a classifier failure"
+            "{scenario}: a missing terminal response must be recorded as a classifier failure"
         );
-        assert_eq!(state.errors, 1);
-        assert!(state.backoff.is_some(), "a classifier failure backs off");
+        assert_eq!(state.errors, 1, "{scenario}");
+        assert!(state.backoff.is_some(), "{scenario}: a classifier failure backs off");
     }
 
     #[cfg(unix)]

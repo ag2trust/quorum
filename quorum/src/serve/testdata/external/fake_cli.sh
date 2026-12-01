@@ -53,6 +53,15 @@ case "${FAKE_CLI_SCENARIO:-success}" in
     printf '%s\n' '{"type":"item.completed","item":{"type":"message","text":"{\"tasks\":[{\"task_id\":1,\"complexity\":2,\"size\":\"S\",\"size_reason\":\"one focused test seam\",\"ready\":true,\"not_ready_reason\":null}]}","id":"m1"}}'
     exit 0
     ;;
+  classification_message_then_completed_without_final_text)
+    # Interim message text carrying valid classification JSON for task 1,
+    # then a successful run.completed with no final_text member and a clean
+    # exit: the terminal declares no response, so nothing may be stored.
+    echo "$start"
+    printf '%s\n' '{"type":"item.completed","item":{"type":"message","text":"{\"tasks\":[{\"task_id\":1,\"complexity\":2,\"size\":\"S\",\"size_reason\":\"one focused test seam\",\"ready\":true,\"not_ready_reason\":null}]}","id":"m1"}}'
+    echo '{"type":"run.completed","status":"completed","usage":{"input":10,"output":5}}'
+    exit 0
+    ;;
   non_json)
     echo "$start"
     echo 'plain words, not json'
