@@ -40,10 +40,22 @@ pub struct ClassifierSlot {
 impl ClassifierSlot {
     /// Classify a failed turn before the slot is reaped, keeping any usage
     /// carried by the records this consumes.
+    ///
+    /// An external stream that ended without a terminal event records no
+    /// failure of its own: the spec exit check (a declared
+    /// `exits_without_terminal` disposition, or the adapter's fixed one)
+    /// decides it from the exit status, exactly as the worker and collector
+    /// paths do.
     pub async fn failure_evidence(&mut self) -> Option<super::runner::RunnerFailure> {
         let (failure, captured) = self.proc.failed_turn_evidence().await;
         add_captured_usage(&mut self.usage, self.proc.kind(), captured);
-        failure
+        if failure.is_some() || self.proc.kind() != AgentKind::External {
+            return failure;
+        }
+        match self.proc.try_wait() {
+            Ok(Some(status)) => self.proc.classify_pre_authoritative_exit(status),
+            _ => None,
+        }
     }
 
     /// Terminate and reap the provider before dropping the isolated workspace.
@@ -931,6 +943,58 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
             "a blocked classifier turn must fail"
         );
         slot.kill_and_reap().await;
+    }
+
+    /// An external classifier whose stream ends without a terminal event is
+    /// decided by the spec exit check, as the worker path decides it: a
+    /// declared `exits_without_terminal` code keeps its declared disposition,
+    /// and an undeclared clean exit gets the adapter's fixed EOF disposition.
+    /// Both daemon classifier paths read this through `failure_evidence`
+    /// after observing the exit and a drain that found no terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_classifier_exit_without_terminal_applies_the_exit_check() {
+        use super::super::external_stream::DETAIL_EOF_BEFORE_TERMINAL;
+        use super::super::runner::FailureDisposition;
+
+        for (scenario, disposition, detail) in [
+            // Declared `exits_without_terminal` entry (`2 = "non_failover"`).
+            (
+                "exit_without_terminal",
+                FailureDisposition::NonFailover,
+                "external runner exited with 2 without a terminal event",
+            ),
+            // Interim message text, then a clean exit with no terminal.
+            (
+                "classification_message_then_exit",
+                FailureDisposition::RetryableSameRoute,
+                DETAIL_EOF_BEFORE_TERMINAL,
+            ),
+        ] {
+            let (_temp, mut slot, _observe) = spawn_external_classifier(scenario).await;
+            // The daemon's fallback condition: the process exited and a
+            // drain produced no terminal result.
+            tokio::time::timeout(TEST_BOUNDARY_TIMEOUT, async {
+                loop {
+                    let exited = matches!(slot.proc.try_wait(), Ok(Some(_)));
+                    let drained = drain_classifier_events(&mut slot).await;
+                    assert!(drained.is_none(), "{scenario}: no terminal result");
+                    if exited {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("external classifier must exit");
+            let failure = slot
+                .failure_evidence()
+                .await
+                .unwrap_or_else(|| panic!("{scenario}: exit check must decide the failure"));
+            assert_eq!(failure.disposition(), disposition, "{scenario}");
+            assert_eq!(failure.detail(), detail, "{scenario}");
+            slot.kill_and_reap().await;
+        }
     }
 
     #[cfg(unix)]
