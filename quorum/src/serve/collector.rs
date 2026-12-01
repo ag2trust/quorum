@@ -23,6 +23,7 @@ use super::role_failover::{settle, RouteFailure};
 use super::runner::{
     AdapterConfig, AgentEvent, AgentKind, LaunchMode, LaunchRequest, RunnerFailure, RunnerProc,
 };
+use crate::external_runner_spec::ExternalSpec;
 use crate::github_credentials::{GithubCredentialSource, LocalDefaultCredentialSource};
 use quorum_core::clock;
 use quorum_core::error::{QuorumError, Result};
@@ -54,6 +55,9 @@ pub const COLLECTOR_VERSION: &str = "v3";
 /// Hard wall-clock cap on the classifier turn. Post-merge, so failing here
 /// leaves the merged task alone — the observable surface is `review_collection_runs`.
 const CLASSIFIER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Upper bound on waiting for an external runner's exit status after its
+/// stream ended without a terminal event, so the exit check can classify it.
+const EXTERNAL_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 /// Bound each collector turn's provider output before it can be normalized,
 /// retained for response repair, or parsed for salvage. Keep this aligned with
@@ -962,6 +966,11 @@ pub struct CollectionRequest {
     /// Provider failover state for a daemon run. `None` keeps the request on
     /// its one configured route, as the one-shot CLI path does.
     pub routing: Option<CollectorRouting>,
+    /// The daemon's validated `[external_runner]` declaration, used only when
+    /// the routed collector profile names the `external` runner. `None` on the
+    /// one-shot CLI path; an external launch without one is refused by the
+    /// adapter.
+    pub external_runner: Option<Arc<ExternalSpec>>,
     /// Token source for every `gh` child this collector spawns. Fetched at
     /// call time and set only via `GH_TOKEN` on that one child; see
     /// [`crate::github_credentials`]. The daemon path injects the daemon's
@@ -989,6 +998,7 @@ impl fmt::Debug for CollectionRequest {
             .field("env_vars", &self.env_vars)
             .field("tracker", &self.tracker)
             .field("routing", &self.routing)
+            .field("external_runner", &self.external_runner.is_some())
             .field("credentials", &"<GithubCredentialSource>")
             .finish()
     }
@@ -1033,6 +1043,7 @@ impl CollectionRequest {
             env_vars: vec![],
             tracker: None,
             routing: None,
+            external_runner: None,
             credentials: Arc::new(LocalDefaultCredentialSource::new(None)),
         }
     }
@@ -1780,7 +1791,7 @@ async fn spawn_and_run_classifier(
             claude_allowed_tools: "",
             codex_sandbox: &request.codex_sandbox,
             grok: Default::default(),
-            external: None,
+            external: request.external_runner.as_deref(),
         },
     )
     .await;
@@ -1819,6 +1830,9 @@ async fn spawn_and_run_classifier(
     };
 
     let deadline = tokio::time::Instant::now() + CLASSIFIER_TIMEOUT;
+    // An external runner's response is only the exit-checked terminal text
+    // (`terminal.final_text`), never an intermediate text event.
+    let external = proc.kind() == AgentKind::External;
     let mut response_text = String::new();
     let mut stdout_bytes = 0usize;
     let mut usage_total = super::runner::TokenUsage::default();
@@ -1864,6 +1878,9 @@ async fn spawn_and_run_classifier(
                 let mut terminal = None;
                 for event in line.events {
                     match event {
+                        AgentEvent::AssistantText { .. }
+                        | AgentEvent::CompletedAssistantText { .. }
+                            if external => {}
                         AgentEvent::AssistantText { text } => {
                             if response_text.len().saturating_add(text.len())
                                 > MAX_COLLECTOR_RESPONSE_BYTES
@@ -1891,8 +1908,21 @@ async fn spawn_and_run_classifier(
                                 "classifier returned an error: {message}"
                             ))))
                         }
+                        // The collector has no needs-info park: blocked is a
+                        // failure.
+                        AgentEvent::TurnBlocked { .. } if external => {
+                            terminal =
+                                Some(Err(QuorumError::Io("classifier reported blocked".into())))
+                        }
                         _ => {}
                     }
+                }
+                // A stream violation or failed exit check (including
+                // `blocked`, refused outside a writing role) is decided by
+                // the shared adapter; it fails the turn whatever text came
+                // before it.
+                if external && proc.observed_pre_authoritative_failure().is_some() {
+                    break Err(QuorumError::Io("classifier protocol failed".into()));
                 }
                 if let Some(result) = terminal {
                     break result;
@@ -1934,11 +1964,30 @@ async fn spawn_and_run_classifier(
     // Reaping can drain a terminal event raced by the timeout. It remains
     // lifecycle-inert, but its usage is still durable telemetry.
     let kind = proc.kind();
-    let (failure, mut captured) = if outcome.is_err() {
+    let (mut failure, mut captured) = if outcome.is_err() {
         proc.failed_turn_evidence().await
     } else {
         (None, Vec::new())
     };
+    // An external stream that ended without a terminal event is decided by
+    // the spec exit check, which needs the exit status: wait for it within
+    // the turn's remaining wall-clock (bounded), then classify.
+    if external && outcome.is_err() && failure.is_none() {
+        let wait_until = deadline.min(tokio::time::Instant::now() + EXTERNAL_EXIT_WAIT);
+        loop {
+            match proc.try_wait() {
+                Ok(Some(status)) => {
+                    captured.extend(proc.finalize_pre_authoritative_evidence().await);
+                    failure = proc.classify_pre_authoritative_exit(status);
+                    break;
+                }
+                Ok(None) if tokio::time::Instant::now() < wait_until => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => break,
+            }
+        }
+    }
     captured.extend(proc.kill_and_reap().await);
     if let Some(reaping) = owned {
         reaping
@@ -1946,6 +1995,16 @@ async fn spawn_and_run_classifier(
             .release(&request.db_path, &reaping.agent)
             .await;
     }
+    // Surface the adapter's fixed disposition and detail for a decided
+    // external failure, as the other restricted external launches do.
+    let outcome = match (&failure, outcome) {
+        (Some(failure), Err(_)) if external => Err(QuorumError::Io(format!(
+            "classifier protocol failed ({}): {}",
+            failure.disposition(),
+            failure.detail()
+        ))),
+        (_, outcome) => outcome,
+    };
     let mut turn = finalize_classifier_turn(kind, captured, outcome, usage_total);
     turn.failure = failure;
     turn
@@ -3713,6 +3772,7 @@ mod tests {
             env_vars,
             tracker: None,
             routing: None,
+            external_runner: None,
             credentials: Arc::new(LocalDefaultCredentialSource::new(None)),
         }
     }
@@ -4537,6 +4597,7 @@ mod tests {
             env_vars: vec![],
             tracker: None,
             routing: None,
+            external_runner: None,
             credentials: Arc::new(LocalDefaultCredentialSource::new(None)),
         };
         let result = run_collection(&retry).await;
@@ -5736,5 +5797,289 @@ esac
             bump_schema(&root.join("quorum.db"));
         })
         .await;
+    }
+
+    // ── External runner collector ────────────────────────────────────────
+
+    /// A collection on an `external` profile, launched through the shared
+    /// adapter's fake CLI. `terminal` (if any) is the verbatim terminal record
+    /// the `terminal_record` scenario emits.
+    #[cfg(unix)]
+    fn external_request(
+        dir: &Path,
+        db: &Path,
+        pr: i64,
+        scenario: &str,
+        terminal: Option<&str>,
+    ) -> (CollectionRequest, PathBuf) {
+        use super::super::arbiter::external_fixture;
+        let (runner, observe) = external_fixture::runner(dir, scenario);
+        if let Some(terminal) = terminal {
+            std::fs::write(observe.join("terminal"), format!("{terminal}\n")).unwrap();
+        }
+        let mut request = CollectionRequest::new(
+            pr,
+            None,
+            None,
+            db.to_path_buf(),
+            dir.to_path_buf(),
+            Some(runner.to_string_lossy().into_owned()),
+            true,
+        )
+        .with_collector("external", "external", "m-1", "high", "danger-full-access");
+        request.external_runner = Some(Arc::new(external_fixture::spec()));
+        (request, observe)
+    }
+
+    #[cfg(unix)]
+    fn external_terminal(final_text: &str) -> String {
+        serde_json::json!({
+            "type": "run.completed",
+            "status": "completed",
+            "final_text": final_text,
+            "usage": {"input": 10, "output": 5},
+        })
+        .to_string()
+    }
+
+    #[cfg(unix)]
+    fn finding_projection(db: &Path, pr: i64) -> Vec<(String, String, String, String)> {
+        let conn = db::open(db).unwrap();
+        review_findings::list_for_pr(&conn, pr)
+            .unwrap()
+            .into_iter()
+            .map(|finding| {
+                (
+                    finding.kind,
+                    finding.reviewer,
+                    finding.text,
+                    format!("{:?}", finding.evidence),
+                )
+            })
+            .collect()
+    }
+
+    /// Spec "Access levels": the collector is restricted — `args` then
+    /// `args_restricted`, never `args_mcp` or `args_session`, and no Quorum
+    /// tool flags — and its terminal `final_text` reaches the same findings
+    /// parsing and persistence as the same envelope from a Claude collector.
+    /// The daemon tracker adopts and releases the external process group.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_collector_launches_restricted_and_stores_terminal_findings() {
+        let dir = setup_git_dir();
+        let db = dir.path().join("q.db");
+        let _ = db::open(&db).unwrap();
+        let envelope = response(
+            vec![finding("blocking", 101), finding("suggestion", 101)],
+            vec![],
+        );
+        let (mut request, observe) = external_request(
+            dir.path(),
+            &db,
+            601,
+            "terminal_record",
+            Some(&external_terminal(&envelope)),
+        );
+        let spec = request.external_runner.clone().unwrap();
+        assert!(spec.args_mcp.is_some() && spec.args_session.is_some());
+        let tracker = CollectorTracker::default();
+        request.tracker = Some(tracker.clone());
+
+        let outcome = run_live(&request).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Success);
+        assert_eq!(outcome.findings_count, 2);
+        assert!(outcome.error.is_none());
+        assert!(rows_with_role(&db, JOURNAL_ROLE).is_empty());
+        assert!(tracker.state().owned.is_empty());
+
+        let argv = std::fs::read_to_string(observe.join("argv")).unwrap();
+        let workspace = dir.path().to_str().unwrap();
+        assert_eq!(
+            argv.lines().collect::<Vec<_>>(),
+            [
+                "exec",
+                "--workspace",
+                workspace,
+                "--model",
+                "m-1",
+                "--effort",
+                "high",
+                "-",
+                "--tools",
+                "none",
+            ]
+        );
+        let env = std::fs::read_to_string(observe.join("env")).unwrap();
+        assert!(
+            !env.contains("FAKE_MCP_TOKEN="),
+            "no run capability mapping"
+        );
+        let stdin = std::fs::read_to_string(observe.join("stdin")).unwrap();
+        assert!(stdin.contains("post-merge review-analytics classifier"));
+
+        let conn = db::open(&db).unwrap();
+        let run = review_findings::get_run(&conn, 601).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Success);
+        assert_eq!(run.collector_model, "m-1");
+        drop(conn);
+
+        // The same envelope from the Claude collector persists the same rows.
+        let claude_db = dir.path().join("claude.db");
+        let _ = db::open(&claude_db).unwrap();
+        let mut claude = live_request(dir.path(), &claude_db, 601, None, false);
+        claude
+            .env_vars
+            .push(("FAKE_AGENT_COLLECTOR_RESPONSE".to_string(), envelope));
+        run_live(&claude).await.unwrap();
+        let external_rows = finding_projection(&db, 601);
+        assert_eq!(external_rows.len(), 2);
+        assert_eq!(external_rows, finding_projection(&claude_db, 601));
+    }
+
+    /// Invalid findings output from the external terminal text takes the
+    /// same repair-then-fail path, with the same recorded error, as the same
+    /// text from the Claude collector. The intermediate message is never
+    /// judged.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_collector_invalid_output_matches_claude_handling() {
+        let dir = setup_git_dir();
+        let db = dir.path().join("q.db");
+        let _ = db::open(&db).unwrap();
+        let (request, observe) = external_request(
+            dir.path(),
+            &db,
+            602,
+            "terminal_record",
+            Some(&external_terminal("not findings")),
+        );
+        let external = run_live(&request).await.unwrap_err().to_string();
+        let stdin = std::fs::read_to_string(observe.join("stdin")).unwrap();
+        assert!(stdin.contains("## Response repair"), "one repair turn ran");
+        assert!(!external.contains("intermediate text"), "{external}");
+
+        let claude_db = dir.path().join("claude.db");
+        let _ = db::open(&claude_db).unwrap();
+        let mut claude = live_request(dir.path(), &claude_db, 602, None, false);
+        claude.env_vars.extend([
+            (
+                "FAKE_AGENT_COLLECTOR_RESPONSE".to_string(),
+                "not findings".to_string(),
+            ),
+            (
+                "FAKE_AGENT_COLLECTOR_REPAIR_RESPONSE".to_string(),
+                "not findings".to_string(),
+            ),
+        ]);
+        let claude = run_live(&claude).await.unwrap_err().to_string();
+        assert_eq!(external, claude);
+
+        let run = |db: &Path| {
+            let conn = db::open(db).unwrap();
+            review_findings::get_run(&conn, 602).unwrap().unwrap()
+        };
+        let (external_run, claude_run) = (run(&db), run(&claude_db));
+        assert_eq!(external_run.status, RunStatus::Failed);
+        assert!(external_run.error.is_some());
+        assert_eq!(external_run.error, claude_run.error);
+        assert_eq!(finding_projection(&db, 602), vec![]);
+    }
+
+    /// The collector has no needs-info park: a `blocked` outcome fails the
+    /// run with the adapter's fixed disposition and detail, and the blocker
+    /// text never reaches the run record.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_collector_blocked_is_a_failure() {
+        use super::super::external_stream::DETAIL_BLOCKED_OUTSIDE_WRITING_ROLE;
+        use super::super::runner::FailureDisposition;
+        let dir = setup_git_dir();
+        let db = dir.path().join("q.db");
+        let _ = db::open(&db).unwrap();
+        let (request, _) = external_request(dir.path(), &db, 603, "blocked", None);
+
+        let error = run_live(&request).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("({})", FailureDisposition::NonFailover))
+                && error.contains(DETAIL_BLOCKED_OUTSIDE_WRITING_ROLE),
+            "{error}"
+        );
+        assert!(!error.contains("Which schema version?"), "{error}");
+        let conn = db::open(&db).unwrap();
+        let run = review_findings::get_run(&conn, 603).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(finding_projection(&db, 603), vec![]);
+    }
+
+    /// Mapping-rejected streams and exits fail the turn with the shared
+    /// adapter's disposition and fixed detail — the same classification the
+    /// worker path uses — and never with CLI stderr text.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_collector_mapping_rejection_fails_with_adapter_disposition() {
+        use super::super::external_stream::{DETAIL_EXIT_CONTRADICTS, DETAIL_UNSUPPORTED_FORMAT};
+        use super::super::runner::FailureDisposition;
+        let dir = setup_git_dir();
+        let db = dir.path().join("q.db");
+        let _ = db::open(&db).unwrap();
+        for (pr, scenario, disposition, detail) in [
+            (
+                604,
+                "format_mismatch",
+                FailureDisposition::NonFailover,
+                Some(DETAIL_UNSUPPORTED_FORMAT),
+            ),
+            (
+                605,
+                "contradicting_exit",
+                FailureDisposition::Unclassified,
+                Some(DETAIL_EXIT_CONTRADICTS),
+            ),
+            (
+                606,
+                "exit_without_terminal",
+                FailureDisposition::NonFailover,
+                None,
+            ),
+        ] {
+            let scenario_dir = dir.path().join(scenario);
+            std::fs::create_dir_all(&scenario_dir).unwrap();
+            let (request, _) = external_request(&scenario_dir, &db, pr, scenario, None);
+            let error = run_live(&request).await.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("({disposition})")),
+                "{scenario}: {error}"
+            );
+            if let Some(detail) = detail {
+                assert!(error.contains(detail), "{scenario}: {error}");
+            }
+            assert!(!error.contains("stderr-secret-text"), "{scenario}: {error}");
+            let conn = db::open(&db).unwrap();
+            let run = review_findings::get_run(&conn, pr).unwrap().unwrap();
+            assert_eq!(run.status, RunStatus::Failed, "{scenario}");
+        }
+    }
+
+    /// The daemon tracker journals and drains an external collector's
+    /// process group exactly as it does a built-in classifier's.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracked_external_collector_is_journaled_and_drained() {
+        let dir = setup_git_dir();
+        let db = dir.path().join("q.db");
+        let _ = db::open(&db).unwrap();
+        let tracker = CollectorTracker::default();
+        let (request, _) = external_request(dir.path(), &db, 607, "hang", None);
+        tracker.spawn_with(request, Some(synthetic_inputs(607)));
+        let row = wait_for_row(&db, JOURNAL_ROLE).await;
+        assert!(row.agent.starts_with("#collector-607-"), "{row:?}");
+        let pgid = row.pid.unwrap();
+        assert!(group_alive(pgid), "journaled external collector is live");
+
+        tracker.drain(&db).await;
+        assert!(!group_alive(pgid), "drain killed the external group");
+        assert!(rows_with_role(&db, JOURNAL_ROLE).is_empty());
+        assert!(tracker.state().owned.is_empty());
     }
 }
