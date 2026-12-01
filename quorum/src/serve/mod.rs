@@ -30590,13 +30590,21 @@ fn routed_provider_executable_in_path(
     path: Option<&std::ffi::OsStr>,
 ) -> std::result::Result<String, runner::RunnerFailure> {
     let requested = match (agent_bin_for_kind(config, kind), kind) {
+        // Mirror the external adapter's launch refusal order: the declaration
+        // is required even when agent_bin would replace its executable.
+        (agent_bin, runner::AgentKind::External) => {
+            let spec = config
+                .external_runner
+                .as_deref()
+                .ok_or_else(|| fallback_launch_failure(external_agent::DETAIL_NO_SPEC))?;
+            agent_bin
+                .or(spec.executable.as_deref())
+                .ok_or_else(|| fallback_launch_failure(external_agent::DETAIL_NO_EXECUTABLE))?
+        }
         (Some(agent_bin), _) => agent_bin,
         (None, runner::AgentKind::Claude) => "claude",
         (None, runner::AgentKind::Codex) => "codex",
         (None, runner::AgentKind::Grok) => "grok",
-        (None, runner::AgentKind::External) => {
-            return Err(fallback_launch_failure("external runner adapter not built"));
-        }
     };
     if requested.is_empty() || requested.contains('\0') {
         return Err(fallback_launch_failure(format!(
@@ -40721,6 +40729,97 @@ mod tests {
         )
         .unwrap();
         assert_eq!(Path::new(&resolved), empty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn routed_provider_executable_resolves_declared_external_runner() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            external_runner: crate::external_runner_spec::ExternalRunnerFile,
+        }
+        let file = toml::from_str::<Wrapper>(&crate::external_runner_spec::tests::with_session())
+            .unwrap()
+            .external_runner;
+        let spec = crate::external_runner_spec::ExternalSpec::from_file(&file, None).unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worker-wt");
+        let tools = worktree.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let runner_path = live_fallback_runner(root.path());
+        let mut config = live_fallback_test_config(
+            root.path().join("external-route.db"),
+            root.path(),
+            &runner_path,
+            Arc::new(TimedOutPreReviewChecks),
+        );
+        config.agent_bin = None;
+        let make_exec = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path_var = OsString::from("tools");
+        let resolve = |config: &ServeConfig, kind| {
+            routed_provider_executable_in_path(config, kind, &worktree, Some(path_var.as_os_str()))
+        };
+
+        // No declaration: loud non-failover refusal, even with agent_bin set.
+        config.external_runner = None;
+        let error = resolve(&config, runner::AgentKind::External).unwrap_err();
+        assert_eq!(error.detail(), external_agent::DETAIL_NO_SPEC);
+        assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
+        config.agent_bin = Some("anything".into());
+        let error = resolve(&config, runner::AgentKind::External).unwrap_err();
+        assert_eq!(error.detail(), external_agent::DETAIL_NO_SPEC);
+        config.agent_bin = None;
+
+        // Declaration without an executable: loud non-failover refusal.
+        let mut no_exec = spec.clone();
+        no_exec.executable = None;
+        config.external_runner = Some(Arc::new(no_exec));
+        let error = resolve(&config, runner::AgentKind::External).unwrap_err();
+        assert_eq!(error.detail(), external_agent::DETAIL_NO_EXECUTABLE);
+        assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
+
+        // Declared bare executable resolves through PATH relative to the worktree.
+        let declared = tools.join("declared-runner");
+        make_exec(&declared);
+        let mut with_exec = spec.clone();
+        with_exec.executable = Some("declared-runner".into());
+        config.external_runner = Some(Arc::new(with_exec.clone()));
+        let resolved = resolve(&config, runner::AgentKind::External).unwrap();
+        assert_eq!(Path::new(&resolved), declared);
+
+        // Declared relative path resolves against the worktree.
+        with_exec.executable = Some("tools/declared-runner".into());
+        config.external_runner = Some(Arc::new(with_exec));
+        let resolved = resolve(&config, runner::AgentKind::External).unwrap();
+        assert_eq!(Path::new(&resolved), declared);
+
+        // Declared but missing executable fails with the existing path error.
+        let mut missing = spec.clone();
+        missing.executable = Some("absent-runner".into());
+        config.external_runner = Some(Arc::new(missing));
+        let error = resolve(&config, runner::AgentKind::External).unwrap_err();
+        assert!(
+            error.detail().contains("missing or not executable"),
+            "{error}"
+        );
+
+        // Built-in kinds are unaffected by the external declaration.
+        let codex = tools.join("codex");
+        make_exec(&codex);
+        let resolved = resolve(&config, runner::AgentKind::Codex).unwrap();
+        assert_eq!(Path::new(&resolved), codex);
+        let error = resolve(&config, runner::AgentKind::Claude).unwrap_err();
+        assert!(
+            error.detail().contains("missing or not executable"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
