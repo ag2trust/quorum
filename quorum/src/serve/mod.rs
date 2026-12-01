@@ -10563,6 +10563,7 @@ async fn tick_decomposition(
             &route.profile.model,
             &route.profile.effort,
             &config.codex_sandbox,
+            config.external_runner.as_deref(),
             "",
         )
         .await
@@ -10729,8 +10730,16 @@ async fn tick_classifier(
         if let Some(result) = classifier::drain_classifier_events(slot).await {
             Some(result)
         } else if exited {
+            // An external run's response is only its terminal `final_text`;
+            // interim message text from a run that exited without
+            // `run.completed` is never a classification. Fail closed so
+            // failure evidence and failover classify the exit.
             Some(if slot.response_text.is_empty() {
                 classifier::ClassifierResult::Error("classifier exited without a response".into())
+            } else if slot.proc.kind() == runner::AgentKind::External {
+                classifier::ClassifierResult::Error(
+                    "external classifier exited without a terminal response".into(),
+                )
             } else {
                 classifier::ClassifierResult::Done(std::mem::take(&mut slot.response_text))
             })
@@ -10850,6 +10859,7 @@ async fn tick_classifier(
                     &route.profile.model,
                     &route.profile.effort,
                     &config.codex_sandbox,
+                    config.external_runner.as_deref(),
                     "",
                 )
                 .await
@@ -72642,6 +72652,121 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(ClassifierRouteFixture::runs(&fixture.claude_runs), 1);
     }
 
+    /// An external classifier that emits interim message text carrying a
+    /// valid classification and then exits without `run.completed` has no
+    /// terminal `final_text`: the daemon must fail the run, never store the
+    /// interim text as the classification.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_classifier_without_terminal_text_never_stores_interim_text() {
+        // Interim message text classifies task 1 validly in both scenarios:
+        // a clean exit with no terminal, and a successful `run.completed`
+        // with no `final_text` member.
+        for scenario in [
+            "classification_message_then_exit",
+            "classification_message_then_completed_without_final_text",
+        ] {
+            external_classifier_never_stores_interim_text(scenario).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn external_classifier_never_stores_interim_text(scenario: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("external-classifier.db");
+        let task_id = {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            tasks::create(
+                &mut conn,
+                "owner",
+                "classify on an external profile",
+                Some("a task that needs classification"),
+                1,
+                None,
+                None,
+                None,
+                None,
+                1,
+            )
+            .unwrap()
+        };
+        // The scenario's interim message classifies task 1 validly.
+        assert_eq!(task_id, 1);
+        let mut config = pre_review_checks_config(db_path.clone(), dir.path().to_path_buf());
+        config.external_runner = Some(Arc::new(arbiter::external_fixture::spec()));
+        config.model_profiles = std::collections::BTreeMap::from([(
+            "ext".to_string(),
+            crate::serve_config::ModelProfile {
+                runner: "external".into(),
+                model: "m-1".into(),
+                effort: "low".into(),
+            },
+        )]);
+        config.routing.classifier = [("ext".to_string(), 100u8)].into_iter().collect();
+        let (cli, observe) = arbiter::external_fixture::runner(dir.path(), scenario);
+        let cli = cli.to_string_lossy().into_owned();
+        let provider_bin = move |kind| match kind {
+            runner::AgentKind::External => Some(cli.clone()),
+            _ => None,
+        };
+
+        let mut state = ClassifierRouteState::default();
+        let mut spawned = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{scenario}: external classifier never reached a terminal outcome"
+            );
+            tick_classifier(
+                &config,
+                &mut state.slot,
+                &mut state.errors,
+                &mut state.backoff,
+                false,
+                &provider_bin,
+            )
+            .await
+            .unwrap();
+            if let Some(slot) = state.slot.as_ref() {
+                assert_eq!(slot.provider, "external");
+                spawned = true;
+            } else if spawned {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            observe.join("argv").exists(),
+            "{scenario}: the external CLI must run"
+        );
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        assert_eq!(
+            quorum_core::classify::unclassified_tasks(&conn)
+                .unwrap()
+                .len(),
+            1,
+            "{scenario}: interim message text must not be stored as the classification"
+        );
+        let errors: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM errors WHERE source='classifier'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            errors, 1,
+            "{scenario}: a missing terminal response must be recorded as a classifier failure"
+        );
+        assert_eq!(state.errors, 1, "{scenario}");
+        assert!(
+            state.backoff.is_some(),
+            "{scenario}: a classifier failure backs off"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn single_provider_pool_alerts_once_and_keeps_retrying_on_backoff_only() {
@@ -75625,6 +75750,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             classifier::CLASSIFIER_MODEL,
             classifier::CLASSIFIER_EFFORT,
             "read-only",
+            None,
             "",
         )
         .await
@@ -75737,6 +75863,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             classifier::CLASSIFIER_MODEL,
             classifier::CLASSIFIER_EFFORT,
             "read-only",
+            None,
             "",
         )
         .await

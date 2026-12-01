@@ -40,10 +40,22 @@ pub struct ClassifierSlot {
 impl ClassifierSlot {
     /// Classify a failed turn before the slot is reaped, keeping any usage
     /// carried by the records this consumes.
+    ///
+    /// An external stream that ended without a terminal event records no
+    /// failure of its own: the spec exit check (a declared
+    /// `exits_without_terminal` disposition, or the adapter's fixed one)
+    /// decides it from the exit status, exactly as the worker and collector
+    /// paths do.
     pub async fn failure_evidence(&mut self) -> Option<super::runner::RunnerFailure> {
         let (failure, captured) = self.proc.failed_turn_evidence().await;
         add_captured_usage(&mut self.usage, self.proc.kind(), captured);
-        failure
+        if failure.is_some() || self.proc.kind() != AgentKind::External {
+            return failure;
+        }
+        match self.proc.try_wait() {
+            Ok(Some(status)) => self.proc.classify_pre_authoritative_exit(status),
+            _ => None,
+        }
     }
 
     /// Terminate and reap the provider before dropping the isolated workspace.
@@ -82,7 +94,10 @@ fn add_captured_usage(
 
 /// Spawn on the routed profile's `runner`. A built-in runner whose model does
 /// not resolve to it is refused, and a failed spawn is returned directly;
-/// neither condition falls back to another runner.
+/// neither condition falls back to another runner. `external` is the
+/// daemon's validated `[external_runner]` declaration; an external profile
+/// launches it at the `restricted` access level (no MCP, no slot session)
+/// and is refused when it is absent.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_classifier_configured(
     tasks: &[TaskForClassification],
@@ -93,6 +108,7 @@ pub async fn spawn_classifier_configured(
     model: &str,
     effort: &str,
     codex_sandbox: &str,
+    external: Option<&crate::external_runner_spec::ExternalSpec>,
     recommendations: &str,
 ) -> std::io::Result<ClassifierSlot> {
     spawn_classifier_configured_with_timeout(
@@ -104,6 +120,7 @@ pub async fn spawn_classifier_configured(
         model,
         effort,
         codex_sandbox,
+        external,
         recommendations,
         CLASSIFIER_TIMEOUT,
     )
@@ -120,6 +137,7 @@ async fn spawn_classifier_configured_with_timeout(
     model: &str,
     effort: &str,
     codex_sandbox: &str,
+    external: Option<&crate::external_runner_spec::ExternalSpec>,
     recommendations: &str,
     turn_timeout: Duration,
 ) -> std::io::Result<ClassifierSlot> {
@@ -133,7 +151,9 @@ async fn spawn_classifier_configured_with_timeout(
     // fully unloading user/project settings, hooks, and plugins; Codex
     // retains its read-only sandbox without the normal bypass. The empty
     // temporary cwd is the only directory exposed to either runner, so no
-    // CLAUDE.md ever exists there to inject.
+    // CLAUDE.md ever exists there to inject. An external profile launches
+    // at the `restricted` access level (`managed: None`): only the
+    // operator's `args` and `args_restricted`, without MCP or a slot session.
     let proc = RunnerProc::launch_restricted_until(
         &LaunchRequest {
             runner,
@@ -152,7 +172,7 @@ async fn spawn_classifier_configured_with_timeout(
             claude_allowed_tools: "",
             codex_sandbox,
             grok: Default::default(),
-            external: None,
+            external,
         },
         deadline,
     )
@@ -288,8 +308,16 @@ pub async fn drain_classifier_events(slot: &mut ClassifierSlot) -> Option<Classi
             }
             slot.response_text = text.clone();
         }
+        // An external run's response is only its terminal `final_text`
+        // (`line.terminal_text`, captured above). Interim message text is
+        // never a classification: a `run.completed` without `final_text`
+        // leaves the response empty, which fails validation as a classifier
+        // failure.
+        let external = slot.proc.kind() == AgentKind::External;
         for event in line.events {
             match event {
+                AgentEvent::AssistantText { .. } | AgentEvent::CompletedAssistantText { .. }
+                    if external => {}
                 AgentEvent::TurnFailed { message, .. } => {
                     let message = line.terminal_text.as_deref().unwrap_or(&message);
                     let detail = if message.is_empty() {
@@ -501,6 +529,7 @@ mod tests {
             model,
             "low",
             "read-only",
+            None,
             "",
         )
         .await
@@ -718,6 +747,7 @@ mod tests {
             "gpt-5.6-terra",
             "medium",
             "danger-full-access",
+            None,
             "   1 → gpt-5.6-luna / medium",
         )
         .await
@@ -771,6 +801,7 @@ mod tests {
                 CLASSIFIER_MODEL,
                 CLASSIFIER_EFFORT,
                 "read-only",
+                None,
                 "",
                 timeout,
             )
@@ -801,8 +832,206 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const FAKE_EXTERNAL_CLI: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/serve/testdata/external/fake_cli.sh"
+    );
+
+    /// The spec example with sessions enabled, so a launch that wrongly
+    /// treated the classifier as a slot run would add `args_session`.
+    #[cfg(unix)]
+    fn external_classifier_spec() -> crate::external_runner_spec::ExternalSpec {
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            external_runner: crate::external_runner_spec::ExternalRunnerFile,
+        }
+        let src = crate::external_runner_spec::tests::with_session();
+        let file = toml::from_str::<Wrapper>(&src).unwrap().external_runner;
+        crate::external_runner_spec::ExternalSpec::from_file(&file, None).unwrap()
+    }
+
+    /// Launch the classifier on an external profile whose CLI is the shared
+    /// fake external CLI running `scenario` and recording its argv/stdin.
+    #[cfg(unix)]
+    async fn spawn_external_classifier(
+        scenario: &str,
+    ) -> (tempfile::TempDir, ClassifierSlot, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let observe = temp.path().join("observe");
+        std::fs::create_dir(&observe).unwrap();
+        let cli = temp.path().join("external-cli");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh
+FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' \"$@\"\n",
+                observe.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = external_classifier_spec();
+        let slot = spawn_classifier_configured(
+            &[prompt_task(None)],
+            &[],
+            cli.to_str(),
+            false,
+            AgentKind::External,
+            "m-1",
+            "low",
+            "read-only",
+            Some(&spec),
+            "",
+        )
+        .await
+        .unwrap();
+        (temp, slot, observe)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn external_profile_classifier_never_launches_the_model_derived_runner() {
+    async fn external_profile_classifier_launches_restricted_and_parses_final_text() {
+        let (_temp, mut slot, observe) = spawn_external_classifier("classification").await;
+        assert_eq!(slot.provider, "external");
+
+        let Some(ClassifierResult::Done(response)) =
+            drain_classifier_until_terminal(&mut slot).await
+        else {
+            panic!("external classifier did not complete");
+        };
+        // The terminal final_text, not the earlier assistant text, is the
+        // response, and it reaches the same validation a Claude run does.
+        let parsed = parse_validated_response(&response, &slot.pending_task_ids)
+            .expect("terminal final_text parses as the classification");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].task_id, 7);
+        assert_eq!(slot.usage.output_tokens, 5);
+
+        let workspace = slot
+            .isolation_dir
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_str()
+            .unwrap()
+            .to_string();
+        slot.kill_and_reap().await;
+
+        // `args`, then `args_restricted`; no `args_mcp`, no `args_session`,
+        // and nothing Quorum adds of its own.
+        let argv = std::fs::read_to_string(observe.join("argv")).unwrap();
+        assert_eq!(
+            argv.lines().collect::<Vec<_>>(),
+            [
+                "exec",
+                "--workspace",
+                workspace.as_str(),
+                "--model",
+                "m-1",
+                "--effort",
+                "low",
+                "-",
+                "--tools",
+                "none",
+            ],
+        );
+        let stdin = std::fs::read_to_string(observe.join("stdin")).unwrap();
+        assert!(stdin.contains("classify me"), "{stdin}");
+    }
+
+    /// A successful `run.completed` without `final_text` declares no response:
+    /// the interim message text before it (valid classification JSON) must
+    /// never become the classification.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_classifier_completed_without_final_text_has_an_empty_response() {
+        let (_temp, mut slot, _observe) =
+            spawn_external_classifier("classification_message_then_completed_without_final_text")
+                .await;
+        let Some(ClassifierResult::Done(response)) =
+            drain_classifier_until_terminal(&mut slot).await
+        else {
+            panic!("external classifier did not complete");
+        };
+        assert_eq!(
+            response, "",
+            "interim message text must not be the response"
+        );
+        assert!(slot.response_text.is_empty());
+        assert!(parse_validated_response(&response, &slot.pending_task_ids).is_err());
+        assert_eq!(slot.usage.output_tokens, 5);
+        slot.kill_and_reap().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_profile_classifier_blocked_outcome_is_a_failure() {
+        let (_temp, mut slot, _observe) = spawn_external_classifier("blocked").await;
+        let result = drain_classifier_until_terminal(&mut slot).await;
+        assert!(
+            matches!(result, Some(ClassifierResult::Error(_))),
+            "a blocked classifier turn must fail"
+        );
+        slot.kill_and_reap().await;
+    }
+
+    /// An external classifier whose stream ends without a terminal event is
+    /// decided by the spec exit check, as the worker path decides it: a
+    /// declared `exits_without_terminal` code keeps its declared disposition,
+    /// and an undeclared clean exit gets the adapter's fixed EOF disposition.
+    /// Both daemon classifier paths read this through `failure_evidence`
+    /// after observing the exit and a drain that found no terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_classifier_exit_without_terminal_applies_the_exit_check() {
+        use super::super::external_stream::DETAIL_EOF_BEFORE_TERMINAL;
+        use super::super::runner::FailureDisposition;
+
+        for (scenario, disposition, detail) in [
+            // Declared `exits_without_terminal` entry (`2 = "non_failover"`).
+            (
+                "exit_without_terminal",
+                FailureDisposition::NonFailover,
+                "external runner exited with 2 without a terminal event",
+            ),
+            // Interim message text, then a clean exit with no terminal.
+            (
+                "classification_message_then_exit",
+                FailureDisposition::RetryableSameRoute,
+                DETAIL_EOF_BEFORE_TERMINAL,
+            ),
+        ] {
+            let (_temp, mut slot, _observe) = spawn_external_classifier(scenario).await;
+            // The daemon's fallback condition: the process exited and a
+            // drain produced no terminal result.
+            tokio::time::timeout(TEST_BOUNDARY_TIMEOUT, async {
+                loop {
+                    let exited = matches!(slot.proc.try_wait(), Ok(Some(_)));
+                    let drained = drain_classifier_events(&mut slot).await;
+                    assert!(drained.is_none(), "{scenario}: no terminal result");
+                    if exited {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("external classifier must exit");
+            let failure = slot
+                .failure_evidence()
+                .await
+                .unwrap_or_else(|| panic!("{scenario}: exit check must decide the failure"));
+            assert_eq!(failure.disposition(), disposition, "{scenario}");
+            assert_eq!(failure.detail(), detail, "{scenario}");
+            slot.kill_and_reap().await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_profile_classifier_without_a_declaration_is_refused() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -832,6 +1061,7 @@ mod tests {
             "gpt-5",
             "low",
             "read-only",
+            None,
             "",
         )
         .await
@@ -898,6 +1128,7 @@ mod tests {
             "claude-haiku-4-5-20251001",
             "low",
             "read-only",
+            None,
             "   1 → claude-sonnet / medium",
         )
         .await
@@ -978,6 +1209,7 @@ mod tests {
             CLASSIFIER_MODEL,
             CLASSIFIER_EFFORT,
             "read-only",
+            None,
             "",
         )
         .await

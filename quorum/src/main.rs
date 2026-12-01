@@ -2129,6 +2129,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                         serve::classifier::CLASSIFIER_MODEL,
                         serve::classifier::CLASSIFIER_EFFORT,
                         "workspace-write",
+                        None,
                         "",
                     )
                     .await
