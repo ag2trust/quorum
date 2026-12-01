@@ -10559,6 +10559,7 @@ async fn tick_decomposition(
             &route.profile.model,
             &route.profile.effort,
             &config.codex_sandbox,
+            config.external_runner.as_deref(),
             "",
         )
         .await
@@ -10846,6 +10847,7 @@ async fn tick_classifier(
                     &route.profile.model,
                     &route.profile.effort,
                     &config.codex_sandbox,
+                    config.external_runner.as_deref(),
                     "",
                 )
                 .await
@@ -75445,6 +75447,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             classifier::CLASSIFIER_MODEL,
             classifier::CLASSIFIER_EFFORT,
             "read-only",
+            None,
             "",
         )
         .await
@@ -75557,6 +75560,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             classifier::CLASSIFIER_MODEL,
             classifier::CLASSIFIER_EFFORT,
             "read-only",
+            None,
             "",
         )
         .await

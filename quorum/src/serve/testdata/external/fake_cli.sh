@@ -37,6 +37,14 @@ case "${FAKE_CLI_SCENARIO:-success}" in
     printf '%0300d\n' 0
     sleep 30
     ;;
+  classification)
+    # A restricted classifier turn: assistant text precedes a terminal
+    # final_text carrying the classification JSON for task 7.
+    echo "$start"
+    echo '{"type":"item.completed","item":{"type":"message","text":"thinking","id":"m1"}}'
+    printf '%s\n' '{"type":"run.completed","status":"completed","final_text":"{\"tasks\":[{\"task_id\":7,\"complexity\":2,\"size\":\"S\",\"size_reason\":\"one focused test seam\",\"ready\":true,\"not_ready_reason\":null}]}","usage":{"input":10,"output":5}}'
+    exit 0
+    ;;
   non_json)
     echo "$start"
     echo 'plain words, not json'
