@@ -2414,7 +2414,10 @@ data-declared fourth runner:
 - `external` (2026-11-20) drives any headless CLI described by the `[external_runner]`
   serve config table: one fixed adapter in Quorum's code, parameterized by a validated
   declaration — there is no provider trait and no plugin loading, and at most one
-  declaration per daemon. Full contract:
+  declaration per daemon. Unlike Grok, the external runner is not limited to workers:
+  worker, reviewer, planner, classifier, arbiter, and collector roles may all route to
+  it, with access level and blocked-outcome handling set by role (doctor stays
+  non-external). Full contract:
   `docs/2026-11-20-external-cli-runner-technical-spec.md`.
 
 This is a closed Rust enum, not a public provider trait or plugin API:
