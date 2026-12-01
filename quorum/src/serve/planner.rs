@@ -6,7 +6,10 @@
 
 use super::agent::{self, AgentProc, AgentSpec};
 use super::codex_agent::{CodexProc, CodexSpec};
-use super::runner::{AgentEvent, AgentKind, CapturedOutput, RunnerFailure, RunnerProc};
+use super::runner::{
+    AdapterConfig, AgentEvent, AgentKind, AgentMcpRole, CapturedOutput, LaunchMode, LaunchRequest,
+    ManagedLaunch, RunnerFailure, RunnerProc,
+};
 use super::session_log::{
     ProviderLifecyclePhase, SanitizedCommandKind, SanitizedCompletionOutcome, SanitizedField,
     SanitizedPlannerFinalMessageDiagnostic, SanitizedPlannerMcpDiagnostic,
@@ -17,6 +20,7 @@ use super::session_log::{
     SanitizedTerminalStatus, SanitizedToolKind, SessionLog, TurnLifecyclePhase,
     MAX_SANITIZED_RECORDS_PER_SESSION,
 };
+use crate::external_runner_spec::ExternalSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1666,6 +1670,9 @@ pub struct PlannerRunEnvelope {
     pub endpoint: PathBuf,
     /// The daemon's agent MCP Streamable HTTP URL, `http://<addr>/mcp`.
     pub agent_mcp_url: String,
+    /// The daemon database. Not part of the child environment: the shared
+    /// managed-launch gate records a refused external launch here.
+    pub db_path: PathBuf,
 }
 
 impl PlannerRunEnvelope {
@@ -1708,6 +1715,11 @@ impl PlannerRunEnvelope {
 /// `run_id` — minted by `agent::new_session_id()` and already bound to both the
 /// run capability and `task_decompositions.planner_session_id` — is also the
 /// provider session id, so no second id is minted here.
+///
+/// `external` is the daemon's validated `[external_runner]` declaration; only
+/// an `External` provider reads it. That launch goes through the shared
+/// external adapter as a managed Planner run: `read-only` access args, then
+/// `args_mcp`, and never `args_session` (the planner has no slot).
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_planner(
     provider: AgentKind,
@@ -1717,6 +1729,7 @@ pub async fn spawn_planner(
     prompt: &str,
     bare: bool,
     provider_bin: Option<&str>,
+    external: Option<&ExternalSpec>,
     run: Option<&PlannerRunEnvelope>,
 ) -> std::io::Result<PlannerSlot> {
     spawn_planner_with_timeout(
@@ -1727,6 +1740,7 @@ pub async fn spawn_planner(
         prompt,
         bare,
         provider_bin,
+        external,
         run,
         PLANNER_TIMEOUT,
     )
@@ -1742,6 +1756,7 @@ async fn spawn_planner_with_timeout(
     prompt: &str,
     bare: bool,
     provider_bin: Option<&str>,
+    external: Option<&ExternalSpec>,
     run: Option<&PlannerRunEnvelope>,
     turn_timeout: Duration,
 ) -> std::io::Result<PlannerSlot> {
@@ -1787,10 +1802,37 @@ async fn spawn_planner_with_timeout(
                 "Grok decomposition planner refused: managed Grok lifecycle roles are not enabled",
             )),
             AgentKind::External => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "external runner adapter not built",
-                ))
+                // The external planner is always a managed run: its read-only
+                // access level and `args_mcp` both follow the Planner role.
+                let Some(envelope) = run else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "external decomposition planner requires a managed run envelope",
+                    ));
+                };
+                let request = LaunchRequest {
+                    runner: AgentKind::External,
+                    model,
+                    effort,
+                    worktree: repo,
+                    prompt,
+                    environment: &env_vars,
+                    mode: LaunchMode::Normal,
+                    continuation_id: None,
+                    managed: Some(ManagedLaunch {
+                        role: AgentMcpRole::Planner,
+                        db_path: &envelope.db_path,
+                    }),
+                };
+                let config = AdapterConfig {
+                    executable: provider_bin,
+                    claude_bare: bare,
+                    claude_allowed_tools: "",
+                    codex_sandbox: "read-only",
+                    grok: Default::default(),
+                    external,
+                };
+                RunnerProc::launch(&request, &config).await?
             }
             AgentKind::Claude => {
                 let spec = AgentSpec {
@@ -1971,7 +2013,9 @@ pub async fn poll_planner(slot: &mut PlannerSlot) -> Option<PlannerTurnEnd> {
             AgentKind::Claude => super::runner::normalize_claude_line(&raw),
             AgentKind::Codex => super::runner::normalize_codex_line(&raw),
             AgentKind::Grok => super::runner::normalize_grok_line(&raw),
-            AgentKind::External => Vec::new(),
+            // The adapter's metadata-only records, already mapped by the
+            // operator-declared stream mapping and exit check.
+            AgentKind::External => super::external_agent::normalize_line(&raw).events,
         };
         if slot.session_log.is_some() {
             slot.log_sanitized_line(&raw);
@@ -2035,9 +2079,35 @@ pub async fn poll_planner(slot: &mut PlannerSlot) -> Option<PlannerTurnEnd> {
         for event in events {
             match event {
                 AgentEvent::TurnFailed { .. } => {
+                    // The external adapter's exit check has already classified
+                    // the failure; its detail is a fixed or declared name.
+                    let reason = match slot.proc.kind() {
+                        AgentKind::External => {
+                            slot.proc
+                                .observed_pre_authoritative_failure()
+                                .map(|failure| {
+                                    format!(
+                                        "planner provider turn failed ({}): {}",
+                                        failure.disposition(),
+                                        failure.detail()
+                                    )
+                                })
+                        }
+                        _ => None,
+                    };
                     return Some(provider_failure(
                         slot,
-                        "planner provider turn failed",
+                        reason.as_deref().unwrap_or("planner provider turn failed"),
+                        "exact-through-last-line",
+                    ));
+                }
+                // The planner has no needs-info park: a blocked outcome is a
+                // failure. (The read-only external stream already refuses it;
+                // this keeps the planner fail-safe for any adapter.)
+                AgentEvent::TurnBlocked { .. } => {
+                    return Some(provider_failure(
+                        slot,
+                        "planner provider reported a blocked outcome",
                         "exact-through-last-line",
                     ));
                 }
@@ -2173,6 +2243,7 @@ mod tests {
             repo: "owner/repo".into(),
             endpoint: PathBuf::from("/tmp/quorum-agent.sock"),
             agent_mcp_url: "http://127.0.0.1:4100/mcp".into(),
+            db_path: PathBuf::from("/tmp/quorum.db"),
         };
         let environment = envelope.environment().expect("complete envelope");
         let names: Vec<&str> = environment.iter().map(|(name, _)| name.as_str()).collect();
@@ -2205,6 +2276,7 @@ mod tests {
                 repo: "owner/repo".into(),
                 endpoint: PathBuf::from("/tmp/quorum-agent.sock"),
                 agent_mcp_url: "http://127.0.0.1:4100/mcp".into(),
+                db_path: PathBuf::from("/tmp/quorum.db"),
             };
             match missing {
                 "run_id" => envelope.run_id.clear(),
@@ -2249,6 +2321,7 @@ mod tests {
             repo: "owner/repo".into(),
             endpoint: PathBuf::from("/tmp/quorum-agent.sock"),
             agent_mcp_url: "http://127.0.0.1:4100/mcp".into(),
+            db_path: PathBuf::from("/tmp/quorum.db"),
         };
 
         let slot = spawn_planner(
@@ -2259,6 +2332,7 @@ mod tests {
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
             Some(&envelope),
         )
         .await
@@ -2319,6 +2393,7 @@ mod tests {
             false,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap()
@@ -2347,6 +2422,7 @@ mod tests {
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -2387,6 +2463,7 @@ mod tests {
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -2499,6 +2576,7 @@ mod tests {
             &prompt,
             false,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -3203,6 +3281,7 @@ mod tests {
             false,
             Some("provider-must-not-run"),
             None,
+            None,
         )
         .await
         .err()
@@ -3239,6 +3318,7 @@ mod tests {
                 &prompt,
                 false,
                 runner.to_str(),
+                None,
                 None,
                 timeout,
             )
@@ -3287,6 +3367,7 @@ mod tests {
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -3359,6 +3440,7 @@ mod tests {
             "exact bounded prompt",
             false,
             fake.to_str(),
+            None,
             None,
         )
         .await
@@ -4028,6 +4110,7 @@ mod tests {
             false,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4110,6 +4193,7 @@ mod tests {
                 "bounded prompt",
                 false,
                 runner.to_str(),
+                None,
                 None,
             )
             .await
@@ -4221,6 +4305,7 @@ mod tests {
             false,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4286,6 +4371,7 @@ mod tests {
             false,
             runner.to_str(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4318,6 +4404,7 @@ mod tests {
                 "bounded prompt",
                 false,
                 runner.to_str(),
+                None,
                 None,
             )
             .await
@@ -4367,6 +4454,7 @@ mod tests {
             "bounded prompt",
             false,
             runner.to_str(),
+            None,
             None,
         )
         .await
@@ -4981,5 +5069,312 @@ mod tests {
         assert!(truncated.is_char_boundary(truncated.len()));
         assert!(truncated.len() <= MAX_REJECTION_SUMMARY_BYTES);
         assert_eq!(truncated, "😀".repeat(chars_at_limit));
+    }
+
+    const FAKE_EXTERNAL_CLI: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/serve/testdata/external/fake_cli.sh"
+    );
+    const EXTERNAL_MCP_URL: &str = "http://127.0.0.1:4100/mcp";
+
+    /// The spec example with sessions enabled (`args_session` declared), so a
+    /// planner run that emitted session args would be visible, and a short
+    /// terminal exit wait.
+    fn external_planner_spec() -> ExternalSpec {
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            external_runner: crate::external_runner_spec::ExternalRunnerFile,
+        }
+        let src = crate::external_runner_spec::tests::with_session().replacen(
+            "max_line_bytes = 1048576",
+            "max_line_bytes = 1048576\nterminal_exit_secs = 1",
+            1,
+        );
+        assert!(src.contains("terminal_exit_secs") && src.contains("args_session"));
+        let file = toml::from_str::<Wrapper>(&src).unwrap().external_runner;
+        ExternalSpec::from_file(&file, None).unwrap()
+    }
+
+    /// Spawn an external planner on the fake external CLI. The scenario and
+    /// observation directory reach the CLI through a wrapper given as
+    /// `agent_bin`, which replaces the declared executable.
+    #[cfg(unix)]
+    async fn spawn_external_planner(dir: &Path, scenario: &str) -> (PlannerSlot, PathBuf) {
+        let observe = dir.join("observe");
+        std::fs::create_dir_all(&observe).unwrap();
+        let cli = executable_script(
+            dir,
+            "external-cli",
+            &format!(
+                "export FAKE_CLI_SCENARIO='{scenario}'\n\
+                 export FAKE_CLI_OBSERVE='{}'\n\
+                 exec '{FAKE_EXTERNAL_CLI}' \"$@\"",
+                observe.display()
+            ),
+        );
+        let spec = external_planner_spec();
+        let envelope = PlannerRunEnvelope {
+            run_id: "run-capability".into(),
+            agent: "Planner-test".into(),
+            repo: "owner/repo".into(),
+            endpoint: PathBuf::from("/tmp/quorum-agent.sock"),
+            agent_mcp_url: EXTERNAL_MCP_URL.into(),
+            db_path: dir.join("quorum.db"),
+        };
+        let slot = spawn_planner(
+            AgentKind::External,
+            "m-1",
+            "high",
+            dir,
+            "bounded planner prompt",
+            false,
+            cli.to_str(),
+            Some(&spec),
+            Some(&envelope),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{scenario}: external planner launch failed: {error}"));
+        (slot, observe)
+    }
+
+    /// An external planner launches through the shared external adapter as a
+    /// managed Planner run, and its accepted `submit_plan` submission reaches
+    /// the same `planner_outcome` resolution a Claude or Codex run feeds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_planner_launches_read_only_with_mcp_and_resolves_like_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, observe) = spawn_external_planner(dir.path(), "success").await;
+        assert_eq!(slot.proc.kind(), AgentKind::External);
+        assert_eq!(slot.provider, "external");
+        let turn_end = poll_to_terminal(&mut slot).await;
+        assert!(
+            matches!(turn_end, PlannerTurnEnd::Complete),
+            "{:?}",
+            match &turn_end {
+                PlannerTurnEnd::Failed(summary) => summary.as_str(),
+                PlannerTurnEnd::Complete => "",
+            }
+        );
+
+        // `args`, then `args_read_only`, then `args_mcp`; never `args_session`.
+        let workspace = dir.path().to_str().unwrap();
+        let argv = std::fs::read_to_string(observe.join("argv")).unwrap();
+        let argv: Vec<&str> = argv.lines().collect();
+        assert_eq!(
+            argv,
+            [
+                "exec",
+                "--workspace",
+                workspace,
+                "--model",
+                "m-1",
+                "--effort",
+                "high",
+                "-",
+                "--tools",
+                "read-only",
+                "--mcp-url",
+                EXTERNAL_MCP_URL,
+            ]
+        );
+        assert!(!argv.contains(&"--session"));
+        // The prompt reaches stdin, never argv; the planner's run capability
+        // reaches the declared mapping, and no slot directory is exported.
+        assert_eq!(
+            std::fs::read_to_string(observe.join("stdin")).unwrap(),
+            "bounded planner prompt"
+        );
+        let env = std::fs::read_to_string(observe.join("env")).unwrap();
+        assert!(env
+            .lines()
+            .any(|line| line == "FAKE_MCP_TOKEN=run-capability"));
+        assert!(env
+            .lines()
+            .any(|line| line == "QUORUM_RUN_ID=run-capability"));
+        assert!(!env
+            .lines()
+            .any(|line| line.starts_with("QUORUM_SESSION_DIR=")));
+
+        // Same downstream resolution as every other provider: the accepted
+        // submission is the plan, and a turn without one is a failure.
+        let submitted = serde_json::json!({
+            "outcome": "plan",
+            "tasks": [task("core", &[]), task("daemon", &["core"])]
+        })
+        .to_string();
+        assert!(matches!(
+            planner_outcome(&mut slot, PlannerTurnEnd::Complete, Some(&submitted)),
+            PlannerPoll::Done(PlannerResponse::Plan { ref tasks })
+                if tasks.len() == 2 && tasks[1].prerequisites == ["core"]
+        ));
+        let PlannerPoll::ProviderFailed(summary) =
+            planner_outcome(&mut slot, PlannerTurnEnd::Complete, None)
+        else {
+            panic!("an external turn without submit_plan must fail");
+        };
+        assert!(
+            summary.contains("planner exited without submit_plan"),
+            "{summary}"
+        );
+        let diagnostic: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(diagnostic["planner_diagnostic"]["provider"], "external");
+
+        // The mapped terminal usage was consumed from the adapter records.
+        let usage = slot.kill_and_reap().await;
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.uncached_input_tokens, 10);
+    }
+
+    /// An invalid submission resolves exactly as the same submission from a
+    /// Claude run: the shared `planner_outcome` refuses it with the same
+    /// rehydration error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_planner_invalid_submission_fails_like_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = spawn_external_planner(dir.path(), "success").await;
+        let turn_end = poll_to_terminal(&mut slot).await;
+        assert!(matches!(turn_end, PlannerTurnEnd::Complete));
+        let invalid = r#"{"outcome":"plan","tasks":"not a list"}"#;
+        let Err(expected) = rehydrate_submitted_response(invalid) else {
+            panic!("invalid submission must not rehydrate");
+        };
+        let expected = expected.to_string();
+        let PlannerPoll::ProviderFailed(summary) =
+            planner_outcome(&mut slot, turn_end, Some(invalid))
+        else {
+            panic!("an invalid submission must not become a plan");
+        };
+        let diagnostic: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(diagnostic["failure"], expected);
+        slot.kill_and_reap().await;
+    }
+
+    /// The planner has no needs-info park: an external blocked terminal is a
+    /// provider failure, and its question never reaches the diagnostic.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_planner_blocked_outcome_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = spawn_external_planner(dir.path(), "blocked").await;
+        let turn_end = poll_to_terminal(&mut slot).await;
+        let PlannerTurnEnd::Failed(summary) = &turn_end else {
+            panic!("a blocked external planner must fail");
+        };
+        assert!(!summary.contains("Which schema version?"), "{summary}");
+        assert!(matches!(
+            planner_outcome(&mut slot, turn_end, None),
+            PlannerPoll::ProviderFailed(_)
+        ));
+        slot.kill_and_reap().await;
+    }
+
+    /// A CLI exit or stream the shared mapping rejects fails the planner run
+    /// with the adapter's own classified disposition — the same
+    /// `ExternalProc` classification the worker path records.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_planner_rejected_stream_or_exit_fails_with_adapter_disposition() {
+        use super::super::external_stream::{
+            DETAIL_BLOCKED_OUTSIDE_WRITING_ROLE, DETAIL_EXIT_CONTRADICTS,
+            DETAIL_LINE_AFTER_TERMINAL, DETAIL_UNSUPPORTED_FORMAT,
+        };
+        // The disposition and detail are exactly the external adapter's
+        // classification (`external_agent.rs` scenario table), which the
+        // worker path records for the same run.
+        let line_after = format!("(unclassified): {DETAIL_LINE_AFTER_TERMINAL}");
+        let format = format!("(non-failover): {DETAIL_UNSUPPORTED_FORMAT}");
+        let contradicts = format!("(unclassified): {DETAIL_EXIT_CONTRADICTS}");
+        let blocked = format!("(non-failover): {DETAIL_BLOCKED_OUTSIDE_WRITING_ROLE}");
+        for (scenario, disposition) in [
+            // Declared `exits_without_terminal` entry.
+            (
+                "exit_without_terminal",
+                "(non-failover): external runner exited with 2 without a terminal event",
+            ),
+            // Protocol violations the stream mapping kills the run for.
+            ("line_after_terminal", line_after.as_str()),
+            ("format_mismatch", format.as_str()),
+            // Declared status with a contradicting exit code.
+            ("contradicting_exit", contradicts.as_str()),
+            // Declared error kind classified by the declaration.
+            (
+                "declared_error_kind",
+                "(provider-unavailable): provider_error/auth",
+            ),
+            // A read-only run may not block.
+            ("blocked", blocked.as_str()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut slot, _) = spawn_external_planner(dir.path(), scenario).await;
+            let pid = slot.pid().unwrap();
+            let turn_end = poll_to_terminal(&mut slot).await;
+            let PlannerTurnEnd::Failed(summary) = &turn_end else {
+                panic!("{scenario}: a rejected external run must fail");
+            };
+            assert!(
+                summary.contains(disposition),
+                "{scenario}: expected {disposition} in {summary}"
+            );
+            assert!(!summary.contains("secret-text"), "{scenario}: {summary}");
+            assert!(matches!(
+                planner_outcome(&mut slot, turn_end, None),
+                PlannerPoll::ProviderFailed(_)
+            ));
+            slot.kill_and_reap().await;
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{scenario}: not reaped");
+        }
+    }
+
+    /// Without the daemon's `[external_runner]` declaration, or without a
+    /// managed run envelope, an external planner never spawns.
+    #[tokio::test]
+    async fn external_planner_requires_a_declaration_and_an_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let envelope = PlannerRunEnvelope {
+            run_id: "run-capability".into(),
+            agent: "Planner-test".into(),
+            repo: "owner/repo".into(),
+            endpoint: PathBuf::from("/tmp/quorum-agent.sock"),
+            agent_mcp_url: EXTERNAL_MCP_URL.into(),
+            db_path: dir.path().join("quorum.db"),
+        };
+        let error = spawn_planner(
+            AgentKind::External,
+            "m-1",
+            "high",
+            dir.path(),
+            "bounded planner prompt",
+            false,
+            Some("provider-must-not-run"),
+            None,
+            Some(&envelope),
+        )
+        .await
+        .err()
+        .expect("an undeclared external runner must be refused");
+        assert!(
+            error
+                .to_string()
+                .ends_with(super::super::external_agent::DETAIL_NO_SPEC),
+            "{error}"
+        );
+        let spec = external_planner_spec();
+        let error = spawn_planner(
+            AgentKind::External,
+            "m-1",
+            "high",
+            dir.path(),
+            "bounded planner prompt",
+            false,
+            Some("provider-must-not-run"),
+            Some(&spec),
+            None,
+        )
+        .await
+        .err()
+        .expect("an external planner without an envelope must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
