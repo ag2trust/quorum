@@ -1753,6 +1753,7 @@ pub struct BannerData<'a> {
     pub worktree_base: &'a Sourced<String>,
     pub base_branch: &'a Sourced<String>,
     pub self_update_branch: &'a Sourced<String>,
+    pub self_update_source_dir: &'a Sourced<String>,
     pub cap: &'a Sourced<usize>,
     pub reviewer_cap: &'a Sourced<usize>,
     pub model_profiles: &'a BTreeMap<String, ModelProfile>,
@@ -1811,6 +1812,10 @@ pub fn banner(d: &BannerData<'_>) -> String {
     lines.push(format!(
         "  self_update_branch:        {}",
         d.self_update_branch
+    ));
+    lines.push(format!(
+        "  self_update_source_dir:    {}",
+        d.self_update_source_dir
     ));
     lines.push(format!("  cap:                       {}", d.cap));
     lines.push(format!("  reviewer_cap:              {}", d.reviewer_cap));
@@ -3604,6 +3609,10 @@ worktree_base = "/tmp/wt"
                 value: "main".into(),
                 source: Source::Default,
             },
+            self_update_source_dir: &Sourced {
+                value: "/repo".into(),
+                source: Source::Default,
+            },
             cap: &Sourced {
                 value: 8,
                 source: Source::File,
@@ -3713,6 +3722,10 @@ worktree_base = "/tmp/wt"
         assert!(
             b.contains("self_update_branch:        main (default)"),
             "self-update branch should be shown with its source: {b}"
+        );
+        assert!(
+            b.contains("self_update_source_dir:    /repo (default)"),
+            "self-update source dir should be shown with its source: {b}"
         );
         assert!(
             b.contains("token_limit_basis:         raw (default)"),

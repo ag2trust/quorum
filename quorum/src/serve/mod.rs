@@ -5062,6 +5062,11 @@ pub struct ServeConfig {
     pub base_branch: String,
     /// Branch polled for a newer daemon build. Defaults to the resolved base branch.
     pub self_update_branch: String,
+    /// Directory the build-staleness poll runs `git ls-remote` in. Defaults to
+    /// `repo_dir` so a daemon run without a supervisor behaves exactly as
+    /// before; a supervisor pointing this at its own checkout lets the poll
+    /// track quorum's own origin regardless of which repo this daemon manages.
+    pub self_update_source_dir: PathBuf,
     /// When set, serve polls for this file's existence every tick and initiates
     /// shutdown when it disappears (#201: test fixture self-termination).
     pub exit_when_gone: Option<PathBuf>,
@@ -14509,10 +14514,10 @@ async fn tick_loop_owning_doctor(
             && drain_state.should_poll_sha(config.sha_poll_interval_secs)
         {
             drain_state.last_sha_poll = Some(std::time::Instant::now());
-            let repo_dir = config.repo_dir.clone();
+            let self_update_source_dir = config.self_update_source_dir.clone();
             let self_update_branch = config.self_update_branch.clone();
             match tokio::task::spawn_blocking(move || {
-                poll_origin_self_update_sha(&repo_dir, &self_update_branch)
+                poll_origin_self_update_sha(&self_update_source_dir, &self_update_branch)
             })
                 .await
             {
@@ -14523,8 +14528,9 @@ async fn tick_loop_owning_doctor(
                     Some(build_sha) => {
                         let decision = build_staleness_decision(&build_sha, &remote_sha);
                         log(&format!(
-                            "self-update-drain: build staleness branch={} running_sha={build_sha} remote_sha={remote_sha} decision={decision:?}",
+                            "self-update-drain: build staleness branch={} source_dir={} running_sha={build_sha} remote_sha={remote_sha} decision={decision:?}",
                             config.self_update_branch,
+                            config.self_update_source_dir.display(),
                         ));
                         if decision == BuildStalenessDecision::Behind {
                             log(&format!(
@@ -36122,7 +36128,8 @@ mod tests {
             },
             worktree_base: repo_dir.clone(),
             session_base: repo_dir.with_file_name("sessions"),
-            repo_dir,
+            repo_dir: repo_dir.clone(),
+            self_update_source_dir: repo_dir,
             names_file: None,
             agent_bin: None,
             merge_executor: Arc::new(TimedOutPreReviewChecks),
@@ -40501,6 +40508,7 @@ mod tests {
                     .collect(),
             },
             repo_dir: root.to_path_buf(),
+            self_update_source_dir: root.to_path_buf(),
             worktree_base: root.to_path_buf(),
             session_base: root.with_file_name("sessions"),
             names_file: None,
@@ -52035,6 +52043,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             },
             session_base: repo_dir.with_file_name("sessions"),
             repo_dir: repo_dir.clone(),
+            self_update_source_dir: repo_dir.clone(),
             worktree_base: repo_dir,
             names_file: None,
             agent_bin: None,

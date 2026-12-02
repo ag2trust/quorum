@@ -224,6 +224,16 @@ self_update_branch = "main"
         stderr_text.contains("self_update_branch:        main (file)"),
         "self_update_branch should show 'main (file)':\n{stderr_text}"
     );
+    // With no --self-update-source-dir flag, the self-update staleness poll
+    // source defaults to the resolved repo_dir, so an unsupervised daemon
+    // behaves exactly as before this option existed.
+    assert!(
+        stderr_text.contains(&format!(
+            "self_update_source_dir:    {} (default)",
+            repo_dir.path().display()
+        )),
+        "self_update_source_dir should default to repo_dir:\n{stderr_text}"
+    );
 
     // Clean shutdown
     drop(sentinel);
@@ -262,6 +272,123 @@ fn serve_accepts_self_update_branch_flag() {
         !stderr.contains("unexpected argument '--self-update-branch'"),
         "self-update branch flag should parse before configuration validation: {stderr}"
     );
+}
+
+#[test]
+fn serve_accepts_self_update_source_dir_flag() {
+    let output = Command::new(cargo_bin())
+        .args(["serve", "--self-update-source-dir", "/tmp/quorum-checkout"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("unexpected argument '--self-update-source-dir'"),
+        "self-update source dir flag should parse before configuration validation: {stderr}"
+    );
+}
+
+/// `--self-update-source-dir` overrides the repo_dir default and the banner
+/// shows the resolved value with its `(flag)` source, independent of the
+/// managed repo.
+#[test]
+fn self_update_source_dir_flag_overrides_repo_dir_default() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let source_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+
+    init_git_repo(repo_dir.path());
+    let names_file = write_names_file(home.path());
+
+    let init_status = Command::new(cargo_bin())
+        .env("QUORUM_HOME", home.path())
+        .env("QUORUM_REPO", "test/repo")
+        .arg("init")
+        .status()
+        .unwrap();
+    assert!(init_status.success(), "init failed");
+
+    let config_path = home.path().join("serve-test.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+repo = "test/repo"
+repo_dir = "{repo_dir}"
+worktree_base = "{wt_base}"
+{ROUTING_POLICY}
+"#,
+            repo_dir = repo_dir.path().to_string_lossy(),
+            wt_base = wt_base.path().to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let sentinel = tempfile::tempdir().unwrap();
+    let sentinel_path = sentinel.path().to_string_lossy().to_string();
+
+    let mut child = common::test_daemon_command(cargo_bin())
+        .env("QUORUM_HOME", home.path())
+        .env("QUORUM_REPO", "test/repo")
+        .args([
+            "serve",
+            "--config",
+            &config_path.to_string_lossy(),
+            "--names-file",
+            &names_file.to_string_lossy(),
+            "--self-update-source-dir",
+            &source_dir.path().to_string_lossy(),
+            "--exit-when-gone",
+            &sentinel_path,
+        ])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let lines = collect_stderr_until(&mut reader, "serving", Duration::from_secs(10));
+    let stderr_text = lines.join("");
+
+    assert!(
+        stderr_text.contains(&format!(
+            "self_update_source_dir:    {} (flag)",
+            source_dir.path().display()
+        )),
+        "self_update_source_dir should show the flag value and source:\n{stderr_text}"
+    );
+    assert!(
+        !stderr_text.contains(&format!(
+            "self_update_source_dir:    {}",
+            repo_dir.path().display()
+        )),
+        "self_update_source_dir must not fall back to repo_dir when the flag is set:\n{stderr_text}"
+    );
+
+    // Clean shutdown
+    drop(sentinel);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                let code = status.code().unwrap_or(-1);
+                assert!(
+                    code == 0 || code == 1,
+                    "serve exited with unexpected code: {status}"
+                );
+                return;
+            }
+            None => {
+                if std::time::Instant::now() > deadline {
+                    child.kill().ok();
+                    panic!("serve did not exit within 5s");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 #[test]

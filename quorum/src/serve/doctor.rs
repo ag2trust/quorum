@@ -749,7 +749,8 @@ mod tests {
                     .map(|level| (level.to_string(), pool.clone()))
                     .collect(),
             },
-            repo_dir: repo,
+            repo_dir: repo.clone(),
+            self_update_source_dir: repo,
             session_base: root.join("sessions"),
             worktree_base,
             names_file: None,
