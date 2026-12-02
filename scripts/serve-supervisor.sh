@@ -3,10 +3,12 @@
 #
 # Runs `quorum serve "$@"` in a loop. On the self-update handoff code 75:
 #   1. take an exclusive self-update lock scoped to the repo's git dir
-#      (flock(1) on .git/quorum-self-update.lock; mkdir-based
-#      .git/quorum-self-update.lock.d when flock is unavailable), waiting at
-#      most QUORUM_BUILD_TIMEOUT seconds. Several supervisors sharing one
-#      checkout therefore fetch/merge/build one at a time.
+#      (flock(1) on .git/quorum-self-update.lock; when flock is unavailable,
+#      a pid file .git/quorum-self-update.lock.pid created by the shell's own
+#      noclobber O_CREAT|O_EXCL open — not by an external mkdir, whose
+#      exclusivity varies by implementation), waiting at most
+#      QUORUM_BUILD_TIMEOUT seconds. Several supervisors sharing one checkout
+#      therefore fetch/merge/build one at a time.
 #   2. git fetch origin $SELF_UPDATE_BRANCH (default: QUORUM_BASE_BRANCH, then main)
 #   3. git merge --ff-only to advance the working tree (a no-op merge, e.g.
 #      another supervisor already advanced it, still proceeds to the build)
@@ -115,7 +117,7 @@ SELF_UPDATE_EXIT_CODE=75
 RESTART_TIMES=""
 RESTART_COUNT=0
 child=""
-# Self-update lock state: LOCK_KIND is "flock" or "mkdir" while held, else "".
+# Self-update lock state: LOCK_KIND is "flock" or "pidfile" while held, else "".
 LOCK_KIND=""
 LOCK_PATH=""
 LOCK_FAIL_REASON=""
@@ -176,20 +178,23 @@ acquire_update_lock() {
     return 0
   fi
 
-  printf 'SUPERVISOR WARNING: flock(1) not found — falling back to mkdir-based self-update lock\n' >&2
-  LOCK_PATH="$git_dir/quorum-self-update.lock.d"
+  printf 'SUPERVISOR WARNING: flock(1) not found — falling back to pid-file self-update lock\n' >&2
+  LOCK_PATH="$git_dir/quorum-self-update.lock.pid"
   waited=0
-  while ! mkdir "$LOCK_PATH" 2>/dev/null; do
+  # noclobber (`set -C`) makes the shell itself open the file with
+  # O_CREAT|O_EXCL, so exactly one concurrent creator wins regardless of the
+  # installed coreutils (uutils mkdir 0.8.0 exits 0 on a racing EEXIST). The
+  # subshell keeps noclobber out of this shell; $$ is still our pid there.
+  while ! ( set -C; printf '%s\n' "$$" > "$LOCK_PATH" ) 2>/dev/null; do
     if [ "$waited" -ge "$BUILD_TIMEOUT" ]; then
-      holder=$(cat "$LOCK_PATH/pid" 2>/dev/null) || holder="unknown"
-      LOCK_FAIL_REASON="timed out after ${BUILD_TIMEOUT}s waiting for $LOCK_PATH (holder pid ${holder}; remove the directory if that supervisor is gone)"
+      holder=$(cat "$LOCK_PATH" 2>/dev/null) || holder=""
+      LOCK_FAIL_REASON="timed out after ${BUILD_TIMEOUT}s waiting for $LOCK_PATH (holder pid ${holder:-unknown}; remove the file if that supervisor is gone)"
       return 1
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  LOCK_KIND=mkdir
-  printf '%s\n' "$$" > "$LOCK_PATH/pid" 2>/dev/null || true
+  LOCK_KIND=pidfile
   return 0
 }
 
@@ -198,9 +203,11 @@ release_update_lock() {
     flock)
       exec 9>&-
       ;;
-    mkdir)
-      rm -f "$LOCK_PATH/pid"
-      rmdir "$LOCK_PATH" 2>/dev/null || true
+    pidfile)
+      # Remove the file only while it still names us; never another holder's.
+      if [ "$(cat "$LOCK_PATH" 2>/dev/null)" = "$$" ]; then
+        rm -f "$LOCK_PATH"
+      fi
       ;;
   esac
   LOCK_KIND=""
