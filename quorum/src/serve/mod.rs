@@ -8918,6 +8918,12 @@ fn attempt_eligibility_from_classified(
 /// the intermediate bounded before the durable summary truncation.
 const MAX_ARBITER_FINDINGS_IN_SUMMARY: usize = 8;
 
+/// Bound on an Arbiter parse-failure verdict row (envelope + raw-response
+/// excerpt + session-log name). Tighter than the shared attempt cap.
+const ARBITER_PARSE_FAILURE_SUMMARY_MAX_BYTES: usize = 2 * 1024;
+const _: () =
+    assert!(ARBITER_PARSE_FAILURE_SUMMARY_MAX_BYTES <= DECOMPOSITION_ATTEMPT_SUMMARY_MAX_BYTES);
+
 fn shrink_arbiter_verdict_text(value: &mut String) -> bool {
     if value.is_empty() {
         return false;
@@ -8926,10 +8932,52 @@ fn shrink_arbiter_verdict_text(value: &mut String) -> bool {
     true
 }
 
+/// Halve a raw-response tail excerpt, keeping its end on a UTF-8 boundary.
+fn shrink_arbiter_verdict_tail(value: &mut String) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let mut start = value.len() - value.len() / 2;
+    while !value.is_char_boundary(start) {
+        start += 1;
+    }
+    *value = value[start..].to_owned();
+    true
+}
+
+/// Daemon-side context for one terminal Arbiter run, captured before the slot
+/// is reaped. `session_log_dir` is the session-log directory name (not a full
+/// path); `format_retry` marks a format-retry re-run of the Arbiter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ArbiterRunContext {
+    session_log_dir: Option<String>,
+    format_retry: bool,
+}
+
 /// Render a valid JSON verdict record inside the decomposition-attempt cap.
-/// Reduce only free-text fields and then trailing findings; numeric run metrics
-/// and the required envelope keys always remain available for durable analysis.
-fn bounded_arbiter_verdict_summary(outcome: &arbiter::ArbiterPoll) -> (&'static str, String) {
+/// Reduce only free-text fields (finding text, then the parse-failure excerpt
+/// and session-log name, then provider/model/effort) and trailing findings;
+/// numeric run metrics and the required envelope keys always remain available
+/// for durable analysis. Any excerpt shrink marks it `truncated`.
+fn bounded_arbiter_verdict_summary(
+    outcome: &arbiter::ArbiterPoll,
+    context: &ArbiterRunContext,
+) -> (&'static str, String) {
+    let mut excerpt = match outcome {
+        arbiter::ArbiterPoll::ProviderFailed { parse_failure, .. } => parse_failure.clone(),
+        arbiter::ArbiterPoll::Done { .. } => None,
+    };
+    // A parse-failure row carries raw-response evidence, so it is held to a
+    // tighter bound than the shared attempt cap; other rows keep that cap.
+    let max_bytes = if excerpt.is_some() {
+        ARBITER_PARSE_FAILURE_SUMMARY_MAX_BYTES
+    } else {
+        DECOMPOSITION_ATTEMPT_SUMMARY_MAX_BYTES
+    };
+    let mut session_log_dir = excerpt
+        .as_ref()
+        .and(context.session_log_dir.clone())
+        .unwrap_or_default();
     let (reason_code, verdict, metrics, mut findings, blocking_count) = match outcome {
         arbiter::ArbiterPoll::ProviderFailed { metrics, .. } => (
             "arbiter-provider",
@@ -8979,7 +9027,7 @@ fn bounded_arbiter_verdict_summary(outcome: &arbiter::ArbiterPoll) -> (&'static 
     let mut model = metrics.model.clone();
     let mut effort = metrics.effort.clone();
     loop {
-        let summary = serde_json::json!({
+        let mut summary = serde_json::json!({
             "verdict": verdict,
             "findings": findings.iter().map(|(severity, summary)| serde_json::json!({
                 "severity": severity,
@@ -8993,9 +9041,20 @@ fn bounded_arbiter_verdict_summary(outcome: &arbiter::ArbiterPoll) -> (&'static 
             "provider": provider,
             "model": model,
             "effort": effort,
-        })
-        .to_string();
-        if summary.len() <= DECOMPOSITION_ATTEMPT_SUMMARY_MAX_BYTES {
+        });
+        if let Some(excerpt) = excerpt.as_ref() {
+            summary["response_excerpt"] = serde_json::json!({
+                "head": excerpt.head,
+                "tail": excerpt.tail,
+                "truncated": excerpt.truncated,
+            });
+            summary["format_retry"] = serde_json::json!(context.format_retry);
+            if !session_log_dir.is_empty() {
+                summary["session_log_dir"] = serde_json::json!(session_log_dir);
+            }
+        }
+        let summary = summary.to_string();
+        if summary.len() <= max_bytes {
             return (reason_code, summary);
         }
         if let Some((_, summary)) = findings.iter_mut().max_by_key(|(_, summary)| summary.len()) {
@@ -9005,7 +9064,19 @@ fn bounded_arbiter_verdict_summary(outcome: &arbiter::ArbiterPoll) -> (&'static 
             findings.pop();
             continue;
         }
-        if shrink_arbiter_verdict_text(&mut effort)
+        if let Some(excerpt) = excerpt.as_mut() {
+            let shrunk = if excerpt.head.len() >= excerpt.tail.len() {
+                shrink_arbiter_verdict_text(&mut excerpt.head)
+            } else {
+                shrink_arbiter_verdict_tail(&mut excerpt.tail)
+            };
+            if shrunk {
+                excerpt.truncated = true;
+                continue;
+            }
+        }
+        if shrink_arbiter_verdict_text(&mut session_log_dir)
+            || shrink_arbiter_verdict_text(&mut effort)
             || shrink_arbiter_verdict_text(&mut model)
             || shrink_arbiter_verdict_text(&mut provider)
         {
@@ -9215,18 +9286,27 @@ async fn materialize_validated_proposal(
 ///   holding the graph and failing the source for a required decision.
 /// - A provider/protocol failure or malformed verdict records a `provider`
 ///   attempt coded `arbiter-provider` (fail closed; never a silent approve).
+///   Its summary names the session-log directory when one exists; a parse
+///   failure's verdict row also carries the bounded raw-response excerpt.
 async fn apply_arbiter_verdict(
     config: &ServeConfig,
     graph_id: i64,
     outcome: arbiter::ArbiterPoll,
+    context: &ArbiterRunContext,
     proposal: &[planner::ProposedTask],
     classifications: &[quorum_core::classify::TaskClassification],
 ) -> Result<bool> {
-    let (reason_code, verdict_summary) = bounded_arbiter_verdict_summary(&outcome);
+    let (reason_code, verdict_summary) = bounded_arbiter_verdict_summary(&outcome, context);
     record_decomposition_attempt(config, graph_id, "verdict", reason_code, &verdict_summary)
         .await?;
     match outcome {
         arbiter::ArbiterPoll::ProviderFailed { summary, .. } => {
+            // Name the session log first so the durable truncation of a long
+            // failure reason never drops it.
+            let summary = match context.session_log_dir.as_deref() {
+                Some(dir) => format!("[session log: {dir}] {summary}"),
+                None => summary,
+            };
             record_decomposition_attempt(
                 config,
                 graph_id,
@@ -9882,6 +9962,14 @@ async fn tick_decomposition(
                 .arbiter_slot
                 .take()
                 .expect("arbiter slot exists");
+            // Capture the session-log directory name before the slot is reaped.
+            let context = ArbiterRunContext {
+                session_log_dir: slot
+                    .log_dir()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned()),
+                format_retry: false,
+            };
             let usage = match coordinator.arbiter_source_task_id.take() {
                 Some(task_id) => Some(
                     reap_decomposition_provider_with_usage(
@@ -9922,7 +10010,15 @@ async fn tick_decomposition(
             // Every verdict ends this proposal's life in the coordinator: an
             // Approve materialized it (or rejected an unusable pair), and
             // every other verdict returned the graph to planning/backoff/hold.
-            apply_arbiter_verdict(config, graph_id, outcome, &proposal, &classifications).await?;
+            apply_arbiter_verdict(
+                config,
+                graph_id,
+                outcome,
+                &context,
+                &proposal,
+                &classifications,
+            )
+            .await?;
             // Telemetry runs after the durable verdict decision and cannot
             // change it.
             if let Some(usage) = usage {
@@ -71675,7 +71771,93 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         arbiter::ArbiterPoll::ProviderFailed {
             summary: summary.into(),
             metrics: arbiter_test_metrics(),
+            parse_failure: None,
         }
+    }
+
+    fn arbiter_parse_failure(raw: &str) -> arbiter::ArbiterPoll {
+        arbiter::ArbiterPoll::ProviderFailed {
+            summary: "verdict must be exactly one JSON object without wrappers".into(),
+            metrics: arbiter_test_metrics(),
+            parse_failure: Some(arbiter::response_excerpt(
+                raw,
+                arbiter::RESPONSE_EXCERPT_MAX_BYTES,
+            )),
+        }
+    }
+
+    fn arbiter_log_context(dir: &str) -> ArbiterRunContext {
+        ArbiterRunContext {
+            session_log_dir: Some(dir.into()),
+            format_retry: false,
+        }
+    }
+
+    /// Only a parse failure carries the excerpt/format-retry keys; a
+    /// non-parse provider failure keeps the prior verdict-row shape.
+    #[test]
+    fn arbiter_verdict_summary_carries_excerpt_only_for_parse_failures() {
+        let context = arbiter_log_context("decomposition-7-arbiter-100");
+        let (code, summary) = bounded_arbiter_verdict_summary(
+            &arbiter_parse_failure(r#"Sure! {"outcome":"approve"}"#),
+            &context,
+        );
+        assert_eq!(code, "arbiter-provider");
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(parsed["verdict"], "provider_failed");
+        assert_eq!(
+            parsed["response_excerpt"],
+            serde_json::json!({"head": r#"Sure! {"outcome":"approve"}"#, "tail": "", "truncated": false})
+        );
+        assert_eq!(parsed["session_log_dir"], "decomposition-7-arbiter-100");
+        assert_eq!(parsed["format_retry"], false);
+
+        let (_, summary) =
+            bounded_arbiter_verdict_summary(&arbiter_provider_failure("timed out"), &context);
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        for key in ["response_excerpt", "session_log_dir", "format_retry"] {
+            assert!(parsed.get(key).is_none(), "{key}: {summary}");
+        }
+
+        // No session log: the key is omitted, the excerpt remains.
+        let (_, summary) = bounded_arbiter_verdict_summary(
+            &arbiter_parse_failure(""),
+            &ArbiterRunContext::default(),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert!(parsed.get("session_log_dir").is_none());
+        assert_eq!(parsed["response_excerpt"]["head"], "");
+        assert_eq!(parsed["format_retry"], false);
+    }
+
+    /// Escape-heavy excerpts (control chars expand 6x in JSON) shrink to fit
+    /// the cap, keep their tail end, and flip `truncated`; the envelope keys
+    /// and session-log name survive.
+    #[test]
+    fn arbiter_parse_failure_summary_shrinks_excerpt_before_envelope() {
+        // Under 2 x 512 bytes, so the helper itself omits nothing.
+        let raw = format!("{}é{}END", "\u{0001}".repeat(500), "\u{0001}".repeat(480));
+        let outcome = arbiter_parse_failure(&raw);
+        assert!(matches!(
+            &outcome,
+            arbiter::ArbiterPoll::ProviderFailed { parse_failure: Some(excerpt), .. }
+                if !excerpt.truncated
+        ));
+        let (_, summary) = bounded_arbiter_verdict_summary(
+            &outcome,
+            &arbiter_log_context("decomposition-7-arbiter-100"),
+        );
+        assert!(summary.len() <= 2 * 1024);
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        let excerpt = &parsed["response_excerpt"];
+        assert_eq!(excerpt["truncated"], true);
+        assert!(excerpt["tail"].as_str().unwrap().ends_with("END"));
+        assert!(raw.starts_with(excerpt["head"].as_str().unwrap()));
+        assert_eq!(parsed["session_log_dir"], "decomposition-7-arbiter-100");
+        assert_eq!(parsed["provider"], "codex");
+        assert_eq!(parsed["model"], "gpt-test");
+        assert_eq!(parsed["effort"], "high");
+        assert_eq!(parsed["response_bytes"], 17);
     }
 
     #[test]
@@ -71689,7 +71871,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 })
                 .collect(),
         });
-        let (reason_code, summary) = bounded_arbiter_verdict_summary(&outcome);
+        let (reason_code, summary) =
+            bounded_arbiter_verdict_summary(&outcome, &ArbiterRunContext::default());
         assert_eq!(reason_code, "arbiter-changes");
         assert!(summary.len() <= DECOMPOSITION_ATTEMPT_SUMMARY_MAX_BYTES);
         let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
@@ -71745,6 +71928,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             graph,
             arbiter_done(arbiter::ArbiterVerdict::Approve),
+            &ArbiterRunContext::default(),
             &proposal,
             &classifications,
         )
@@ -71795,6 +71979,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             graph,
             arbiter_done(arbiter::ArbiterVerdict::Approve),
+            &ArbiterRunContext::default(),
             &proposal,
             &classifications,
         )
@@ -71856,6 +72041,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             graph,
             arbiter_done(arbiter::ArbiterVerdict::Approve),
+            &ArbiterRunContext::default(),
             &proposal,
             &classifications,
         )
@@ -71909,6 +72095,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 &config,
                 graph,
                 outcome,
+                &ArbiterRunContext::default(),
                 &proposal,
                 &arbiter_gate_classifications()
             )
@@ -71950,6 +72137,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             graph,
             arbiter_done(verdict),
+            &ArbiterRunContext::default(),
             &proposal,
             &arbiter_gate_classifications(),
         )
@@ -71983,6 +72171,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             graph,
             arbiter_done(verdict),
+            &ArbiterRunContext::default(),
             &proposal,
             &arbiter_gate_classifications(),
         )
@@ -72078,6 +72267,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 &config,
                 graph,
                 arbiter_done(verdict),
+                &ArbiterRunContext::default(),
                 &proposal,
                 &arbiter_gate_classifications(),
             )
@@ -72172,6 +72362,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             graph,
             arbiter_done(verdict),
+            &ArbiterRunContext::default(),
             &proposal,
             &arbiter_gate_classifications(),
         )
@@ -72206,6 +72397,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             graph,
             arbiter_provider_failure("malformed verdict"),
+            &ArbiterRunContext::default(),
             &proposal,
             &arbiter_gate_classifications(),
         )
@@ -74849,6 +75041,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &harness.config,
             harness.graph,
             arbiter_done(verdict),
+            &ArbiterRunContext::default(),
             &arbiter_gate_proposal(),
             &arbiter_gate_classifications(),
         )
@@ -75213,6 +75406,184 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(summary["verdict"], "approve");
         assert_eq!(summary["provider"], "external");
         assert_eq!(summary["model"], "m-1");
+    }
+
+    /// Drive a Codex Arbiter whose terminal message is `text` through the
+    /// daemon's arbiter-poll consumer with a session log attached. Returns the
+    /// db path, graph id, and the session-log directory name.
+    #[cfg(unix)]
+    async fn run_codex_arbiter_through_consumer(
+        dir: &Path,
+        text: &str,
+    ) -> (std::path::PathBuf, i64, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let db_path = dir.join("arbiter-parse.db");
+        let proposal = arbiter_gate_proposal();
+        let (source, graph) =
+            arbiter_validating_graph(&db_path, "large", Some("split me"), &proposal);
+        let config = pre_review_checks_config(db_path.clone(), dir.to_path_buf());
+        let output = dir.join("arbiter.jsonl");
+        std::fs::write(&output, codex_transcript(text)).unwrap();
+        let runner = dir.join("arbiter-codex");
+        std::fs::write(
+            &runner,
+            format!("#!/bin/sh\nexec /bin/cat '{}'\n", output.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut slot = arbiter::spawn_arbiter(
+            runner::AgentKind::Codex,
+            planner::CODEX_PLANNER_MODEL,
+            planner::PLANNER_EFFORT,
+            dir,
+            "bounded prompt",
+            false,
+            runner.to_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        slot.start_session_log(
+            &dir.join("logs"),
+            &decomposition_process_name(graph, "arbiter"),
+            source,
+            "arbiter-session",
+            "frozen-base",
+            now_unix(),
+        )
+        .unwrap();
+        let log_dir_name = slot
+            .log_dir()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut coordinator = DecompositionCoordinator {
+            graph_id: Some(graph),
+            proposal: Some(proposal),
+            classifications: Some(arbiter_gate_classifications()),
+            arbiter_slot: Some(slot),
+            arbiter_source_task_id: Some(source),
+            ..DecompositionCoordinator::default()
+        };
+        for _ in 0..200 {
+            tick_decomposition(&config, &WorktreeManager::new(), &mut coordinator)
+                .await
+                .unwrap();
+            if coordinator.arbiter_slot.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            coordinator.arbiter_slot.is_none(),
+            "the Arbiter never reached its terminal path"
+        );
+        (db_path, graph, log_dir_name)
+    }
+
+    #[cfg(unix)]
+    fn arbiter_provider_attempt_summaries(db_path: &Path, graph: i64) -> Vec<String> {
+        let conn = quorum_core::db::open(db_path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT summary FROM decomposition_attempts
+                 WHERE graph_id=?1 AND kind='provider' ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([graph], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    /// A prose-wrapped Arbiter reply is a parse failure: exactly one
+    /// `arbiter-provider` verdict row carries the raw excerpt, the
+    /// session-log directory name, and `format_retry=false`; the single
+    /// `provider` row names the session-log directory. Lifecycle is the
+    /// unchanged provider backoff with no proposal budget charged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arbiter_prose_reply_records_excerpt_and_session_log_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"Here is my verdict: {"outcome":"approve"}"#;
+        let (db_path, graph, log_dir_name) =
+            run_codex_arbiter_through_consumer(dir.path(), text).await;
+
+        assert_eq!(
+            arbiter_gate_attempts(&db_path, graph),
+            vec![
+                ("verdict".to_string(), "arbiter-provider".to_string()),
+                ("provider".to_string(), "arbiter-provider".to_string()),
+            ]
+        );
+        let verdicts = arbiter_gate_verdicts(&db_path, graph);
+        let summary: serde_json::Value = serde_json::from_str(&verdicts[0].1).unwrap();
+        assert_eq!(summary["verdict"], "provider_failed");
+        assert_eq!(
+            summary["response_excerpt"],
+            serde_json::json!({"head": text, "tail": "", "truncated": false})
+        );
+        assert_eq!(summary["session_log_dir"], log_dir_name.as_str());
+        assert_eq!(summary["format_retry"], false);
+        assert_eq!(summary["response_bytes"], text.len());
+        assert_eq!(summary["provider"], "codex");
+        for key in [
+            "findings",
+            "blocking_count",
+            "duration_ms",
+            "assistant_events",
+            "tool_count",
+            "model",
+            "effort",
+        ] {
+            assert!(summary.get(key).is_some(), "{key}");
+        }
+
+        let provider = arbiter_provider_attempt_summaries(&db_path, graph);
+        assert_eq!(provider.len(), 1);
+        assert!(provider[0].contains(&log_dir_name), "{}", provider[0]);
+        assert!(
+            !provider[0].contains("Here is my verdict"),
+            "{}",
+            provider[0]
+        );
+
+        let (state, attempts, hold, _) = arbiter_gate_state(&db_path, graph);
+        assert_eq!(state, "provider-backoff");
+        assert_eq!(attempts, 0);
+        assert!(hold.is_none());
+    }
+
+    /// A 64 KiB unparseable response still yields one valid JSON verdict row
+    /// within the 2 KiB attempt cap, with a truncated head/tail excerpt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arbiter_64k_parse_failure_verdict_row_stays_within_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "é\u{0001}\"".repeat(64 * 1024 / 4);
+        let text = format!("TOP{}END", &body[..64 * 1024 - 6]);
+        assert_eq!(text.len(), 64 * 1024);
+        let (db_path, graph, log_dir_name) =
+            run_codex_arbiter_through_consumer(dir.path(), &text).await;
+
+        let verdicts = arbiter_gate_verdicts(&db_path, graph);
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].0, "arbiter-provider");
+        assert!(verdicts[0].1.len() <= 2 * 1024, "{}", verdicts[0].1.len());
+        let summary: serde_json::Value = serde_json::from_str(&verdicts[0].1).unwrap();
+        assert_eq!(summary["response_bytes"], 64 * 1024);
+        let excerpt = &summary["response_excerpt"];
+        assert_eq!(excerpt["truncated"], true);
+        let head = excerpt["head"].as_str().unwrap();
+        let tail = excerpt["tail"].as_str().unwrap();
+        assert!(head.starts_with("TOP") && text.starts_with(head));
+        assert!(tail.ends_with("END") && text.ends_with(tail));
+        assert_eq!(summary["session_log_dir"], log_dir_name.as_str());
+        assert_eq!(summary["format_retry"], false);
+        assert_eq!(arbiter_provider_attempt_summaries(&db_path, graph).len(), 1);
     }
 
     #[test]
