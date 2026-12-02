@@ -499,17 +499,24 @@ for bad in '--self-update-source-dir' '--self-update-source-dir=' \
 done
 
 # --- Concurrency helpers ---
+# Seconds each fake build sleeps. With whole-second `date +%s` timing an
+# overlapping pair measures at most STUB_BUILD_SLEEP + 1 and a serialized pair
+# at least 2 * STUB_BUILD_SLEEP; 2 keeps those ranges disjoint.
+STUB_BUILD_SLEEP=2
+
 # Fake dev-install.sh that records each entry and detects overlapping entry
-# with an atomic mkdir marker. $1 = repo dir, $2 = state dir.
+# with an exclusive marker file created by the shell's noclobber
+# O_CREAT|O_EXCL open (not an external mkdir, whose exclusivity under
+# concurrency varies by implementation). $1 = repo dir, $2 = state dir.
 make_overlap_detecting_install() {
   cat > "$1/dev-install.sh" <<OVERLAPSTUB
 #!/bin/sh
-if ! mkdir "$2/inside" 2>/dev/null; then
+if ! ( set -C; : > "$2/inside" ) 2>/dev/null; then
   printf 'overlap\n' >> "$2/overlap"
 fi
 printf 'run\n' >> "$2/runs"
-sleep 1
-rmdir "$2/inside" 2>/dev/null || true
+sleep $STUB_BUILD_SLEEP
+rm -f "$2/inside"
 exit 0
 OVERLAPSTUB
   chmod +x "$1/dev-install.sh"
@@ -539,6 +546,7 @@ run_concurrent_pair() {
   printf '75\n0\n' > "$state_dir/seq_a"
   printf '75\n0\n' > "$state_dir/seq_b"
 
+  pair_start=$(date +%s)
   PATH="$run_path" QUORUM_REPO_DIR="$repo_dir" QUORUM_SERVE_BIN="$stub_bin" \
     QUORUM_TEST_SEQ="$state_dir/seq_a" QUORUM_BUILD_TIMEOUT=30 \
     "$SUPERVISOR" > "$state_dir/out_a" 2>&1 &
@@ -549,6 +557,7 @@ run_concurrent_pair() {
   pid_b=$!
   exit_a=0; wait "$pid_a" || exit_a=$?
   exit_b=0; wait "$pid_b" || exit_b=$?
+  pair_elapsed=$(( $(date +%s) - pair_start ))
 
   if [ "$exit_a" -eq 0 ] && [ "$exit_b" -eq 0 ]; then pass "$label: both supervisors relaunched and exited cleanly"
   else fail "$label: both supervisors relaunched and exited cleanly (got $exit_a/$exit_b)"; fi
@@ -563,6 +572,12 @@ run_concurrent_pair() {
 
   if [ ! -f "$state_dir/overlap" ]; then pass "$label: fetch/merge/build sections never overlapped"
   else fail "$label: fetch/merge/build sections never overlapped"; fi
+
+  # Serialized builds take >= 2 * STUB_BUILD_SLEEP; an overlapping pair finishes
+  # in about STUB_BUILD_SLEEP, so a non-exclusive lock fails here every run.
+  min_elapsed=$((2 * STUB_BUILD_SLEEP))
+  if [ "$pair_elapsed" -ge "$min_elapsed" ]; then pass "$label: builds ran one after the other (${pair_elapsed}s >= ${min_elapsed}s)"
+  else fail "$label: builds ran one after the other (${pair_elapsed}s < ${min_elapsed}s)"; fi
 
   if ! grep -q "SUPERVISOR ALERT" "$state_dir/out_a" "$state_dir/out_b"; then pass "$label: no alerts raised"
   else fail "$label: no alerts raised"; fi
@@ -580,14 +595,14 @@ else
   printf '  SKIP: flock(1) not installed\n'
 fi
 
-# --- Test 15: concurrent exit-75 handling without flock uses the mkdir lock ---
-printf '\ntest 15: concurrent supervisors serialize self-update (no flock, mkdir lock)\n'
+# --- Test 15: concurrent exit-75 handling without flock uses the pid-file lock ---
+printf '\ntest 15: concurrent supervisors serialize self-update (no flock, pid-file lock)\n'
 
 run_concurrent_pair noflock "$NOFLOCK_BIN"
 if grep -q "flock(1) not found" "$state_dir/out_a"; then pass "noflock: warned about missing flock"
 else fail "noflock: warned about missing flock"; fi
-if [ ! -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "noflock: mkdir lock released"
-else fail "noflock: mkdir lock released"; fi
+if [ ! -e "$repo_dir/.git/quorum-self-update.lock.pid" ]; then pass "noflock: pid-file lock released"
+else fail "noflock: pid-file lock released"; fi
 rm -rf "$repo_dir" "$state_dir"
 
 # --- Lock-timeout helper ---
@@ -612,6 +627,7 @@ run_lock_timeout() {
 
   if [ ! -f "$state_dir/runs" ]; then pass "$label: update section never ran unlocked"
   else fail "$label: update section never ran unlocked"; fi
+  LOCK_TIMEOUT_OUTPUT=$(cat "$out_file")
   rm -f "$out_file"
 }
 
@@ -635,22 +651,25 @@ else
   printf '  SKIP: flock(1) not installed\n'
 fi
 
-# --- Test 17: mkdir lock acquisition timeout takes the relaunch-OLD alert path ---
-printf '\ntest 17: mkdir lock acquisition timeout\n'
+# --- Test 17: pid-file lock acquisition timeout takes the relaunch-OLD alert path ---
+printf '\ntest 17: pid-file lock acquisition timeout\n'
 
 repo_dir="$TMPDIR_TEST/repo_t17"
 state_dir="$TMPDIR_TEST/state_t17"
 mkdir -p "$repo_dir" "$state_dir"
 make_fake_repo "$repo_dir"
 make_overlap_detecting_install "$repo_dir" "$state_dir"
-mkdir "$repo_dir/.git/quorum-self-update.lock.d"
+printf '424242\n' > "$repo_dir/.git/quorum-self-update.lock.pid"
 run_lock_timeout noflock "$NOFLOCK_BIN"
-if [ -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "noflock: another holder's lock is left intact"
+if printf '%s\n' "$LOCK_TIMEOUT_OUTPUT" | grep -q "holder pid 424242"; then pass "noflock: timeout alert names the holder pid"
+else fail "noflock: timeout alert names the holder pid"; fi
+if [ "$(cat "$repo_dir/.git/quorum-self-update.lock.pid" 2>/dev/null)" = "424242" ]; then
+  pass "noflock: another holder's lock is left intact"
 else fail "noflock: another holder's lock is left intact"; fi
 rm -rf "$repo_dir" "$state_dir"
 
-# --- Test 18: SIGTERM while holding the mkdir lock releases it ---
-printf '\ntest 18: SIGTERM during locked build releases mkdir lock\n'
+# --- Test 18: SIGTERM while holding the pid-file lock releases it ---
+printf '\ntest 18: SIGTERM during locked build releases pid-file lock\n'
 
 repo_dir="$TMPDIR_TEST/repo_t18"
 state_dir="$TMPDIR_TEST/state_t18"
@@ -663,19 +682,20 @@ PATH="$NOFLOCK_BIN" QUORUM_REPO_DIR="$repo_dir" QUORUM_SERVE_BIN="$TMPDIR_TEST/s
   "$SUPERVISOR" > "$state_dir/out" 2>&1 &
 supervisor_pid=$!
 attempts=0
-while [ ! -d "$state_dir/inside" ] && [ "$attempts" -lt 50 ]; do
+while [ ! -f "$state_dir/inside" ] && [ "$attempts" -lt 50 ]; do
   sleep 0.1
   attempts=$((attempts + 1))
 done
-if [ -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "mkdir lock held during build"
-else fail "mkdir lock held during build"; fi
+if [ "$(cat "$repo_dir/.git/quorum-self-update.lock.pid" 2>/dev/null)" = "$supervisor_pid" ]; then
+  pass "pid-file lock held during build, naming the supervisor"
+else fail "pid-file lock held during build, naming the supervisor"; fi
 kill -TERM "$supervisor_pid" 2>/dev/null || true
 sup_exit=0
 wait "$supervisor_pid" 2>/dev/null || sup_exit=$?
 if [ "$sup_exit" -eq 143 ]; then pass "supervisor exited 143 on SIGTERM during build"
 else fail "supervisor exited 143 on SIGTERM during build (got $sup_exit)"; fi
-if [ ! -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "mkdir lock released on signal exit"
-else fail "mkdir lock released on signal exit"; fi
+if [ ! -e "$repo_dir/.git/quorum-self-update.lock.pid" ]; then pass "pid-file lock released on signal exit"
+else fail "pid-file lock released on signal exit"; fi
 rm -rf "$repo_dir" "$state_dir"
 
 # === Summary ===
