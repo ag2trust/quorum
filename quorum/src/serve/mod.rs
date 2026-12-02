@@ -8947,11 +8947,47 @@ fn shrink_arbiter_verdict_tail(value: &mut String) -> bool {
 
 /// Daemon-side context for one terminal Arbiter run, captured before the slot
 /// is reaped. `session_log_dir` is the session-log directory name (not a full
-/// path); `format_retry` marks a format-retry re-run of the Arbiter.
+/// path); `format_retry` marks a parse failure answered with the one bounded
+/// format retry (a fresh Arbiter re-run) instead of a charged `provider`
+/// attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ArbiterRunContext {
     session_log_dir: Option<String>,
     format_retry: bool,
+}
+
+/// Whether the current classified proposal has already taken its one Arbiter
+/// format retry. The durable marker is the observational `arbiter-provider`
+/// verdict row with `format_retry: true`: the retry is pending exactly while
+/// that row is the newest attempt row of the graph's current source revision
+/// and operator retry generation. Every terminal outcome of the re-run (a
+/// verdict row), and every spawn/view failure or re-plan (a non-verdict
+/// attempt row), supersedes it, so a later proposal gets its own single retry,
+/// while a daemon restart during the re-run still sees it pending and never
+/// grants a second one.
+async fn arbiter_format_retry_pending(config: &ServeConfig, graph_id: i64) -> Result<bool> {
+    let path = config.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        let conn = quorum_core::db::open(&path)?;
+        let pending: Option<bool> = conn
+            .query_row(
+                "SELECT CASE WHEN a.kind='verdict' AND a.reason_code='arbiter-provider'
+                                  AND json_valid(a.summary)
+                             THEN json_extract(a.summary,'$.format_retry') IS 1
+                             ELSE 0 END
+                 FROM decomposition_attempts a
+                 JOIN task_decompositions d ON d.id=a.graph_id
+                 WHERE a.graph_id=?1 AND a.source_revision=d.planned_source_revision
+                   AND a.retry_generation=d.operator_retry_count
+                 ORDER BY a.id DESC LIMIT 1",
+                [graph_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(pending.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| QuorumError::Io(format!("arbiter format-retry lookup join: {error}")))?
 }
 
 /// Render a valid JSON verdict record inside the decomposition-attempt cap.
@@ -9288,6 +9324,8 @@ async fn materialize_validated_proposal(
 ///   attempt coded `arbiter-provider` (fail closed; never a silent approve).
 ///   Its summary names the session-log directory when one exists; a parse
 ///   failure's verdict row also carries the bounded raw-response excerpt.
+///   (The arbiter-poll consumer answers a proposal's first parse failure with
+///   one format retry before this charge; see `arbiter_format_retry_pending`.)
 async fn apply_arbiter_verdict(
     config: &ServeConfig,
     graph_id: i64,
@@ -9411,12 +9449,16 @@ fn arbiter_structural_summary(proposal: &[planner::ProposedTask]) -> String {
 /// the planner uses) so its read-only inspection matches the plan's base. Its
 /// verdict is consumed by the arbiter-poll block on a later tick. A frozen-view
 /// or spawn failure records a bounded `provider` attempt, never a silent
-/// approval.
+/// approval. When the proposal's one format retry is durably pending (the
+/// previous run's reply failed strict parsing), the fresh run's prompt carries
+/// the fixed corrective note; this also covers a restart during the retry,
+/// which resumes through this same `validating` path.
 async fn spawn_arbiter_review(
     config: &ServeConfig,
     coordinator: &mut DecompositionCoordinator,
     snapshot: &PlanningSnapshot,
 ) -> Result<()> {
+    let format_retry = arbiter_format_retry_pending(config, snapshot.graph_id).await?;
     let proposal = coordinator.proposal.as_ref().ok_or_else(|| {
         QuorumError::Io("validating decomposition lacks its durable accepted proposal".into())
     })?;
@@ -9431,7 +9473,10 @@ async fn spawn_arbiter_review(
         body: snapshot.body.as_deref(),
         dependencies: &snapshot.dependencies,
     };
-    let prompt = arbiter::build_arbiter_prompt(&source, &proposal_json, &structural_summary);
+    let mut prompt = arbiter::build_arbiter_prompt(&source, &proposal_json, &structural_summary);
+    if format_retry {
+        prompt = arbiter::with_format_retry_note(prompt);
+    }
 
     let assignment = assign_role(
         config,
@@ -10007,18 +10052,60 @@ async fn tick_decomposition(
                     "arbiter verdict for an unclassified proposal".into(),
                 ));
             }
-            // Every verdict ends this proposal's life in the coordinator: an
-            // Approve materialized it (or rejected an unusable pair), and
-            // every other verdict returned the graph to planning/backoff/hold.
-            apply_arbiter_verdict(
-                config,
-                graph_id,
+            // One bounded format retry: the first strict-parse failure of a
+            // terminal success result for this classified proposal is not
+            // charged. The slot is already killed and reaped and no DB
+            // transaction is open; record only the observational verdict row
+            // (the durable retry marker) and keep the durable pair, so the
+            // `validating` path below re-spawns one fresh Arbiter with the
+            // corrective note. A second parse failure falls through and is
+            // charged exactly as before. Timeout, output-cap, process/auth, and
+            // non-success terminal failures carry no `parse_failure` and are
+            // never retried here.
+            let format_retry = matches!(
                 outcome,
-                &context,
-                &proposal,
-                &classifications,
-            )
-            .await?;
+                arbiter::ArbiterPoll::ProviderFailed {
+                    parse_failure: Some(_),
+                    ..
+                }
+            ) && !proposal.is_empty()
+                && !arbiter_format_retry_pending(config, graph_id).await?;
+            if format_retry {
+                let context = ArbiterRunContext {
+                    format_retry: true,
+                    ..context
+                };
+                let (reason_code, verdict_summary) =
+                    bounded_arbiter_verdict_summary(&outcome, &context);
+                record_decomposition_attempt(
+                    config,
+                    graph_id,
+                    "verdict",
+                    reason_code,
+                    &verdict_summary,
+                )
+                .await?;
+                log(&format!(
+                    "graph {graph_id}: arbiter verdict failed strict parsing; \
+                     re-running the Arbiter once with a format correction"
+                ));
+                coordinator.proposal = Some(proposal);
+                coordinator.classifications = Some(classifications);
+            } else {
+                // Every verdict ends this proposal's life in the coordinator:
+                // an Approve materialized it (or rejected an unusable pair),
+                // and every other verdict returned the graph to
+                // planning/backoff/hold.
+                apply_arbiter_verdict(
+                    config,
+                    graph_id,
+                    outcome,
+                    &context,
+                    &proposal,
+                    &classifications,
+                )
+                .await?;
+            }
             // Telemetry runs after the durable verdict decision and cannot
             // change it.
             if let Some(usage) = usage {
@@ -75423,6 +75510,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let (source, graph) =
             arbiter_validating_graph(&db_path, "large", Some("split me"), &proposal);
         let config = pre_review_checks_config(db_path.clone(), dir.to_path_buf());
+        // This proposal already took its one format retry, so the run under
+        // test is the charged second parse failure.
+        record_decomposition_attempt(
+            &config,
+            graph,
+            "verdict",
+            "arbiter-provider",
+            r#"{"verdict":"provider_failed","format_retry":true}"#,
+        )
+        .await
+        .unwrap();
         let output = dir.join("arbiter.jsonl");
         std::fs::write(&output, codex_transcript(text)).unwrap();
         let runner = dir.join("arbiter-codex");
@@ -75499,11 +75597,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             .unwrap()
     }
 
-    /// A prose-wrapped Arbiter reply is a parse failure: exactly one
-    /// `arbiter-provider` verdict row carries the raw excerpt, the
-    /// session-log directory name, and `format_retry=false`; the single
-    /// `provider` row names the session-log directory. Lifecycle is the
-    /// unchanged provider backoff with no proposal budget charged.
+    /// A prose-wrapped Arbiter reply after the proposal's format retry is a
+    /// charged parse failure: its `arbiter-provider` verdict row carries the
+    /// raw excerpt, the session-log directory name, and `format_retry=false`;
+    /// the single `provider` row names the session-log directory. Lifecycle is
+    /// the unchanged provider backoff with no proposal budget charged.
     #[cfg(unix)]
     #[tokio::test]
     async fn arbiter_prose_reply_records_excerpt_and_session_log_dir() {
@@ -75516,11 +75614,12 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             arbiter_gate_attempts(&db_path, graph),
             vec![
                 ("verdict".to_string(), "arbiter-provider".to_string()),
+                ("verdict".to_string(), "arbiter-provider".to_string()),
                 ("provider".to_string(), "arbiter-provider".to_string()),
             ]
         );
         let verdicts = arbiter_gate_verdicts(&db_path, graph);
-        let summary: serde_json::Value = serde_json::from_str(&verdicts[0].1).unwrap();
+        let summary: serde_json::Value = serde_json::from_str(&verdicts[1].1).unwrap();
         assert_eq!(summary["verdict"], "provider_failed");
         assert_eq!(
             summary["response_excerpt"],
@@ -75570,10 +75669,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             run_codex_arbiter_through_consumer(dir.path(), &text).await;
 
         let verdicts = arbiter_gate_verdicts(&db_path, graph);
-        assert_eq!(verdicts.len(), 1);
-        assert_eq!(verdicts[0].0, "arbiter-provider");
-        assert!(verdicts[0].1.len() <= 2 * 1024, "{}", verdicts[0].1.len());
-        let summary: serde_json::Value = serde_json::from_str(&verdicts[0].1).unwrap();
+        assert_eq!(verdicts.len(), 2, "seeded format-retry marker + this run");
+        assert_eq!(verdicts[1].0, "arbiter-provider");
+        assert!(verdicts[1].1.len() <= 2 * 1024, "{}", verdicts[1].1.len());
+        let summary: serde_json::Value = serde_json::from_str(&verdicts[1].1).unwrap();
         assert_eq!(summary["response_bytes"], 64 * 1024);
         let excerpt = &summary["response_excerpt"];
         assert_eq!(excerpt["truncated"], true);
@@ -75584,6 +75683,281 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(summary["session_log_dir"], log_dir_name.as_str());
         assert_eq!(summary["format_retry"], false);
         assert_eq!(arbiter_provider_attempt_summaries(&db_path, graph).len(), 1);
+    }
+
+    /// Sequenced fake Codex Arbiter for the format-retry tests. Run `n` replays
+    /// `arbiter-<n>.jsonl` (or sleeps when `arbiter-<n>.sleep` exists), and
+    /// records its argv — which carries the prompt — in `prompt-<n>.txt`.
+    #[cfg(unix)]
+    fn install_sequenced_arbiter(harness: &LifecycleHarness, runs: &[Option<String>]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = harness._dir.path().join("sequenced-arbiter");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (index, run) in runs.iter().enumerate() {
+            let n = index + 1;
+            match run {
+                Some(text) => std::fs::write(dir.join(format!("arbiter-{n}.jsonl")), text),
+                None => std::fs::write(dir.join(format!("arbiter-{n}.sleep")), ""),
+            }
+            .unwrap();
+        }
+        let runner = PathBuf::from(harness.config.agent_bin.as_deref().unwrap());
+        std::fs::write(
+            &runner,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in *mcp_servers.quorum*) exec /bin/sleep 30 ;; esac\n\
+                 d='{dir}'\n\
+                 n=$(( $(cat \"$d/count\" 2>/dev/null || echo 0) + 1 ))\n\
+                 echo \"$n\" > \"$d/count\"\n\
+                 printf '%s' \"$*\" > \"$d/prompt-$n.txt\"\n\
+                 if [ -f \"$d/arbiter-$n.sleep\" ]; then exec /bin/sleep 30; fi\n\
+                 exec /bin/cat \"$d/arbiter-$n.jsonl\"\n",
+                dir = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn sequenced_arbiter_runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("count"))
+            .map(|count| count.trim().parse().unwrap())
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    fn arbiter_gate_provider_failures(db_path: &Path, graph: i64) -> i64 {
+        let conn = quorum_core::db::open(db_path).unwrap();
+        conn.query_row(
+            "SELECT provider_failures FROM task_decompositions WHERE id=?1",
+            [graph],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Tick a `validating` graph until it leaves the Arbiter phase with no live
+    /// Arbiter. `expire` forces each live Arbiter onto the real timeout path.
+    #[cfg(unix)]
+    async fn tick_until_arbiter_phase_ends(
+        harness: &LifecycleHarness,
+        coordinator: &mut DecompositionCoordinator,
+        expire: bool,
+    ) {
+        for _ in 0..400 {
+            harness.tick(coordinator).await;
+            if expire {
+                if let Some(slot) = coordinator.arbiter_slot.as_mut() {
+                    slot.expire_turn_deadline_for_test();
+                }
+            }
+            if coordinator.arbiter_slot.is_none()
+                && arbiter_gate_state(&harness.db_path, harness.graph).0 != "validating"
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the Arbiter phase never ended");
+    }
+
+    /// One prose-wrapped reply re-runs the Arbiter once with the fixed
+    /// corrective note instead of charging the provider budget; the valid
+    /// second verdict materializes the same classified proposal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arbiter_format_retry_rescues_one_prose_wrapped_verdict() {
+        let harness = lifecycle_harness("arbiter-format-retry-approve");
+        harness.accept_proposal(5);
+        harness.accept_classifications("reviewed", 6);
+        let prose = r#"PRIOR-REPLY-MARKER here is my verdict: {"outcome":"approve"}"#;
+        let dir = install_sequenced_arbiter(
+            &harness,
+            &[
+                Some(codex_transcript(prose)),
+                Some(codex_transcript(r#"{"outcome":"approve"}"#)),
+            ],
+        );
+        let mut coordinator = DecompositionCoordinator::default();
+        tick_until_arbiter_phase_ends(&harness, &mut coordinator, false).await;
+
+        assert_eq!(sequenced_arbiter_runs(&dir), 2, "exactly one re-run");
+        let (state, proposal_attempts, hold, status) =
+            arbiter_gate_state(&harness.db_path, harness.graph);
+        assert_eq!((state.as_str(), status.as_str()), ("active", "decomposed"));
+        assert_eq!(proposal_attempts, 0);
+        assert!(hold.is_none());
+        assert_eq!(
+            arbiter_gate_provider_failures(&harness.db_path, harness.graph),
+            0
+        );
+        assert_eq!(
+            arbiter_gate_attempts(&harness.db_path, harness.graph),
+            vec![
+                ("verdict".to_string(), "arbiter-provider".to_string()),
+                ("verdict".to_string(), "arbiter-approve".to_string()),
+            ]
+        );
+        let verdicts = arbiter_gate_verdicts(&harness.db_path, harness.graph);
+        let first: serde_json::Value = serde_json::from_str(&verdicts[0].1).unwrap();
+        assert_eq!(first["verdict"], "provider_failed");
+        assert_eq!(first["format_retry"], true);
+        assert_eq!(first["response_excerpt"]["head"], prose);
+        assert_eq!(
+            arbiter_gate_child_refs(&harness.db_path, harness.graph).len(),
+            2
+        );
+
+        let first_prompt = std::fs::read_to_string(dir.join("prompt-1.txt")).unwrap();
+        let retry_prompt = std::fs::read_to_string(dir.join("prompt-2.txt")).unwrap();
+        assert!(!first_prompt.contains("FORMAT_RETRY"));
+        assert!(retry_prompt.contains("FORMAT_RETRY"));
+        assert!(retry_prompt.contains("outside the single JSON object"));
+        assert!(
+            !retry_prompt.contains("PRIOR-REPLY-MARKER"),
+            "the retry never echoes the rejected reply"
+        );
+        harness.settle(&mut coordinator).await;
+    }
+
+    /// Two consecutive malformed replies take the single format retry and then
+    /// charge exactly one `provider` attempt, as before the retry existed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arbiter_second_malformed_verdict_charges_exactly_one_provider_attempt() {
+        let harness = lifecycle_harness("arbiter-format-retry-twice");
+        harness.accept_proposal(5);
+        harness.accept_classifications("reviewed", 6);
+        let prose = codex_transcript(r#"Sure! {"outcome":"approve"}"#);
+        let dir = install_sequenced_arbiter(&harness, &[Some(prose.clone()), Some(prose)]);
+        let mut coordinator = DecompositionCoordinator::default();
+        tick_until_arbiter_phase_ends(&harness, &mut coordinator, false).await;
+
+        assert_eq!(sequenced_arbiter_runs(&dir), 2, "never loops");
+        assert_eq!(
+            arbiter_gate_state(&harness.db_path, harness.graph).0,
+            "provider-backoff"
+        );
+        assert_eq!(
+            arbiter_gate_provider_failures(&harness.db_path, harness.graph),
+            1
+        );
+        assert_eq!(
+            arbiter_gate_attempts(&harness.db_path, harness.graph),
+            vec![
+                ("verdict".to_string(), "arbiter-provider".to_string()),
+                ("verdict".to_string(), "arbiter-provider".to_string()),
+                ("provider".to_string(), "arbiter-provider".to_string()),
+            ]
+        );
+        let verdicts = arbiter_gate_verdicts(&harness.db_path, harness.graph);
+        let retry_flags: Vec<serde_json::Value> = verdicts
+            .iter()
+            .map(|(_, summary)| {
+                serde_json::from_str::<serde_json::Value>(summary).unwrap()["format_retry"].clone()
+            })
+            .collect();
+        assert_eq!(
+            retry_flags,
+            vec![serde_json::json!(true), serde_json::json!(false)]
+        );
+        harness.settle(&mut coordinator).await;
+    }
+
+    /// A daemon restart during the format retry resumes through `validating`
+    /// with a fresh coordinator: the durable marker keeps the corrective note
+    /// and grants no second retry, so a malformed resumed reply is charged
+    /// exactly once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arbiter_restart_during_format_retry_grants_no_second_retry() {
+        let harness = lifecycle_harness("arbiter-format-retry-restart");
+        harness.accept_proposal(5);
+        harness.accept_classifications("reviewed", 6);
+        let prose = codex_transcript(r#"Sure! {"outcome":"approve"}"#);
+        // Run 2 (the format retry) hangs until the "restart" kills it.
+        let dir = install_sequenced_arbiter(&harness, &[Some(prose.clone()), None, Some(prose)]);
+        let mut coordinator = DecompositionCoordinator::default();
+        for _ in 0..400 {
+            harness.tick(&mut coordinator).await;
+            if sequenced_arbiter_runs(&dir) == 2 && coordinator.arbiter_slot.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(sequenced_arbiter_runs(&dir), 2);
+        // Restart: the old coordinator's processes die with the daemon.
+        harness.settle(&mut coordinator).await;
+        let mut coordinator = DecompositionCoordinator::default();
+        tick_until_arbiter_phase_ends(&harness, &mut coordinator, false).await;
+
+        assert_eq!(sequenced_arbiter_runs(&dir), 3, "the resume re-runs once");
+        let resumed = std::fs::read_to_string(dir.join("prompt-3.txt")).unwrap();
+        assert!(resumed.contains("FORMAT_RETRY"));
+        assert_eq!(
+            arbiter_gate_provider_failures(&harness.db_path, harness.graph),
+            1
+        );
+        assert_eq!(
+            arbiter_gate_attempts(&harness.db_path, harness.graph),
+            vec![
+                ("verdict".to_string(), "arbiter-provider".to_string()),
+                ("verdict".to_string(), "arbiter-provider".to_string()),
+                ("provider".to_string(), "arbiter-provider".to_string()),
+            ]
+        );
+        harness.settle(&mut coordinator).await;
+    }
+
+    /// Timeout and a non-success terminal result carry no parse-failure
+    /// classification: no format retry, one `provider` attempt as today.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arbiter_timeout_and_failed_turn_take_no_format_retry() {
+        let turn_failed = format!(
+            "{}\n",
+            serde_json::json!({"type":"turn.failed","error":{"message":"boom"}})
+        );
+        for (name, run, expire) in [
+            ("arbiter-no-retry-timeout", None, true),
+            ("arbiter-no-retry-turn-failed", Some(turn_failed), false),
+        ] {
+            let harness = lifecycle_harness(name);
+            harness.accept_proposal(5);
+            harness.accept_classifications("reviewed", 6);
+            let dir = install_sequenced_arbiter(&harness, &[run]);
+            let mut coordinator = DecompositionCoordinator::default();
+            tick_until_arbiter_phase_ends(&harness, &mut coordinator, expire).await;
+
+            assert_eq!(sequenced_arbiter_runs(&dir), 1, "{name}: no re-run");
+            assert_eq!(
+                arbiter_gate_state(&harness.db_path, harness.graph).0,
+                "provider-backoff",
+                "{name}"
+            );
+            assert_eq!(
+                arbiter_gate_provider_failures(&harness.db_path, harness.graph),
+                1,
+                "{name}"
+            );
+            assert_eq!(
+                arbiter_gate_attempts(&harness.db_path, harness.graph),
+                vec![
+                    ("verdict".to_string(), "arbiter-provider".to_string()),
+                    ("provider".to_string(), "arbiter-provider".to_string()),
+                ],
+                "{name}"
+            );
+            let verdicts = arbiter_gate_verdicts(&harness.db_path, harness.graph);
+            let verdict: serde_json::Value = serde_json::from_str(&verdicts[0].1).unwrap();
+            assert!(verdict.get("format_retry").is_none(), "{name}: {verdict}");
+            assert!(verdict.get("response_excerpt").is_none(), "{name}");
+            harness.settle(&mut coordinator).await;
+        }
     }
 
     #[test]
