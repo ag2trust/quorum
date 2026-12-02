@@ -1553,6 +1553,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             repo,
             base_branch,
             self_update_branch,
+            self_update_source_dir,
             exit_when_gone,
             doctor_enabled,
         } => {
@@ -1694,6 +1695,11 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 } else {
                     r_base_branch.clone()
                 };
+            // The self-update source dir has no file-config counterpart: it
+            // defaults to the resolved repo_dir so a daemon run without a
+            // supervisor polls the same repo it manages, exactly as before.
+            let r_self_update_source_dir =
+                resolve_str(self_update_source_dir.as_deref(), None, &r_repo_dir.value);
             let r_merge_checks_timeout = resolve_val(
                 merge_checks_timeout_secs,
                 file_cfg.merge_checks_timeout_secs,
@@ -1789,6 +1795,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 worktree_base: &r_wt,
                 base_branch: &r_base_branch,
                 self_update_branch: &r_self_update_branch,
+                self_update_source_dir: &r_self_update_source_dir,
                 cap: &r_cap,
                 reviewer_cap: &r_reviewer_cap,
                 model_profiles: &model_profiles,
@@ -1918,6 +1925,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 repo: r_repo.value,
                 base_branch: r_base_branch.value,
                 self_update_branch: r_self_update_branch.value,
+                self_update_source_dir: std::path::PathBuf::from(r_self_update_source_dir.value),
                 exit_when_gone: exit_when_gone.map(std::path::PathBuf::from),
                 required_jobs: r_required_jobs,
                 master_ci_gate: r_master_ci_gate.value,

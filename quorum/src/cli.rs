@@ -620,6 +620,13 @@ pub enum Command {
         /// --base-branch value when omitted.
         #[arg(long)]
         self_update_branch: Option<String>,
+        /// Directory the build-staleness poll runs `git ls-remote` in to check
+        /// for daemon self-updates. Defaults to the resolved --repo-dir value
+        /// when omitted, so a daemon run without a supervisor is unaffected.
+        /// A supervisor passes its own quorum checkout here so the poll tracks
+        /// quorum's own origin regardless of which repo this daemon manages.
+        #[arg(long)]
+        self_update_source_dir: Option<String>,
         /// Path to a sentinel file. When set, serve polls for this file's
         /// existence every tick and initiates shutdown when it disappears.
         /// Used by test fixtures to self-terminate when the parent test
