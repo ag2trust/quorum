@@ -6169,6 +6169,19 @@ mod tests {
             [graph_id],
         )
         .unwrap();
+        // A pre-fix provider cap-hold reached in validating kept its
+        // unmaterialized proposal; retry discards it, so it stays retryable.
+        assert!(
+            decomposition_status(&c, 100)
+                .unwrap()
+                .unwrap()
+                .retryable_planning_hold
+        );
+        c.execute(
+            "UPDATE task_decompositions SET accepted_plan_revision=1 WHERE id=?1",
+            [graph_id],
+        )
+        .unwrap();
         assert!(
             !decomposition_status(&c, 100)
                 .unwrap()
@@ -6177,7 +6190,8 @@ mod tests {
         );
 
         c.execute(
-            "UPDATE task_decompositions SET accepted_proposal_json=NULL WHERE id=?1",
+            "UPDATE task_decompositions
+             SET accepted_proposal_json=NULL,accepted_plan_revision=NULL WHERE id=?1",
             [graph_id],
         )
         .unwrap();
