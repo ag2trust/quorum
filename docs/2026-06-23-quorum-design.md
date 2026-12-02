@@ -4140,7 +4140,12 @@ over either environment variable.
 
 1. **Build staleness.** With `--self-update-drain`, the tick loop periodically
    (`sha_poll_interval_secs`, default 600 seconds) runs bounded
-   `git ls-remote origin <self_update_branch>` outside DB work. When the
+   `git ls-remote origin refs/heads/<self_update_branch>` outside DB work, in
+   the directory selected by `--self-update-source-dir` (default:
+   `repo_dir`). Supplying a source dir other than `repo_dir` keeps the
+   staleness comparison scoped to that directory's remote; the poll never
+   reads or compares against a different, non-quorum-managed repository
+   layered on top of the configured one. When the
    remote self-update SHA does not match the running build SHA, it requests a
    self-update drain. An unavailable remote or an unidentifiable build SHA is
    logged and leaves the daemon serving.
@@ -4168,6 +4173,23 @@ build timeout), and relaunching. A failed fast-forward or build alerts and
 relaunches the existing binary; its restart-thrash guard is bounded. Other
 daemon exit codes propagate and stop the supervisor, so a crash is never
 treated as an upgrade signal.
+
+`scripts/serve-supervisor.sh` forwards its own `REPO_DIR` to the daemon as
+`--self-update-source-dir` unless the caller already supplied that flag, so
+the daemon's staleness poll stays aligned with the checkout the supervisor
+fetches, merges, and rebuilds. The same precedence applies to
+`--self-update-branch`: a caller-supplied value passes through unchanged.
+
+Several supervisor processes sharing one checkout serialize the
+fetch/fast-forward-merge/`dev-install.sh` sequence under a lock scoped to
+that checkout's git dir (`flock(1)` on `.git/quorum-self-update.lock`, or a
+`mkdir`-based `.git/quorum-self-update.lock.d` fallback when `flock` is
+unavailable). Acquisition waits up to `QUORUM_BUILD_TIMEOUT` seconds
+(default 300); on timeout, the supervisor alerts and relaunches the old
+binary without fetching or building — it does not retry until a new
+self-update exit signals again. A no-op fast-forward merge (another
+supervisor already advanced the tree) still proceeds to `dev-install.sh` so
+this supervisor installs and verifies the binary it is about to relaunch.
 
 ### Run identity and capability enforcement
 

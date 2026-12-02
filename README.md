@@ -305,6 +305,11 @@ both the branch it fetches and the branch passed to daemon staleness checks. If
 it is unset, the supervisor accepts `QUORUM_BASE_BRANCH` as its legacy
 fallback; if both are unset, it uses `main`. A caller-supplied
 `--self-update-branch` takes precedence over both environment variables.
+The supervisor also forwards its own `REPO_DIR` as the daemon's
+`--self-update-source-dir` unless the caller already supplied that flag, so
+the staleness poll stays scoped to the checkout the supervisor rebuilds;
+when several supervisors share that checkout, it serializes their
+fetch/merge/`dev-install.sh` rebuild under a lock on that checkout's git dir.
 
 ## Give it work
 
