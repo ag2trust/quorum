@@ -340,7 +340,7 @@ post_sha=$(git -C "$repo_dir" rev-parse HEAD)
 if [ "$pre_sha" != "$post_sha" ] && [ "$post_sha" = "$expected_sha" ]; then pass "self-update branch fast-forwarded"
 else fail "self-update branch fast-forwarded (got $post_sha)"; fi
 
-if grep -qx 'serve --self-update-branch self-update' "$TMPDIR_TEST/args_t10"; then
+if grep -qxF "serve --self-update-branch self-update --self-update-source-dir $repo_dir" "$TMPDIR_TEST/args_t10"; then
   pass "daemon staleness branch matches self-update branch"
 else fail "daemon staleness branch matches self-update branch"; fi
 
@@ -395,7 +395,7 @@ post_sha=$(git -C "$repo_dir" rev-parse HEAD)
 if [ "$CAPTURED_EXIT" -eq 0 ] && [ "$post_sha" = "$expected_sha" ]; then pass "legacy base branch fast-forwarded"
 else fail "legacy base branch fast-forwarded"; fi
 
-if grep -qx 'serve --self-update-branch legacy-base' "$TMPDIR_TEST/args_t10"; then
+if grep -qxF "serve --self-update-branch legacy-base --self-update-source-dir $repo_dir" "$TMPDIR_TEST/args_t10"; then
   pass "legacy branch also configures daemon staleness"
 else fail "legacy branch also configures daemon staleness"; fi
 
@@ -412,7 +412,7 @@ if [ "$CAPTURED_EXIT" -eq 0 ]; then
   pass "caller-supplied self-update branch launches without exit 2"
 else fail "caller-supplied self-update branch launches without exit 2 (got exit $CAPTURED_EXIT)"; fi
 
-if [ "$CAPTURED_ARGS" = 'serve --self-update-branch caller-update' ]; then
+if [ "$CAPTURED_ARGS" = "serve --self-update-branch caller-update --self-update-source-dir $repo_dir" ]; then
   pass "caller-supplied self-update branch is forwarded exactly once"
 else fail "caller-supplied self-update branch is forwarded exactly once (got $CAPTURED_ARGS)"; fi
 
@@ -467,6 +467,216 @@ if printf '%s' "$CAPTURED_OUTPUT" | grep -q "SUPERVISOR ALERT.*fast-forward merg
 else fail "alerted on merge failure"; fi
 
 rm -rf "$repo_dir" "$bare_dir" "$seq_file" "$out_file"
+
+# --- Test 13: self-update source dir forwarding ---
+printf '\ntest 13: self-update source dir forwarding\n'
+
+capture_supervisor "0" "0"
+if [ "$CAPTURED_ARGS" = "serve --self-update-branch main --self-update-source-dir $repo_dir" ]; then
+  pass "REPO_DIR forwarded as --self-update-source-dir by default"
+else fail "REPO_DIR forwarded as --self-update-source-dir by default (got $CAPTURED_ARGS)"; fi
+
+SUPERVISOR_ARGS='--self-update-source-dir /caller/src'
+capture_supervisor "0" "0"
+SUPERVISOR_ARGS=""
+if [ "$CAPTURED_EXIT" -eq 0 ] && [ "$CAPTURED_ARGS" = 'serve --self-update-source-dir /caller/src --self-update-branch main' ]; then
+  pass "caller-supplied source dir (separate value) forwarded exactly once"
+else fail "caller-supplied source dir (separate value) forwarded exactly once (exit $CAPTURED_EXIT, got $CAPTURED_ARGS)"; fi
+
+SUPERVISOR_ARGS='--self-update-source-dir=/caller/src'
+capture_supervisor "0" "0"
+SUPERVISOR_ARGS=""
+if [ "$CAPTURED_EXIT" -eq 0 ] && [ "$CAPTURED_ARGS" = 'serve --self-update-source-dir=/caller/src --self-update-branch main' ]; then
+  pass "caller-supplied source dir (= form) forwarded exactly once"
+else fail "caller-supplied source dir (= form) forwarded exactly once (exit $CAPTURED_EXIT, got $CAPTURED_ARGS)"; fi
+
+for bad in '--self-update-source-dir' '--self-update-source-dir=' \
+           '--self-update-source-dir=/a --self-update-source-dir /b'; do
+  bad_exit=0
+  QUORUM_SERVE_BIN=/nonexistent "$SUPERVISOR" $bad >/dev/null 2>&1 || bad_exit=$?
+  if [ "$bad_exit" -eq 2 ]; then pass "rejects bad source-dir usage: $bad"
+  else fail "rejects bad source-dir usage: $bad (got exit $bad_exit)"; fi
+done
+
+# --- Concurrency helpers ---
+# Fake dev-install.sh that records each entry and detects overlapping entry
+# with an atomic mkdir marker. $1 = repo dir, $2 = state dir.
+make_overlap_detecting_install() {
+  cat > "$1/dev-install.sh" <<OVERLAPSTUB
+#!/bin/sh
+if ! mkdir "$2/inside" 2>/dev/null; then
+  printf 'overlap\n' >> "$2/overlap"
+fi
+printf 'run\n' >> "$2/runs"
+sleep 1
+rmdir "$2/inside" 2>/dev/null || true
+exit 0
+OVERLAPSTUB
+  chmod +x "$1/dev-install.sh"
+}
+
+# PATH directory exposing the tools the supervisor and stubs need, minus flock.
+NOFLOCK_BIN="$TMPDIR_TEST/noflock-bin"
+mkdir -p "$NOFLOCK_BIN"
+for tool in sh git date timeout sleep mkdir rmdir rm cat dirname head tail \
+            env printf touch mv ls cp sed tr basename uname id; do
+  tool_path=$(command -v "$tool" 2>/dev/null) || continue
+  case "$tool_path" in /*) ln -sf "$tool_path" "$NOFLOCK_BIN/$tool" ;; esac
+done
+
+# Run two supervisors concurrently against one repo, each handling exit 75
+# then exiting 0. $1 = label, $2 = PATH to use.
+run_concurrent_pair() {
+  label="$1"
+  run_path="$2"
+  repo_dir="$TMPDIR_TEST/repo_$label"
+  state_dir="$TMPDIR_TEST/state_$label"
+  mkdir -p "$repo_dir" "$state_dir"
+  make_fake_repo "$repo_dir"
+  make_overlap_detecting_install "$repo_dir" "$state_dir"
+  stub_bin="$TMPDIR_TEST/stub-quorum"
+  make_stub_quorum "$stub_bin"
+  printf '75\n0\n' > "$state_dir/seq_a"
+  printf '75\n0\n' > "$state_dir/seq_b"
+
+  PATH="$run_path" QUORUM_REPO_DIR="$repo_dir" QUORUM_SERVE_BIN="$stub_bin" \
+    QUORUM_TEST_SEQ="$state_dir/seq_a" QUORUM_BUILD_TIMEOUT=30 \
+    "$SUPERVISOR" > "$state_dir/out_a" 2>&1 &
+  pid_a=$!
+  PATH="$run_path" QUORUM_REPO_DIR="$repo_dir" QUORUM_SERVE_BIN="$stub_bin" \
+    QUORUM_TEST_SEQ="$state_dir/seq_b" QUORUM_BUILD_TIMEOUT=30 \
+    "$SUPERVISOR" > "$state_dir/out_b" 2>&1 &
+  pid_b=$!
+  exit_a=0; wait "$pid_a" || exit_a=$?
+  exit_b=0; wait "$pid_b" || exit_b=$?
+
+  if [ "$exit_a" -eq 0 ] && [ "$exit_b" -eq 0 ]; then pass "$label: both supervisors relaunched and exited cleanly"
+  else fail "$label: both supervisors relaunched and exited cleanly (got $exit_a/$exit_b)"; fi
+
+  if grep -q "rebuild OK" "$state_dir/out_a" && grep -q "rebuild OK" "$state_dir/out_b"; then
+    pass "$label: both supervisors relaunch on the rebuilt binary"
+  else fail "$label: both supervisors relaunch on the rebuilt binary"; fi
+
+  runs=$(grep -c run "$state_dir/runs" 2>/dev/null || true)
+  if [ "$runs" = "2" ]; then pass "$label: dev-install.sh ran once per supervisor (no-op merge still builds)"
+  else fail "$label: dev-install.sh ran once per supervisor (got ${runs:-0})"; fi
+
+  if [ ! -f "$state_dir/overlap" ]; then pass "$label: fetch/merge/build sections never overlapped"
+  else fail "$label: fetch/merge/build sections never overlapped"; fi
+
+  if ! grep -q "SUPERVISOR ALERT" "$state_dir/out_a" "$state_dir/out_b"; then pass "$label: no alerts raised"
+  else fail "$label: no alerts raised"; fi
+}
+
+# --- Test 14: concurrent exit-75 handling is serialized by flock ---
+printf '\ntest 14: concurrent supervisors serialize self-update (flock)\n'
+
+if command -v flock >/dev/null 2>&1; then
+  run_concurrent_pair flock "$PATH"
+  if [ -f "$repo_dir/.git/quorum-self-update.lock" ]; then pass "flock: lock file lives under REPO_DIR/.git"
+  else fail "flock: lock file lives under REPO_DIR/.git"; fi
+  rm -rf "$repo_dir" "$state_dir"
+else
+  printf '  SKIP: flock(1) not installed\n'
+fi
+
+# --- Test 15: concurrent exit-75 handling without flock uses the mkdir lock ---
+printf '\ntest 15: concurrent supervisors serialize self-update (no flock, mkdir lock)\n'
+
+run_concurrent_pair noflock "$NOFLOCK_BIN"
+if grep -q "flock(1) not found" "$state_dir/out_a"; then pass "noflock: warned about missing flock"
+else fail "noflock: warned about missing flock"; fi
+if [ ! -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "noflock: mkdir lock released"
+else fail "noflock: mkdir lock released"; fi
+rm -rf "$repo_dir" "$state_dir"
+
+# --- Lock-timeout helper ---
+# $1 = label, $2 = PATH. Caller holds the lock. Runs one supervisor with a 1s
+# build timeout; expects the relaunch-OLD alert and no build.
+run_lock_timeout() {
+  label="$1"
+  run_path="$2"
+  out_file="$TMPDIR_TEST/out_$label"
+  printf '75\n0\n' > "$state_dir/seq"
+  timeout_exit=0
+  PATH="$run_path" QUORUM_REPO_DIR="$repo_dir" QUORUM_SERVE_BIN="$TMPDIR_TEST/stub-quorum" \
+    QUORUM_TEST_SEQ="$state_dir/seq" QUORUM_BUILD_TIMEOUT=1 \
+    "$SUPERVISOR" > "$out_file" 2>&1 || timeout_exit=$?
+
+  if [ "$timeout_exit" -eq 0 ]; then pass "$label: relaunched OLD binary after lock timeout"
+  else fail "$label: relaunched OLD binary after lock timeout (got exit $timeout_exit)"; fi
+
+  if grep -q "SUPERVISOR ALERT: self-update lock unavailable.*relaunching OLD binary" "$out_file"; then
+    pass "$label: alerted on lock timeout"
+  else fail "$label: alerted on lock timeout"; fi
+
+  if [ ! -f "$state_dir/runs" ]; then pass "$label: update section never ran unlocked"
+  else fail "$label: update section never ran unlocked"; fi
+  rm -f "$out_file"
+}
+
+# --- Test 16: flock acquisition timeout takes the relaunch-OLD alert path ---
+printf '\ntest 16: flock acquisition timeout\n'
+
+if command -v flock >/dev/null 2>&1; then
+  repo_dir="$TMPDIR_TEST/repo_t16"
+  state_dir="$TMPDIR_TEST/state_t16"
+  mkdir -p "$repo_dir" "$state_dir"
+  make_fake_repo "$repo_dir"
+  make_overlap_detecting_install "$repo_dir" "$state_dir"
+  flock "$repo_dir/.git/quorum-self-update.lock" sleep 10 &
+  holder_pid=$!
+  sleep 0.3
+  run_lock_timeout flock "$PATH"
+  kill "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+  rm -rf "$repo_dir" "$state_dir"
+else
+  printf '  SKIP: flock(1) not installed\n'
+fi
+
+# --- Test 17: mkdir lock acquisition timeout takes the relaunch-OLD alert path ---
+printf '\ntest 17: mkdir lock acquisition timeout\n'
+
+repo_dir="$TMPDIR_TEST/repo_t17"
+state_dir="$TMPDIR_TEST/state_t17"
+mkdir -p "$repo_dir" "$state_dir"
+make_fake_repo "$repo_dir"
+make_overlap_detecting_install "$repo_dir" "$state_dir"
+mkdir "$repo_dir/.git/quorum-self-update.lock.d"
+run_lock_timeout noflock "$NOFLOCK_BIN"
+if [ -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "noflock: another holder's lock is left intact"
+else fail "noflock: another holder's lock is left intact"; fi
+rm -rf "$repo_dir" "$state_dir"
+
+# --- Test 18: SIGTERM while holding the mkdir lock releases it ---
+printf '\ntest 18: SIGTERM during locked build releases mkdir lock\n'
+
+repo_dir="$TMPDIR_TEST/repo_t18"
+state_dir="$TMPDIR_TEST/state_t18"
+mkdir -p "$repo_dir" "$state_dir"
+make_fake_repo "$repo_dir"
+make_overlap_detecting_install "$repo_dir" "$state_dir"
+printf '75\n0\n' > "$state_dir/seq"
+PATH="$NOFLOCK_BIN" QUORUM_REPO_DIR="$repo_dir" QUORUM_SERVE_BIN="$TMPDIR_TEST/stub-quorum" \
+  QUORUM_TEST_SEQ="$state_dir/seq" QUORUM_BUILD_TIMEOUT=30 \
+  "$SUPERVISOR" > "$state_dir/out" 2>&1 &
+supervisor_pid=$!
+attempts=0
+while [ ! -d "$state_dir/inside" ] && [ "$attempts" -lt 50 ]; do
+  sleep 0.1
+  attempts=$((attempts + 1))
+done
+if [ -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "mkdir lock held during build"
+else fail "mkdir lock held during build"; fi
+kill -TERM "$supervisor_pid" 2>/dev/null || true
+sup_exit=0
+wait "$supervisor_pid" 2>/dev/null || sup_exit=$?
+if [ "$sup_exit" -eq 143 ]; then pass "supervisor exited 143 on SIGTERM during build"
+else fail "supervisor exited 143 on SIGTERM during build (got $sup_exit)"; fi
+if [ ! -d "$repo_dir/.git/quorum-self-update.lock.d" ]; then pass "mkdir lock released on signal exit"
+else fail "mkdir lock released on signal exit"; fi
+rm -rf "$repo_dir" "$state_dir"
 
 # === Summary ===
 printf '\n--- Results: %s tests, %s passed, %s failed ---\n' "$TESTS" "$PASS" "$FAIL"
