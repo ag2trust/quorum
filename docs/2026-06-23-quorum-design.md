@@ -3332,7 +3332,8 @@ blocking finding records a normal `proposal` attempt whose summary is the Arbite
 returns the graph to `planning` so the planner re-proposes against those findings — the next
 proposal is classified again before any Arbiter run; *reject_source* holds the graph and fails the source for a required
 owner decision, materializing no children; and a malformed, absent, or provider/protocol-failed
-verdict records a `provider` attempt (fail closed — never a silent approval). Every terminal
+verdict records a `provider` attempt (fail closed — never a silent approval), except that a
+proposal's first malformed verdict takes one bounded format retry first (below). Every terminal
 Arbiter outcome also writes exactly one additional `decomposition_attempts` row with
 `kind='verdict'`: its reason code is `arbiter-approve`, `arbiter-changes`,
 `arbiter-reject-source`, or `arbiter-provider`, and its bounded JSON summary contains the verdict,
@@ -3345,8 +3346,21 @@ existing limits. Its JSON stays valid while being reduced to the shared attempt-
 timeout, output-cap, process/auth, or non-success terminal failure), the `arbiter-provider`
 verdict row additionally carries `response_excerpt` (`head` and `tail`, each at most 512 bytes
 of the raw response cut on UTF-8 boundaries, and `truncated` when bytes were omitted), the
-`session_log_dir` directory name when a session log exists, and `format_retry` (`false` for
-the first Arbiter run). That parse-failure row is held to 2 KiB: the excerpt and then the
+`session_log_dir` directory name when a session log exists, and `format_retry` (`true` when
+the failure was answered with the format retry instead of a charge, `false` when it was charged).
+**Format retry:** the first such parse failure for a classified proposal does not record a
+`provider` attempt. The daemon kills and reaps the Arbiter, writes only the observational
+`arbiter-provider` verdict row with `format_retry: true`, keeps the durable proposal and
+classification pair in `validating`, and spawns one fresh Arbiter whose prompt appends a fixed
+corrective note (the previous reply contained text outside the single JSON object); the note never
+echoes prior response text. If that re-run also fails to parse, it records exactly one `provider`
+attempt as above. The bound is durable: the retry is pending exactly while the `format_retry:
+true` verdict row is the newest attempt row for the graph's current source revision and operator
+retry generation, so any later verdict, spawn/view failure, or re-plan supersedes it and gives a
+later proposal its own single retry. A daemon restart during the retry resumes through the normal
+`validating` path (still carrying the note) without granting a second retry or charging twice.
+Timeout, output-cap, process/auth, and non-success terminal failures never take the format
+retry. That parse-failure row is held to 2 KiB: the excerpt and then the
 session-log name shrink before any envelope text, and any excerpt shrink sets `truncated`. The
 excerpt is durable diagnostic evidence only and never enters a prompt; parsing stays strict with
 no lenient extraction from prose. Every `arbiter-provider` `provider` attempt summary is prefixed

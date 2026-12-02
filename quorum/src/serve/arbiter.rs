@@ -216,6 +216,23 @@ pub fn build_arbiter_prompt(
     )
 }
 
+/// Fixed corrective note for the one format retry. It is a constant, so the
+/// retry prompt can never echo the rejected response text.
+const FORMAT_RETRY_NOTE: &str = "\n\nFORMAT_RETRY: Your previous reply to this exact review was \
+     rejected because it contained text outside the single JSON object (or no valid verdict \
+     object at all). Judge the same PROPOSAL again and reply with exactly one JSON object \
+     matching one of the closed shapes above: no prose, no markdown fences, nothing before or \
+     after the object.";
+
+/// Append the format-retry corrective note to a built Arbiter prompt. The note
+/// is a fixed constant (never prior response text); `build_arbiter_prompt`'s
+/// byte caps leave ample headroom for it under `MAX_PROMPT_BYTES`, and
+/// `spawn_arbiter` still refuses any oversized prompt loudly.
+pub fn with_format_retry_note(mut prompt: String) -> String {
+    prompt.push_str(FORMAT_RETRY_NOTE);
+    prompt
+}
+
 /// Truncate to at most `max_bytes` on a UTF-8 char boundary. Duplicated from
 /// the planner's private helper to keep this dormant module self-contained.
 fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
@@ -282,6 +299,9 @@ pub struct ArbiterSlot {
     pub usage: super::runner::TokenUsage,
     pub response_text: String,
     started_at: tokio::time::Instant,
+    /// Turn budget measured from `started_at`; always `ARBITER_TIMEOUT`
+    /// outside tests.
+    timeout: Duration,
     stdout_bytes: usize,
     codex_terminal_candidate: bool,
     assistant_events: u64,
@@ -317,6 +337,13 @@ impl ArbiterSlot {
 
     pub fn log_dir(&self) -> Option<&Path> {
         self.session_log.as_ref().map(|log| log.dir())
+    }
+
+    /// Test hook: expire the turn budget so the next poll takes the real
+    /// timeout path without waiting `ARBITER_TIMEOUT`.
+    #[cfg(test)]
+    pub(super) fn expire_turn_deadline_for_test(&mut self) {
+        self.timeout = Duration::ZERO;
     }
 
     pub async fn kill_and_reap(mut self) {
@@ -479,6 +506,7 @@ pub async fn spawn_arbiter(
         usage: super::runner::TokenUsage::default(),
         response_text: String::new(),
         started_at,
+        timeout: ARBITER_TIMEOUT,
         stdout_bytes: 0,
         codex_terminal_candidate: false,
         assistant_events: 0,
@@ -542,10 +570,10 @@ fn parsed_poll(slot: &ArbiterSlot) -> ArbiterPoll {
 /// failures; the caller must kill and reap the returned terminal slot. Mirrors
 /// `poll_planner` terminal-message handling as-is.
 pub async fn poll_arbiter(slot: &mut ArbiterSlot) -> Option<ArbiterPoll> {
-    if slot.started_at.elapsed() >= ARBITER_TIMEOUT {
+    if slot.started_at.elapsed() >= slot.timeout {
         return Some(provider_failure(slot, "arbiter timed out"));
     }
-    let remaining = ARBITER_TIMEOUT.saturating_sub(slot.started_at.elapsed());
+    let remaining = slot.timeout.saturating_sub(slot.started_at.elapsed());
     let poll_for = remaining.min(Duration::from_secs(2));
     let mut stdout_complete = false;
     loop {
@@ -719,7 +747,7 @@ pub async fn poll_arbiter(slot: &mut ArbiterSlot) -> Option<ArbiterPoll> {
                 _ => {}
             }
         }
-        if slot.started_at.elapsed() >= ARBITER_TIMEOUT {
+        if slot.started_at.elapsed() >= slot.timeout {
             return Some(provider_failure(slot, "arbiter timed out"));
         }
     }
@@ -1577,6 +1605,38 @@ mod tests {
         let big_summary = "s".repeat(200_000);
         let p = build_arbiter_prompt(&src, r#"{"outcome":"plan","tasks":[]}"#, &big_summary);
         assert!(p.len() < 128 * 1024, "prompt must stay bounded");
+    }
+
+    #[test]
+    fn format_retry_note_is_bounded_and_never_echoes_the_prior_reply() {
+        let src = planner::PlanningSource {
+            task_id: 1,
+            revision: 1,
+            title: "t",
+            body: None,
+            dependencies: &[],
+        };
+        let base = build_arbiter_prompt(&src, r#"{"outcome":"plan","tasks":[]}"#, "ok");
+        let retry = with_format_retry_note(base.clone());
+        assert!(retry.starts_with(&base), "the review itself is unchanged");
+        let note = &retry[base.len()..];
+        assert_eq!(note, FORMAT_RETRY_NOTE);
+        assert!(note.contains("FORMAT_RETRY"));
+        assert!(note.contains("outside the single JSON object"));
+        // The note is a fixed constant: a prior prose-wrapped reply cannot
+        // reach the retry prompt by construction.
+        let prior = "Sure! Here is my verdict: {\"outcome\":\"approve\"} UNIQUE-PRIOR-MARKER";
+        assert!(!retry.contains("UNIQUE-PRIOR-MARKER"));
+        assert!(!retry.contains(prior));
+
+        // Worst-case inputs (both byte-capped echoes saturated) plus the note
+        // still fit the shared prompt cap that `spawn_arbiter` enforces.
+        let big = "x".repeat(200_000);
+        let worst = with_format_retry_note(build_arbiter_prompt(&src, &big, &big));
+        assert!(
+            worst.len() <= MAX_PROMPT_BYTES,
+            "retry prompt must stay bounded"
+        );
     }
 
     #[test]
