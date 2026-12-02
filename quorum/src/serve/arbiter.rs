@@ -41,6 +41,9 @@ const ARBITER_TIMEOUT: Duration = Duration::from_secs(600);
 /// only a compact, bounded reason string (never provider payload text).
 const MAX_FAILURE_SUMMARY_BYTES: usize = 2048;
 
+/// Per-side byte cap for the raw-response excerpt kept on a parse failure.
+pub const RESPONSE_EXCERPT_MAX_BYTES: usize = 512;
+
 /// Closed reviewer verdict. `Approve` lets the proposal materialize; `Changes`
 /// records findings the planner re-proposes against; `RejectSource` parks the
 /// source for a required human/coordinator decision.
@@ -226,6 +229,33 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+/// Bounded head + tail excerpt of a raw Arbiter response, kept only as durable
+/// diagnostic evidence for a parse failure. It never feeds a prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseExcerpt {
+    pub head: String,
+    pub tail: String,
+    /// True when bytes between `head` and `tail` were omitted.
+    pub truncated: bool,
+}
+
+/// Take at most `max_bytes` from each end of `text`, cutting only on UTF-8
+/// char boundaries. A text that fits in `head` alone leaves `tail` empty; the
+/// head and tail never overlap.
+pub fn response_excerpt(text: &str, max_bytes: usize) -> ResponseExcerpt {
+    let head = truncate_utf8(text, max_bytes);
+    let mut tail_start = text.len().saturating_sub(max_bytes).max(head.len());
+    while !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &text[tail_start..];
+    ResponseExcerpt {
+        head: head.to_owned(),
+        tail: tail.to_owned(),
+        truncated: head.len() + tail.len() < text.len(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Arbiter slot transport
 //
@@ -338,6 +368,11 @@ pub enum ArbiterPoll {
     ProviderFailed {
         summary: String,
         metrics: ArbiterRunMetrics,
+        /// Set only when a terminal success result failed `parse_verdict`
+        /// (empty, wrapped/prose, trailing bytes, or shape/semantic error):
+        /// the bounded raw-response excerpt. Timeout, output-cap,
+        /// process/auth, and non-success terminal failures leave it `None`.
+        parse_failure: Option<ResponseExcerpt>,
     },
 }
 
@@ -458,6 +493,21 @@ fn provider_failure(slot: &ArbiterSlot, reason: &str) -> ArbiterPoll {
     ArbiterPoll::ProviderFailed {
         summary: truncate_utf8(reason, MAX_FAILURE_SUMMARY_BYTES).to_owned(),
         metrics: slot.run_metrics(),
+        parse_failure: None,
+    }
+}
+
+/// A `ProviderFailed` for a terminal success result whose text failed strict
+/// parsing. The reason stays compact; the raw text is kept only as a bounded
+/// head/tail excerpt for the durable verdict row.
+fn parse_failure(slot: &ArbiterSlot, error: &str) -> ArbiterPoll {
+    ArbiterPoll::ProviderFailed {
+        summary: truncate_utf8(error, MAX_FAILURE_SUMMARY_BYTES).to_owned(),
+        metrics: slot.run_metrics(),
+        parse_failure: Some(response_excerpt(
+            &slot.response_text,
+            RESPONSE_EXCERPT_MAX_BYTES,
+        )),
     }
 }
 
@@ -475,15 +525,16 @@ fn stderr_capture_was_truncated(output: &[CapturedOutput]) -> bool {
 /// **Fail closed:** a `Provider` parse error (empty/wrapped/trailing bytes) and
 /// a `Semantic` parse error (well-formed-but-invalid verdict shape) both map to
 /// `ProviderFailed`. A malformed verdict is a fault, never a fabricated
-/// `Changes` verdict.
+/// `Changes` verdict. Only this terminal-success path classifies a failure as a
+/// parse failure carrying a bounded raw-response excerpt.
 fn parsed_poll(slot: &ArbiterSlot) -> ArbiterPoll {
     match parse_verdict(&slot.response_text) {
         Ok(verdict) => ArbiterPoll::Done {
             verdict,
             metrics: slot.run_metrics(),
         },
-        Err(ArbiterParseError::Provider(error)) => provider_failure(slot, &error),
-        Err(ArbiterParseError::Semantic(error)) => provider_failure(slot, &error),
+        Err(ArbiterParseError::Provider(error)) => parse_failure(slot, &error),
+        Err(ArbiterParseError::Semantic(error)) => parse_failure(slot, &error),
     }
 }
 
@@ -945,7 +996,9 @@ mod tests {
     #[cfg(unix)]
     fn failure_summary(outcome: ArbiterPoll) -> String {
         match outcome {
-            ArbiterPoll::ProviderFailed { summary, metrics } => {
+            ArbiterPoll::ProviderFailed {
+                summary, metrics, ..
+            } => {
                 assert_eq!(metrics.provider, "external");
                 summary
             }
@@ -1192,10 +1245,49 @@ mod tests {
         })]);
 
         let mut slot = spawn_fake_claude_arbiter(dir.path(), &output).await;
-        assert!(matches!(
-            poll_to_terminal(&mut slot).await,
-            ArbiterPoll::ProviderFailed { .. }
-        ));
+        match poll_to_terminal(&mut slot).await {
+            ArbiterPoll::ProviderFailed {
+                parse_failure: Some(excerpt),
+                ..
+            } => {
+                assert_eq!(excerpt.head, "Let me inspect the proposal.");
+                assert_eq!(excerpt.tail, "");
+                assert!(!excerpt.truncated);
+            }
+            other => panic!("expected a classified parse failure, got {other:?}"),
+        }
+        slot.kill_and_reap().await;
+    }
+
+    /// A prose-wrapped verdict on a terminal success result is a classified
+    /// parse failure: strict parsing never extracts the embedded object.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prose_wrapped_verdict_is_a_classified_parse_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"Here is my verdict: {"outcome":"approve"}"#;
+        let stream = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type":"item.completed",
+                "item":{"type":"agent_message","id":"m1","text":text}
+            }),
+            r#"{"type":"turn.completed"}"#
+        );
+        let mut slot = spawn_fake_arbiter(dir.path(), &stream).await;
+        match poll_to_terminal(&mut slot).await {
+            ArbiterPoll::ProviderFailed {
+                summary,
+                parse_failure: Some(excerpt),
+                ..
+            } => {
+                assert!(summary.contains("without wrappers"), "{summary}");
+                assert!(!summary.contains("Here is my verdict"), "{summary}");
+                assert_eq!(excerpt.head, text);
+                assert!(!excerpt.truncated);
+            }
+            other => panic!("expected a classified parse failure, got {other:?}"),
+        }
         slot.kill_and_reap().await;
     }
 
@@ -1209,9 +1301,10 @@ mod tests {
         })]);
 
         let mut slot = spawn_fake_claude_arbiter(dir.path(), &output).await;
+        // An output-cap violation is not a parse failure: no excerpt.
         assert!(matches!(
             poll_to_terminal(&mut slot).await,
-            ArbiterPoll::ProviderFailed { ref summary, .. }
+            ArbiterPoll::ProviderFailed { ref summary, parse_failure: None, .. }
                 if summary.contains("response exceeded")
         ));
         slot.kill_and_reap().await;
@@ -1222,11 +1315,95 @@ mod tests {
     async fn provider_error_maps_to_provider_failed() {
         let dir = tempfile::tempdir().unwrap();
         let mut slot = spawn_fake_arbiter(dir.path(), ERROR_STREAM).await;
+        // A non-success terminal result is not a parse failure.
         assert!(matches!(
             poll_to_terminal(&mut slot).await,
-            ArbiterPoll::ProviderFailed { .. }
+            ArbiterPoll::ProviderFailed {
+                parse_failure: None,
+                ..
+            }
         ));
         slot.kill_and_reap().await;
+    }
+
+    /// A Claude terminal `Result` flagged `is_error` is a provider failure,
+    /// never a classified parse failure, even when its text is unparseable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_error_result_is_not_a_parse_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut slot = spawn_fake_claude_arbiter(
+            dir.path(),
+            "{\"type\":\"result\",\"result\":\"auth failed\",\"is_error\":true}\n",
+        )
+        .await;
+        assert!(matches!(
+            poll_to_terminal(&mut slot).await,
+            ArbiterPoll::ProviderFailed { ref summary, parse_failure: None, .. }
+                if summary == "arbiter provider returned an error"
+        ));
+        slot.kill_and_reap().await;
+    }
+
+    /// A process that exits without any terminal response is not a parse
+    /// failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_without_terminal_response_is_not_a_parse_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut slot = spawn_fake_arbiter(dir.path(), "").await;
+        assert!(matches!(
+            poll_to_terminal(&mut slot).await,
+            ArbiterPoll::ProviderFailed {
+                parse_failure: None,
+                ..
+            }
+        ));
+        slot.kill_and_reap().await;
+    }
+
+    #[test]
+    fn response_excerpt_keeps_short_text_whole() {
+        let excerpt = response_excerpt("short é", RESPONSE_EXCERPT_MAX_BYTES);
+        assert_eq!(excerpt.head, "short é");
+        assert_eq!(excerpt.tail, "");
+        assert!(!excerpt.truncated);
+        let empty = response_excerpt("", RESPONSE_EXCERPT_MAX_BYTES);
+        assert_eq!((empty.head.as_str(), empty.tail.as_str()), ("", ""));
+        assert!(!empty.truncated);
+    }
+
+    #[test]
+    fn response_excerpt_splits_without_omission_when_under_twice_the_cap() {
+        let text = format!("{}{}", "a".repeat(512), "b".repeat(300));
+        let excerpt = response_excerpt(&text, 512);
+        assert_eq!(excerpt.head, "a".repeat(512));
+        assert_eq!(excerpt.tail, "b".repeat(300));
+        assert!(!excerpt.truncated);
+    }
+
+    #[test]
+    fn response_excerpt_is_utf8_safe_and_bounded_at_both_cuts() {
+        // 3-byte chars straddle both the head cut (512) and the tail cut
+        // (len - 512), so a naive byte slice would split a code point.
+        for prefix in 0..3 {
+            let text = format!("{}{}", "x".repeat(prefix), "€".repeat(20_000));
+            let excerpt = response_excerpt(&text, RESPONSE_EXCERPT_MAX_BYTES);
+            assert!(excerpt.head.len() <= RESPONSE_EXCERPT_MAX_BYTES);
+            assert!(excerpt.tail.len() <= RESPONSE_EXCERPT_MAX_BYTES);
+            assert!(excerpt.head.len() > RESPONSE_EXCERPT_MAX_BYTES - 3);
+            assert!(excerpt.tail.len() > RESPONSE_EXCERPT_MAX_BYTES - 3);
+            assert!(text.starts_with(&excerpt.head));
+            assert!(text.ends_with(&excerpt.tail));
+            assert!(excerpt.tail.chars().all(|c| c == '€'));
+            assert!(excerpt.truncated);
+        }
+        // 4-byte chars at the cuts.
+        let text = "😀".repeat(1000);
+        let excerpt = response_excerpt(&text, 513);
+        assert_eq!(excerpt.head, "😀".repeat(128));
+        assert_eq!(excerpt.tail, "😀".repeat(128));
+        assert!(excerpt.truncated);
     }
 
     #[cfg(unix)]
@@ -1243,10 +1420,13 @@ mod tests {
             "\n",
         );
         let mut slot = spawn_fake_arbiter(dir.path(), stream).await;
-        assert!(matches!(
-            poll_to_terminal(&mut slot).await,
-            ArbiterPoll::ProviderFailed { .. }
-        ));
+        match poll_to_terminal(&mut slot).await {
+            ArbiterPoll::ProviderFailed {
+                parse_failure: Some(excerpt),
+                ..
+            } => assert_eq!(excerpt.head, r#"{"outcome":"maybe"}"#),
+            other => panic!("expected a classified parse failure, got {other:?}"),
+        }
         slot.kill_and_reap().await;
     }
 

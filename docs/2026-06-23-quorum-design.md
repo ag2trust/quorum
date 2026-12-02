@@ -3339,8 +3339,18 @@ Arbiter outcome also writes exactly one additional `decomposition_attempts` row 
 findings (`severity` and `summary`), blocking count, duration, response bytes, assistant-event
 and tool counts, plus provider, model, and effort. This observational verdict row neither changes
 lifecycle nor consumes a budget; only `proposal` and `provider` attempts count toward their
-existing limits. Its JSON stays valid while being reduced to the existing 2 KiB attempt-summary
-cap. A *changes* verdict consumes the existing three-per-revision proposal budget; a provider
+existing limits. Its JSON stays valid while being reduced to the shared attempt-summary cap
+(`ATTEMPT_SUMMARY_MAX_BYTES`, 8 KiB). When a terminal success result fails strict verdict parsing
+(empty text, prose or other wrappers, trailing bytes, or a shape/semantic error — never a
+timeout, output-cap, process/auth, or non-success terminal failure), the `arbiter-provider`
+verdict row additionally carries `response_excerpt` (`head` and `tail`, each at most 512 bytes
+of the raw response cut on UTF-8 boundaries, and `truncated` when bytes were omitted), the
+`session_log_dir` directory name when a session log exists, and `format_retry` (`false` for
+the first Arbiter run). That parse-failure row is held to 2 KiB: the excerpt and then the
+session-log name shrink before any envelope text, and any excerpt shrink sets `truncated`. The
+excerpt is durable diagnostic evidence only and never enters a prompt; parsing stays strict with
+no lenient extraction from prose. Every `arbiter-provider` `provider` attempt summary is prefixed
+with `[session log: <dir>]` when a session log exists. A *changes* verdict consumes the existing three-per-revision proposal budget; a provider
 failure consumes the separate provider budget. Approval is keyed on the guarded materialization
 write, so a daemon restart that re-spawns and re-polls a fresh Arbiter cannot double-materialize.
 Lifecycle order: `planning` -> `preclassifying` (classifier) -> `validating` (Arbiter) ->
