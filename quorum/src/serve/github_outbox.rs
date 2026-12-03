@@ -311,7 +311,9 @@ fn decode_stored(
         | RepositoryRequest::GetFiles { .. }
         | RepositoryRequest::GetReviewComments { .. }
         | RepositoryRequest::GetReviews { .. }
-        | RepositoryRequest::GetComments { .. } => GithubOperationKind::PullRequestRead,
+        | RepositoryRequest::GetComments { .. }
+        | RepositoryRequest::GetCheckRuns { .. }
+        | RepositoryRequest::GetJobLogs { .. } => GithubOperationKind::PullRequestRead,
         RepositoryRequest::AddIssueComment { .. } => GithubOperationKind::AddIssueComment,
         // Executed only by `execute_thread_write`, which first resolves the
         // target thread on the bound PR.
@@ -331,6 +333,7 @@ fn decode_stored(
         | RepositoryRequest::DeletePendingReview { .. }
         | RepositoryRequest::ListReviewComments { .. }
         | RepositoryRequest::ListReviewThreads {}
+        | RepositoryRequest::ReadCheckRollup {}
         | RepositoryRequest::ListCommentReplies { .. } => {
             return Err(Disposition::FailedUnsent {
                 error_kind: "unsupported_request",
@@ -536,6 +539,12 @@ fn response_json(response: &RepositoryResponse) -> serde_json::Value {
         RepositoryResponse::ThreadResolved { thread_node_id } => serde_json::json!({
             "kind": "review_thread_resolved",
             "thread_id": thread_node_id,
+        }),
+        // Daemon-only; agents read checks through bounded `get_check_runs`.
+        RepositoryResponse::CheckRollup(rollup) => serde_json::json!({
+            "kind": "check_rollup",
+            "head_sha": rollup.head_sha,
+            "checks": rollup.checks.len(),
         }),
     }
 }

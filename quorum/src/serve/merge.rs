@@ -546,7 +546,7 @@ impl std::error::Error for CiDigestFetchError {}
 /// Parse `(run_id, job_id)` from an Actions check-run URL of the form
 /// `.../actions/runs/<run>/job/<job>` (optionally followed by `?`/`#`).
 #[allow(dead_code)] // consumed when the CI-digest gate wiring lands
-fn parse_actions_job_url(url: &str) -> Option<(u64, u64)> {
+pub(super) fn parse_actions_job_url(url: &str) -> Option<(u64, u64)> {
     let path = url.split(['?', '#']).next()?;
     let rest = path.rsplit_once("/actions/runs/")?.1;
     let (run, rest) = rest.split_once("/job/")?;
@@ -619,10 +619,10 @@ fn classify_log_fetch_failure(stderr_head: &[u8], exit_code: Option<i32>) -> CiD
 
 /// Result of one deadline-bounded `gh` child.
 #[allow(dead_code)] // consumed when the CI-digest gate wiring lands
-struct BoundedGhRun<T> {
-    status: std::process::ExitStatus,
-    stdout: T,
-    stderr_head: Vec<u8>,
+pub(super) struct BoundedGhRun<T> {
+    pub(super) status: std::process::ExitStatus,
+    pub(super) stdout: T,
+    pub(super) stderr_head: Vec<u8>,
 }
 
 /// Spawn `cmd` with piped stdout/stderr, hand stdout to `consume` on a reader
@@ -630,7 +630,7 @@ struct BoundedGhRun<T> {
 /// reaped. Stderr keeps only [`CI_DIGEST_STDERR_CLASSIFY_BYTES`] and drains
 /// the rest so the child never blocks on a full pipe.
 #[allow(dead_code)] // consumed when the CI-digest gate wiring lands
-fn run_gh_bounded<T, F>(
+pub(super) fn run_gh_bounded<T, F>(
     mut cmd: Command,
     deadline: Instant,
     timeout: Duration,
