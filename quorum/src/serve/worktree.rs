@@ -25,6 +25,16 @@ pub struct WorktreeManager {
     git_bin: PathBuf,
     fetch_timeout: Duration,
     local_timeout: Duration,
+    commit_identity: Option<CommitIdentity>,
+}
+
+/// Author/committer identity the daemon applies to the commits its own git
+/// merges create, so they never depend on the host's ambient git config.
+#[allow(dead_code)] // constructed once serve config resolves the identity
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitIdentity {
+    pub name: String,
+    pub email: String,
 }
 
 #[derive(Debug)]
@@ -407,7 +417,16 @@ impl WorktreeManager {
             git_bin: PathBuf::from("git"),
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             local_timeout: DEFAULT_LOCAL_TIMEOUT,
+            commit_identity: None,
         }
+    }
+
+    /// Attach the identity used for every daemon git command that can create
+    /// a commit. Without one, those commands keep using ambient git config.
+    #[allow(dead_code)] // wired once serve config resolves the identity
+    pub fn with_commit_identity(mut self, identity: CommitIdentity) -> Self {
+        self.commit_identity = Some(identity);
+        self
     }
 
     #[cfg(test)]
@@ -421,6 +440,7 @@ impl WorktreeManager {
             git_bin,
             fetch_timeout,
             local_timeout,
+            commit_identity: None,
         }
     }
 
@@ -432,6 +452,20 @@ impl WorktreeManager {
     fn git_cmd(&self, repo_dir: &Path) -> Command {
         let mut cmd = self.git_base();
         cmd.arg("-C").arg(repo_dir);
+        cmd
+    }
+
+    /// Git command for an operation that may create a commit. The configured
+    /// identity is passed through the author/committer environment, which
+    /// takes precedence over both ambient config and inherited daemon env.
+    fn git_commit_cmd(&self, repo_dir: &Path) -> Command {
+        let mut cmd = self.git_cmd(repo_dir);
+        if let Some(identity) = &self.commit_identity {
+            cmd.env("GIT_AUTHOR_NAME", &identity.name)
+                .env("GIT_AUTHOR_EMAIL", &identity.email)
+                .env("GIT_COMMITTER_NAME", &identity.name)
+                .env("GIT_COMMITTER_EMAIL", &identity.email);
+        }
         cmd
     }
 
@@ -1048,7 +1082,7 @@ impl WorktreeManager {
         }
 
         let base_ref = format!("origin/{base_branch}");
-        let mut merge = self.git_cmd(worktree_dir);
+        let mut merge = self.git_commit_cmd(worktree_dir);
         // Repository policy may set merge.ff=only. Explicit --ff restores
         // normal merge behavior for this daemon-owned integration: Git may
         // fast-forward when possible, but divergent clean histories still
@@ -1224,7 +1258,7 @@ impl WorktreeManager {
         self.ensure_sync_worktree_unlocked(repo_dir, worktree_dir, branch, Some(target_sha))
             .await?;
 
-        let mut merge = self.git_cmd(worktree_dir);
+        let mut merge = self.git_commit_cmd(worktree_dir);
         merge.args(["merge", "--no-ff", "--no-edit", source_sha]);
         let merged = run_git(merge, self.local_timeout, "git merge branch sync source").await?;
         if merged.status.success() {
@@ -5970,5 +6004,198 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(git_rev_parse(repo.path(), "daemon/absent"), expected);
+    }
+
+    const DAEMON_IDENTITY_NAME: &str = "ag2trust-dev";
+    const DAEMON_IDENTITY_EMAIL: &str = "ag2trust-dev@example.invalid";
+
+    /// A git binary whose every invocation sees an empty global config, no
+    /// system config, no `EMAIL`, and no identity guessing. Only the managed
+    /// commands go through it; the fixture setup keeps using real `git`.
+    #[cfg(unix)]
+    fn identityless_git(base: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = base.join("empty-home");
+        std::fs::create_dir(&home).unwrap();
+        let global = base.join("empty-gitconfig");
+        std::fs::write(&global, "").unwrap();
+        let real_git = StdCommand::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real_git = String::from_utf8_lossy(&real_git.stdout).trim().to_string();
+        assert!(!real_git.is_empty(), "locate real git");
+        let shim = base.join("identityless-git");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nunset EMAIL\nHOME='{}' GIT_CONFIG_GLOBAL='{}' GIT_CONFIG_NOSYSTEM=1 exec '{real_git}' -c user.useConfigOnly=true \"$@\"\n",
+                home.display(),
+                global.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        shim
+    }
+
+    /// Remove the fixture's repo-local identity so only the managed command's
+    /// explicit identity (or nothing) remains.
+    fn drop_local_identity(repo: &Path) {
+        for key in ["user.name", "user.email"] {
+            assert!(git_output(repo, &["config", "--unset", key])
+                .status
+                .success());
+        }
+    }
+
+    fn identityless_manager(base: &Path, identity: bool) -> WorktreeManager {
+        let mgr = WorktreeManager::with_config(
+            identityless_git(base),
+            DEFAULT_FETCH_TIMEOUT,
+            DEFAULT_LOCAL_TIMEOUT,
+        );
+        if identity {
+            mgr.with_commit_identity(CommitIdentity {
+                name: DAEMON_IDENTITY_NAME.to_string(),
+                email: DAEMON_IDENTITY_EMAIL.to_string(),
+            })
+        } else {
+            mgr
+        }
+    }
+
+    fn assert_commit_identity(dir: &Path, rev: &str) {
+        let out = git_output(dir, &["log", "-1", "--format=%an%n%ae%n%cn%n%ce", rev]);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!(
+                "{DAEMON_IDENTITY_NAME}\n{DAEMON_IDENTITY_EMAIL}\n{DAEMON_IDENTITY_NAME}\n{DAEMON_IDENTITY_EMAIL}"
+            ),
+            "daemon merge commit must carry the configured author and committer"
+        );
+    }
+
+    /// Divergent `develop` (source) and `main` (target) pushed to origin,
+    /// with the repo-local identity removed afterwards.
+    fn divergent_sync_fixture(base: &Path) -> PathBuf {
+        let (repo, _bare) = init_repo_with_bare_remote(base);
+        push_branch(&repo, "develop");
+        assert!(
+            git_output(&repo, &["commit", "--allow-empty", "-m", "target only"])
+                .status
+                .success()
+        );
+        assert!(git_output(&repo, &["push", "origin", "main"])
+            .status
+            .success());
+        drop_local_identity(&repo);
+        repo
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_sync_merge_uses_configured_identity_without_ambient_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = divergent_sync_fixture(tmp.path());
+        let mgr = identityless_manager(tmp.path(), true);
+        let (source, target) = mgr.fetch_sync_tips(&repo, "develop", "main").await.unwrap();
+        let worktree = tmp.path().join("sync-identity-wt");
+        let SyncMerge::Clean { merge_sha } = mgr
+            .prepare_sync_merge(&repo, &worktree, "sync/identity-1", &source, &target)
+            .await
+            .expect("sync merge with configured identity")
+        else {
+            panic!("expected clean sync merge");
+        };
+        assert_ne!(merge_sha, source);
+        assert_ne!(merge_sha, target);
+        assert_commit_identity(&worktree, &merge_sha);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_sync_merge_without_identity_fails_on_empty_ambient_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = divergent_sync_fixture(tmp.path());
+        let mgr = identityless_manager(tmp.path(), false);
+        let (source, target) = mgr.fetch_sync_tips(&repo, "develop", "main").await.unwrap();
+        let worktree = tmp.path().join("sync-no-identity-wt");
+        let error = mgr
+            .prepare_sync_merge(&repo, &worktree, "sync/identity-2", &source, &target)
+            .await
+            .expect_err("negative control: no identity must reproduce the failure");
+        assert!(
+            error.contains("identity unknown"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Divergent PR branch and `main` base pushed to origin; returns the repo
+    /// (identity removed) and the PR head SHA.
+    fn divergent_continuation_fixture(base: &Path) -> (PathBuf, String) {
+        let (repo, _bare) = init_repo_with_bare_remote(base);
+        let pr_head = push_branch(&repo, "fix/identity");
+        assert!(
+            git_output(&repo, &["commit", "--allow-empty", "-m", "base advance"])
+                .status
+                .success()
+        );
+        assert!(git_output(&repo, &["push", "origin", "main"])
+            .status
+            .success());
+        drop_local_identity(&repo);
+        (repo, pr_head)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn continuation_base_merge_uses_configured_identity_without_ambient_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, pr_head) = divergent_continuation_fixture(tmp.path());
+        let mgr = identityless_manager(tmp.path(), true);
+        let worktree = tmp.path().join("continuation-identity-wt");
+        mgr.fetch_and_provision(&repo, "remediation/Identity-t1", &worktree, "fix/identity")
+            .await
+            .expect("provision PR head");
+        mgr.verify_head_sha(&worktree, &pr_head).await.unwrap();
+        assert_eq!(
+            mgr.integrate_continuation_base(&worktree, "main")
+                .await
+                .expect("base merge with configured identity"),
+            ContinuationBaseMerge::Clean
+        );
+        let parents = git_output(&worktree, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&parents.stdout)
+                .split_whitespace()
+                .count(),
+            3,
+            "divergent history must produce a merge commit"
+        );
+        assert_commit_identity(&worktree, "HEAD");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn continuation_base_merge_without_identity_fails_on_empty_ambient_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, pr_head) = divergent_continuation_fixture(tmp.path());
+        let mgr = identityless_manager(tmp.path(), false);
+        let worktree = tmp.path().join("continuation-no-identity-wt");
+        mgr.fetch_and_provision(&repo, "remediation/Identity-t2", &worktree, "fix/identity")
+            .await
+            .expect("provision PR head");
+        mgr.verify_head_sha(&worktree, &pr_head).await.unwrap();
+        let error = mgr
+            .integrate_continuation_base(&worktree, "main")
+            .await
+            .expect_err("negative control: no identity must reproduce the failure");
+        assert!(
+            error.contains("identity unknown"),
+            "unexpected error: {error}"
+        );
     }
 }
