@@ -6678,7 +6678,8 @@ fn run_drift_check_with_program(
 
     let mut conn = quorum_core::db::open(db_path)?;
     let task_prs = quorum_core::drift::task_pr_refs(&conn)?;
-    let all_backed_prs = quorum_core::drift::all_task_pr_refs(&conn)?;
+    let mut all_backed_prs = quorum_core::drift::all_task_pr_refs(&conn)?;
+    all_backed_prs.extend(quorum_core::drift::active_branch_sync_prs(&conn)?);
     let task_branches = quorum_core::drift::task_branch_allocations(&conn)?;
     let active_tasks = quorum_core::drift::active_task_ids(&conn)?;
     let drift = quorum_core::drift::detect(
@@ -35410,13 +35411,22 @@ mod tests {
         fn merge(&self, pr: i64, repo_dir: &Path, ctx: &merge::MergeContext) -> merge::MergeResult {
             self.inner.merge(pr, repo_dir, ctx)
         }
-        fn merge_without_approval(
+        fn merge_branch_sync(
             &self,
             pr: i64,
             repo_dir: &Path,
             ctx: &merge::MergeContext,
+            approval_body: &str,
         ) -> merge::MergeResult {
-            self.inner.merge_without_approval(pr, repo_dir, ctx)
+            self.inner
+                .merge_branch_sync(pr, repo_dir, ctx, approval_body)
+        }
+        fn branch_sync_approval_preflight(
+            &self,
+            pr: i64,
+            repo_dir: &Path,
+        ) -> std::result::Result<(), String> {
+            self.inner.branch_sync_approval_preflight(pr, repo_dir)
         }
         fn merge_commit_sha(&self, pr: i64, repo_dir: &Path) -> Option<String> {
             self.inner.merge_commit_sha(pr, repo_dir)
@@ -36825,7 +36835,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // The approval-free clean path never takes over the task-owned PR.
+        // The reviewer-free clean path never takes over the task-owned PR.
         branch_sync::reconcile_one(&config, &mgr, &mut checks)
             .await
             .unwrap();

@@ -164,6 +164,18 @@ pub fn all_task_pr_refs(conn: &Connection) -> Result<HashSet<i64>> {
     Ok(result)
 }
 
+/// PRs owned by an active (non-terminal) branch sync. The daemon itself backs
+/// these clean-path PRs, so they are never unbacked drift while the sync is
+/// live; a failed sync closes its PR instead.
+pub fn active_branch_sync_prs(conn: &Connection) -> Result<HashSet<i64>> {
+    let mut stmt =
+        conn.prepare("SELECT pr FROM branch_syncs WHERE active = 1 AND pr IS NOT NULL")?;
+    let prs = stmt
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(prs)
+}
+
 /// Query non-terminal tasks with refs.pr set. Returns (task_id, pr_number) pairs.
 pub fn task_pr_refs(conn: &Connection) -> Result<Vec<(i64, i64)>> {
     let mut stmt = conn.prepare(
