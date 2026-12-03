@@ -226,6 +226,15 @@ Worker tools: signal Quorum only through the agent MCP tools `submit_work` (comp
 daemon-owned. Never substitute a shell or CLI command for these tools; if one is unavailable, \
 stop and report that in your final result.";
 
+/// Defense-in-depth guidance only; isolation enforcement is a separate concern
+/// (agent-git-config-isolation). Shared by worker, rework, and reviewer prompts
+/// so the wording cannot drift apart.
+const GIT_CONFIG_ISOLATION_RULE: &str = "\
+Never modify global git or other global tool configuration (no `git config --global`, no \
+edits to `~/.gitconfig` or similar). For tests that need a git identity, set \
+`GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` env vars on \
+the command instead.";
+
 /// A reviewer's terminal signal is `submit_review`; reviewers have no `react`.
 const REVIEWER_TERMINAL_SIGNAL_RULE: &str = "\
 Before the terminal `submit_review` call, finish every required review and PR record step. After \
@@ -266,6 +275,7 @@ merge: the daemon alone posts formal reviews and merges, gates reviewer provisio
 and owns task lifecycle.\n\n\
 {tools_contract}\n\
 {verification_boundary}\n\n\
+{git_config_isolation}\n\n\
 Verdict must match your findings, signalled with `submit_review` only after your COMMENT \
 review is published:\n\
 - Zero BLOCKING findings: verdict `approved`, `blocking: 0`, no feedback.\n\
@@ -281,6 +291,7 @@ you.\n\n\
 {terminal_signal}",
         tools_contract = REVIEWER_MCP_TOOLS_CONTRACT,
         verification_boundary = REVIEWER_VERIFICATION_BOUNDARY,
+        git_config_isolation = GIT_CONFIG_ISOLATION_RULE,
         verdict_resignal = VERDICT_RESIGNAL_CONTRACT,
         evidence_economy = EVIDENCE_ECONOMY_RULE,
         terminal_signal = REVIEWER_TERMINAL_SIGNAL_RULE,
@@ -870,6 +881,7 @@ pub fn build_worker_prompt(
          {evidence_economy}\n\n\
          {note_guidance}{budget}\n\n\
          {worker_tools}\n\n\
+         {git_config_isolation}\n\n\
          When your work is complete:\n\
          1. Commit your work. Do NOT push or open a PR; the daemon publishes and verifies it.\n\
          2. Run the verification prescribed by the target repository's checked-in instructions \
@@ -887,6 +899,7 @@ pub fn build_worker_prompt(
         note_guidance = EXCEPTIONAL_NOTE_GUIDANCE,
         worker_tools = WORKER_MCP_TOOLS_CONTRACT,
         budget = budget_line(0.0, max_task_cost_usd),
+        git_config_isolation = GIT_CONFIG_ISOLATION_RULE,
         terminal_signal = TERMINAL_SIGNAL_RULE,
     )
 }
@@ -942,6 +955,7 @@ pub fn build_rework_prompt(
          {evidence_economy}{budget}\n\n\
          {note_guidance}\n\n\
          {worker_tools}\n\n\
+         {git_config_isolation}\n\n\
          After fixing:\n\
          1. Commit your work. Do NOT push or open a PR; the daemon publishes and verifies it.\n\
          2. Run the verification prescribed by the target repository's checked-in instructions \
@@ -957,6 +971,7 @@ pub fn build_rework_prompt(
         note_guidance = EXCEPTIONAL_NOTE_GUIDANCE,
         worker_tools = WORKER_MCP_TOOLS_CONTRACT,
         budget = budget_line(spent_usd, max_task_cost_usd),
+        git_config_isolation = GIT_CONFIG_ISOLATION_RULE,
         terminal_signal = TERMINAL_SIGNAL_RULE,
     )
 }
@@ -1010,6 +1025,7 @@ pub fn build_remediation_turn(
          {evidence_economy}{budget}\n\n\
          {note_guidance}\n\n\
          {worker_tools}\n\n\
+         {git_config_isolation}\n\n\
          After fixing:\n\
          1. Commit your work. Do NOT push or name a remote/refspec.\n\
          2. Run the verification prescribed by the target repository's checked-in instructions \
@@ -1032,6 +1048,7 @@ pub fn build_remediation_turn(
         note_guidance = EXCEPTIONAL_NOTE_GUIDANCE,
         worker_tools = WORKER_MCP_TOOLS_CONTRACT,
         budget = budget_line(0.0, max_task_cost_usd),
+        git_config_isolation = GIT_CONFIG_ISOLATION_RULE,
         terminal_signal = TERMINAL_SIGNAL_RULE,
     )
 }
@@ -1360,6 +1377,11 @@ mod tests {
             "reviewer prompt must preserve the exact submit_review verdict shapes"
         );
         assert_reviewer_prompt_is_mcp_only("Claude R1", &prompt);
+        assert!(
+            prompt.contains("Never modify global git or other global tool configuration")
+                && prompt.contains("GIT_AUTHOR_NAME"),
+            "reviewer prompt must carry the global git/tool config isolation guidance"
+        );
         // #206: the prompt must invoke the builtin review skill and carry the
         // findings/verdict contract inline (worktrees at pre-skill branches
         // won't have the skill file).
@@ -2520,6 +2542,11 @@ mod tests {
             assert!(
                 turn.contains("Never substitute a shell or CLI command for these tools"),
                 "{kind} must forbid a shell fallback"
+            );
+            assert!(
+                turn.contains("Never modify global git or other global tool configuration")
+                    && turn.contains("GIT_AUTHOR_NAME"),
+                "{kind} must carry the global git/tool config isolation guidance"
             );
             for forbidden in ["quorum submit", "gh pr", "--reason-stdin", "--agent"] {
                 assert!(!turn.contains(forbidden), "{kind} embeds {forbidden:?}");
