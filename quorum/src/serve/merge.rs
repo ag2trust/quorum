@@ -232,12 +232,36 @@ pub enum MergeCommitStatus {
 pub trait MergeExecutor: Send + Sync {
     fn merge(&self, pr: i64, repo_dir: &Path, ctx: &MergeContext) -> MergeResult;
 
-    /// Daemon-internal branch syncs have no reviewer, so they must not post a
-    /// formal approval. Implementations still validate the pinned head/base
-    /// before the irreversible merge call. The default keeps lightweight test
-    /// executors source-compatible; the GitHub executor overrides it.
-    fn merge_without_approval(&self, pr: i64, repo_dir: &Path, ctx: &MergeContext) -> MergeResult {
+    /// Clean-path branch-sync merge. No reviewer is involved: every synced
+    /// commit was already reviewed on its source branch and the mandatory CI
+    /// gate passed at the pinned head. Implementations validate the pinned
+    /// head/base before the irreversible merge call and, only when GitHub
+    /// reports that the target requires an approving review, post the
+    /// daemon's own formal approval with `approval_body` bound to exactly
+    /// `ctx.expected_head_sha`. An unprotected target receives no approval.
+    /// The default keeps lightweight test executors source-compatible; the
+    /// GitHub executor overrides it.
+    fn merge_branch_sync(
+        &self,
+        pr: i64,
+        repo_dir: &Path,
+        ctx: &MergeContext,
+        _approval_body: &str,
+    ) -> MergeResult {
         self.merge(pr, repo_dir, ctx)
+    }
+
+    /// Fail a just-published branch-sync PR before its CI wait when GitHub
+    /// already proves the daemon cannot satisfy the target's review policy
+    /// (it requires an approving review and the merge identity authored the
+    /// PR). `Err` carries the loud failure reason. An unreadable answer is
+    /// `Ok`: the merge-time check fails closed on its own read.
+    fn branch_sync_approval_preflight(
+        &self,
+        _pr: i64,
+        _repo_dir: &Path,
+    ) -> std::result::Result<(), String> {
+        Ok(())
     }
 
     /// GitHub's immutable merge commit for a completed PR. The production
@@ -435,6 +459,33 @@ fn credential_failure(error: &GithubCredentialError) -> MergeResult {
         success: false,
         message: format!("GitHub credential unavailable (gh not run): {error}"),
         failure_kind: Some(MergeFailureKind::PolicyBlocked),
+    }
+}
+
+/// Run one prepared `gh` child: stdout is the success message, trimmed
+/// stderr the classified failure message.
+fn run_merge_command(mut cmd: Command) -> MergeResult {
+    match cmd.output() {
+        Ok(output) => {
+            let success = output.status.success();
+            let message = if success {
+                String::from_utf8_lossy(&output.stdout)
+            } else {
+                String::from_utf8_lossy(&output.stderr)
+            };
+            let trimmed = message.trim().to_string();
+            let failure_kind = (!success).then(|| classify_merge_failure(&trimmed));
+            MergeResult {
+                success,
+                message: trimmed,
+                failure_kind,
+            }
+        }
+        Err(e) => MergeResult {
+            success: false,
+            message: format!("failed to run gh: {e}"),
+            failure_kind: Some(MergeFailureKind::PolicyBlocked),
+        },
     }
 }
 
@@ -1068,7 +1119,6 @@ impl GhMergeExecutor {
     /// Build one `gh api` child. `gh api` rejects `-R`, so the repo travels
     /// via `GH_REPO` ([`crate::serve::collector::gh_env`]); the token comes
     /// from the same per-call credential source as [`Self::build_gh_cmd`].
-    #[allow(dead_code)] // consumed when the CI-digest gate wiring lands
     fn build_gh_api_cmd(
         &self,
         args: &[&str],
@@ -1155,37 +1205,43 @@ impl GhMergeExecutor {
     }
 
     fn run_gh(&self, args: &[&str], repo_dir: &Path) -> MergeResult {
-        let mut cmd = match self.build_gh_cmd(args, repo_dir) {
-            Ok(cmd) => cmd,
-            Err(error) => return credential_failure(&error),
-        };
+        match self.build_gh_cmd(args, repo_dir) {
+            Ok(cmd) => run_merge_command(cmd),
+            Err(error) => credential_failure(&error),
+        }
+    }
 
-        match cmd.output() {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                let message = if output.status.success() {
-                    stdout
-                } else {
-                    stderr
-                };
-                let trimmed = message.trim().to_string();
-                let failure_kind = if output.status.success() {
-                    None
-                } else {
-                    Some(classify_merge_failure(&trimmed))
-                };
-                MergeResult {
-                    success: output.status.success(),
-                    message: trimmed,
-                    failure_kind,
-                }
-            }
-            Err(e) => MergeResult {
-                success: false,
-                message: format!("failed to run gh: {e}"),
-                failure_kind: Some(MergeFailureKind::PolicyBlocked),
-            },
+    /// Post the daemon's formal APPROVE review through the REST reviews API
+    /// with `commit_id` pinned to `head_sha`, so the approval can only ever
+    /// attach to the exact commit the branch-sync CI gate passed — never to a
+    /// head that moved after the last drift check.
+    fn approve_exact_head(
+        &self,
+        pr: i64,
+        repo_dir: &Path,
+        head_sha: &str,
+        body: &str,
+    ) -> MergeResult {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{pr}/reviews");
+        let commit = format!("commit_id={head_sha}");
+        let body = format!("body={body}");
+        match self.build_gh_api_cmd(
+            &[
+                "api",
+                &endpoint,
+                "--method",
+                "POST",
+                "-f",
+                &commit,
+                "-f",
+                "event=APPROVE",
+                "-f",
+                &body,
+            ],
+            repo_dir,
+        ) {
+            Ok(cmd) => run_merge_command(cmd),
+            Err(error) => credential_failure(&error),
         }
     }
 
@@ -1452,7 +1508,7 @@ impl GhMergeExecutor {
     /// True only when a fresh `reviewDecision` read is `REVIEW_REQUIRED`; a
     /// failed read or any other decision leaves today's merge path in charge.
     fn review_required(&self, pr: i64, repo_dir: &Path) -> bool {
-        self.live_review_decision(pr, repo_dir).as_deref() == Some("REVIEW_REQUIRED")
+        self.live_review_decision(pr, repo_dir).as_deref() == Some(REVIEW_REQUIRED)
     }
 
     fn verify_pr_merged(&self, pr: i64, repo_dir: &Path) -> bool {
@@ -1745,6 +1801,23 @@ fn self_approval_required(pr: i64, head_sha: &str) -> MergeResult {
             "PR #{pr}: branch protection requires an approving review from someone \
              other than the pull request author; the merge identity authored this PR \
              and cannot approve it. A person must approve head {head_sha}; merge not attempted"
+        ),
+        failure_kind: Some(MergeFailureKind::PolicyBlocked),
+    }
+}
+
+/// `reviewDecision` when the base requires an approving review not yet given.
+const REVIEW_REQUIRED: &str = "REVIEW_REQUIRED";
+
+/// A review-required sync target the daemon cannot satisfy: GitHub refuses a
+/// self-approval, and the merge identity authored the sync PR.
+fn branch_sync_self_approval_required(pr: i64) -> MergeResult {
+    MergeResult {
+        success: false,
+        message: format!(
+            "branch sync PR #{pr}: the target requires an approving review, but the \
+             daemon's merge identity authored this PR and cannot approve it; configure \
+             a merge token whose account differs from the publication identity"
         ),
         failure_kind: Some(MergeFailureKind::PolicyBlocked),
     }
@@ -2155,12 +2228,33 @@ impl MergeExecutor for GhMergeExecutor {
         result
     }
 
-    fn merge_without_approval(&self, pr: i64, repo_dir: &Path, ctx: &MergeContext) -> MergeResult {
+    fn branch_sync_approval_preflight(
+        &self,
+        pr: i64,
+        repo_dir: &Path,
+    ) -> std::result::Result<(), String> {
+        match self.probe_pr_identity(pr, repo_dir) {
+            Some(identity)
+                if identity.viewer_did_author
+                    && identity.review_decision.as_deref() == Some(REVIEW_REQUIRED) =>
+            {
+                Err(branch_sync_self_approval_required(pr).message)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn merge_branch_sync(
+        &self,
+        pr: i64,
+        repo_dir: &Path,
+        ctx: &MergeContext,
+        approval_body: &str,
+    ) -> MergeResult {
         let pr_str = pr.to_string();
 
-        // Branch syncs have no reviewer whose verdict can authorize a formal
-        // approval, but their deterministic PR still gets the same base/head
-        // drift protection immediately before the GitHub write.
+        // The deterministic sync PR gets the same base/head drift protection
+        // as a task merge before any GitHub write.
         if let Some(rejected) = self.reject_base_drift(pr, repo_dir, &ctx.expected_base_branch) {
             return rejected;
         }
@@ -2177,7 +2271,42 @@ impl MergeExecutor for GhMergeExecutor {
             Err(result) => return result,
         };
 
-        // Close the metadata-query window before the irreversible merge.
+        // GitHub's own `reviewDecision` says whether the target's branch
+        // protection or rulesets require an approving review. Read it with
+        // the merge credential and fail closed: an unreadable answer neither
+        // approves nor merges. `REVIEW_REQUIRED` is the only decision that
+        // earns a daemon approval; `null` (no review rule) and `APPROVED`
+        // (e.g. this daemon's approval from an interrupted attempt) merge
+        // without posting another review.
+        let Some(identity) = self.probe_pr_identity(pr, repo_dir) else {
+            return MergeResult {
+                success: false,
+                message: format!(
+                    "PR #{pr} review requirement could not be determined; \
+                     approval and merge not attempted"
+                ),
+                failure_kind: Some(MergeFailureKind::PolicyBlocked),
+            };
+        };
+        if identity.review_decision.as_deref() == Some(REVIEW_REQUIRED) {
+            if identity.viewer_did_author {
+                return branch_sync_self_approval_required(pr);
+            }
+            if let Some(rejected) = self.reject_head_drift(pr, repo_dir, &ctx.expected_head_sha) {
+                return rejected;
+            }
+            let approve =
+                self.approve_exact_head(pr, repo_dir, &ctx.expected_head_sha, approval_body);
+            if !approve.success {
+                return MergeResult {
+                    success: false,
+                    message: format!("approve failed (merge not attempted): {}", approve.message),
+                    failure_kind: Some(MergeFailureKind::PolicyBlocked),
+                };
+            }
+        }
+
+        // Close the metadata/approval window before the irreversible merge.
         if let Some(rejected) = self.reject_base_drift(pr, repo_dir, &ctx.expected_base_branch) {
             return rejected;
         }
@@ -3525,7 +3654,7 @@ mod tests {
         let ctx = test_ctx();
         for result in [
             exec.merge(1, Path::new("/tmp"), &ctx),
-            exec.merge_without_approval(1, Path::new("/tmp"), &ctx),
+            exec.merge_branch_sync(1, Path::new("/tmp"), &ctx, "sync approval"),
         ] {
             assert!(!result.success);
             assert_eq!(result.failure_kind, Some(MergeFailureKind::PolicyBlocked));
@@ -3930,7 +4059,7 @@ mod tests {
 
     /// Reusable fake `gh`: records argv and `GH_TOKEN` per call and serves
     /// scripted stdout/stderr/exit per route (`probe`, `reviews`, `decision`,
-    /// `rollup`, `logs`, `review`, `merge`, `view`, `other`). A
+    /// `rollup`, `approve`, `logs`, `review`, `merge`, `view`, `other`). A
     /// `<route>.sleep` file makes that route `exec sleep` after its output.
     #[cfg(unix)]
     struct FakeGh {
@@ -3961,6 +4090,7 @@ printf 'REPO\t%s\n' "${{GH_REPO:-}}" >> "$d/calls.log"
 for a in "$@"; do printf 'ARG\t%s\n' "$(printf '%s' "$a" | tr '\n' '\036')" >> "$d/calls.log"; done
 case "$1 $2" in
   "api graphql") route=probe ;;
+  "api repos/"*"/reviews") route=approve ;;
   "api repos/"*) route=logs ;;
   "pr review") route=review ;;
   "pr merge") route=merge ;;
@@ -4962,6 +5092,264 @@ exit "$code"
                 "{stdout}"
             );
         }
+    }
+
+    // ── merge_branch_sync(): daemon approval on review-required targets ─
+
+    const SYNC_APPROVAL_BODY: &str = "Daemon approval for branch sync #7";
+
+    #[cfg(unix)]
+    fn approve_calls(calls: &[FakeGhCall]) -> Vec<&FakeGhCall> {
+        calls
+            .iter()
+            .filter(|c| c.argv.len() >= 2 && c.argv[0] == "api" && c.argv[1].ends_with("/reviews"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn expected_sync_approve_argv(head: &str) -> Vec<String> {
+        [
+            "api",
+            "repos/{owner}/{repo}/pulls/1/reviews",
+            "--method",
+            "POST",
+            "-f",
+            &format!("commit_id={head}"),
+            "-f",
+            "event=APPROVE",
+            "-f",
+            &format!("body={SYNC_APPROVAL_BODY}"),
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// A review-required target receives exactly one daemon approval bound
+    /// to the pinned head through the merge credential, then the pinned-head
+    /// merge. Unprotected (`null`) and already-`APPROVED` targets merge
+    /// without any review write.
+    #[cfg(unix)]
+    #[test]
+    fn branch_sync_merge_approves_pinned_head_only_when_review_required() {
+        let ctx = test_ctx();
+        let gh = merge_fixture(
+            &probe_json("false", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        gh.respond("approve", "{}", 0);
+        let result =
+            merge_exec(&gh).merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(result.success, "{result:?}");
+        let calls = gh.calls();
+        let approvals = approve_calls(&calls);
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].argv, expected_sync_approve_argv("abc123"));
+        assert_eq!(approvals[0].gh_repo_env, "o/r", "gh api takes GH_REPO");
+        assert!(calls_for(&calls, "review").is_empty(), "no `gh pr review`");
+        assert_eq!(calls_for(&calls, "merge"), vec![expected_merge_argv()]);
+        let approve_at = calls
+            .iter()
+            .position(|c| c.argv[1].ends_with("/reviews"))
+            .unwrap();
+        let merge_at = calls
+            .iter()
+            .position(|c| c.argv[..2] == ["pr", "merge"])
+            .unwrap();
+        assert!(approve_at < merge_at, "approval precedes the merge");
+        assert_token_only_in_env(&calls);
+
+        for decision in ["null", r#""APPROVED""#] {
+            let gh = merge_fixture(&probe_json("false", decision), decision);
+            gh.respond("approve", "{}", 0);
+            let result =
+                merge_exec(&gh).merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+            assert!(result.success, "{decision}: {result:?}");
+            let calls = gh.calls();
+            assert!(approve_calls(&calls).is_empty(), "{decision}");
+            assert!(calls_for(&calls, "review").is_empty(), "{decision}");
+            assert_eq!(calls_for(&calls, "merge"), vec![expected_merge_argv()]);
+        }
+    }
+
+    /// A head that moves after the pin is never approved or merged, and an
+    /// approval failure never falls through to the merge.
+    #[cfg(unix)]
+    #[test]
+    fn branch_sync_merge_head_drift_or_approve_failure_blocks_merge() {
+        let ctx = test_ctx();
+        let drifted = r#"{"baseRefName":"main","headRefOid":"moved9","headRefName":"feature","state":"OPEN"}"#;
+        // Calls 1-4 are the entry base/head and metadata reads; call 5 is
+        // the head recheck immediately before the approval.
+        let gh = merge_fixture(
+            &probe_json("false", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        gh.respond("approve", "{}", 0);
+        gh.respond_nth("view", 5, drifted);
+        let result =
+            merge_exec(&gh).merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(!result.success);
+        assert_eq!(result.failure_kind, Some(MergeFailureKind::StaleAuthority));
+        assert!(result.message.contains("moved9"), "{}", result.message);
+        let calls = gh.calls();
+        assert!(
+            approve_calls(&calls).is_empty(),
+            "drifted head not approved"
+        );
+        assert!(calls_for(&calls, "merge").is_empty());
+
+        // Drift at entry is rejected before even the policy read.
+        let gh = merge_fixture(
+            &probe_json("false", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        gh.respond("view", drifted, 0);
+        assert!(
+            !merge_exec(&gh)
+                .merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY)
+                .success
+        );
+        let calls = gh.calls();
+        assert!(!calls.iter().any(|c| c.argv[..2] == ["api", "graphql"]));
+        assert!(approve_calls(&calls).is_empty());
+        assert!(calls_for(&calls, "merge").is_empty());
+
+        let gh = merge_fixture(
+            &probe_json("false", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        gh.fail("approve", "HTTP 422", 1);
+        let result =
+            merge_exec(&gh).merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(!result.success);
+        assert!(
+            result
+                .message
+                .contains("approve failed (merge not attempted)"),
+            "{}",
+            result.message
+        );
+        assert!(calls_for(&gh.calls(), "merge").is_empty());
+    }
+
+    /// A merge refused as policy-pending right after the approval is a
+    /// `PolicyPending` result the branch-sync caller retries. The retry is a
+    /// fresh `merge_branch_sync`: once GitHub reports the approval
+    /// (`APPROVED`) it merges at the same pinned head without a second review,
+    /// so the whole retried sync posts exactly one approval.
+    #[cfg(unix)]
+    #[test]
+    fn branch_sync_merge_policy_pending_retry_posts_exactly_one_approval() {
+        let ctx = test_ctx();
+        let gh = merge_fixture(
+            &probe_json("false", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        gh.respond("approve", "{}", 0);
+        gh.fail(
+            "merge",
+            "X Pull request o/r#1 is not mergeable: the base branch policy prohibits the merge.",
+            1,
+        );
+        let exec = merge_exec(&gh);
+        let first = exec.merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(!first.success);
+        assert_eq!(first.failure_kind, Some(MergeFailureKind::PolicyPending));
+        assert_eq!(approve_calls(&gh.calls()).len(), 1);
+
+        // The approval has propagated; the retry merges without re-approving.
+        gh.respond("probe", &probe_json("false", r#""APPROVED""#), 0);
+        gh.respond("decision", r#"{"reviewDecision":"APPROVED"}"#, 0);
+        gh.respond("merge", "", 0);
+        let retry = exec.merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(retry.success, "{retry:?}");
+        let calls = gh.calls();
+        let approvals = approve_calls(&calls);
+        assert_eq!(approvals.len(), 1, "exactly one approval across the retry");
+        assert_eq!(approvals[0].argv, expected_sync_approve_argv("abc123"));
+        assert_eq!(
+            calls_for(&calls, "merge"),
+            vec![expected_merge_argv(), expected_merge_argv()]
+        );
+        assert!(calls_for(&calls, "review").is_empty());
+    }
+
+    /// The daemon cannot satisfy a review requirement when its merge
+    /// identity authored the PR, and an unreadable policy fails closed. In
+    /// both cases nothing is approved or merged.
+    #[cfg(unix)]
+    #[test]
+    fn branch_sync_merge_unsatisfiable_or_unknown_policy_fails_closed() {
+        let ctx = test_ctx();
+        let gh = merge_fixture(
+            &probe_json("true", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        gh.respond("approve", "{}", 0);
+        let result =
+            merge_exec(&gh).merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(!result.success);
+        assert!(
+            result.message.contains("cannot approve it"),
+            "{}",
+            result.message
+        );
+        let calls = gh.calls();
+        assert!(approve_calls(&calls).is_empty());
+        assert!(calls_for(&calls, "review").is_empty());
+        assert!(calls_for(&calls, "merge").is_empty());
+
+        let gh = merge_fixture(&probe_json("false", "null"), "null");
+        gh.fail("probe", "HTTP 502", 1);
+        let result =
+            merge_exec(&gh).merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(!result.success);
+        assert_eq!(result.failure_kind, Some(MergeFailureKind::PolicyBlocked));
+        assert!(
+            result
+                .message
+                .contains("review requirement could not be determined"),
+            "{}",
+            result.message
+        );
+        assert!(calls_for(&gh.calls(), "merge").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_sync_preflight_rejects_only_a_provably_unsatisfiable_review_rule() {
+        let gh = merge_fixture(
+            &probe_json("true", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        let error = merge_exec(&gh)
+            .branch_sync_approval_preflight(1, Path::new("/tmp"))
+            .unwrap_err();
+        assert!(error.contains("cannot approve it"), "{error}");
+
+        for probe in [
+            probe_json("false", r#""REVIEW_REQUIRED""#),
+            probe_json("true", "null"),
+            probe_json("true", r#""APPROVED""#),
+        ] {
+            let gh = merge_fixture(&probe, "null");
+            assert_eq!(
+                merge_exec(&gh).branch_sync_approval_preflight(1, Path::new("/tmp")),
+                Ok(()),
+                "{probe}"
+            );
+        }
+        // Unreadable policy defers to the merge-time fail-closed read.
+        let gh = merge_fixture(&probe_json("true", r#""REVIEW_REQUIRED""#), "null");
+        gh.fail("probe", "HTTP 502", 1);
+        assert_eq!(
+            merge_exec(&gh).branch_sync_approval_preflight(1, Path::new("/tmp")),
+            Ok(())
+        );
+        // The preflight is a read: it never writes a review or merges.
+        let calls = gh.calls();
+        assert!(approve_calls(&calls).is_empty());
+        assert!(calls_for(&calls, "merge").is_empty());
     }
 
     fn reviews_with_head(entries: &[(&str, &str, &str)], head: &str) -> String {

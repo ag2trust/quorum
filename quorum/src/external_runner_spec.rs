@@ -284,7 +284,7 @@ fn refuse(key: &str, why: impl std::fmt::Display) -> QuorumError {
 
 /// Environment names the managed run environment (`managed_run_environment`)
 /// or `ManagedRunEnv` set, beyond the refused `QUORUM_` prefix.
-const MANAGED_RUN_SET_ENV: &[&str] = &["GH_CONFIG_DIR"];
+const MANAGED_RUN_SET_ENV: &[&str] = &["GH_CONFIG_DIR", "GIT_CONFIG_GLOBAL"];
 const REFUSED_ENV_NAMES: &[&str] = &["PATH", "HOME"];
 const REFUSED_ENV_PREFIXES: &[&str] = &["QUORUM_", "LD_", "DYLD_"];
 
@@ -1195,6 +1195,7 @@ bad_request       = "non_failover"
             "PATH",
             "HOME",
             "GH_CONFIG_DIR",
+            "GIT_CONFIG_GLOBAL",
             "QUORUM_ANYTHING",
             crate::serve::runner::AGENT_MCP_URL_ENV,
             "LD_PRELOAD",

@@ -895,7 +895,19 @@ impl AgentMcpRole {
     /// A launch whose wiring cannot provide every one of them must fail
     /// rather than leave the agent to a shell fallback.
     pub(crate) const fn required_tools(self) -> &'static [&'static str] {
-        const WORKER: &[&str] = &[SUBMIT_WORK, REACT, TASK_NOTE];
+        // A worker's rework operations are required from launch: a persistent
+        // provider keeps the inventory it listed first, so a worker continued
+        // into rework can only use what its initial phase already offered.
+        const WORKER: &[&str] = &[
+            SUBMIT_WORK,
+            REACT,
+            TASK_NOTE,
+            ProtocolOperation::PullRequestRead.name(),
+            ProtocolOperation::AddIssueComment.name(),
+            ProtocolOperation::AddReplyToPullRequestComment.name(),
+            ProtocolOperation::GithubOperationRead.name(),
+            ProtocolOperation::DeliveryReportWrite.name(),
+        ];
         const REVIEWER: &[&str] = &[
             SUBMIT_REVIEW,
             ALERT_OWNER,
@@ -934,11 +946,11 @@ impl std::fmt::Display for RunPhase {
     }
 }
 
-/// The complete `tools/list` answer for a run in `phase` holding the
-/// endpoint-derived `operations`. Both transports advertise the same set, so
-/// no provider is left to a shell fallback for a signal its role needs.
-fn phase_tools(phase: RunPhase, operations: Vec<ProtocolOperation>) -> Vec<Tool> {
-    let mut tools: Vec<Tool> = operations
+/// The complete `tools/list` answer for a run in `phase`. Both transports
+/// advertise the same set, so no provider is left to a shell fallback for a
+/// signal its role needs.
+fn phase_tools(phase: RunPhase) -> Vec<Tool> {
+    let mut tools: Vec<Tool> = advertised_operations(phase)
         .into_iter()
         .map(ProtocolOperation::tool)
         .collect();
@@ -953,7 +965,7 @@ fn phase_tools(phase: RunPhase, operations: Vec<ProtocolOperation>) -> Vec<Tool>
 /// same computation `list_tools` answers with, so a launch-time check against
 /// it cannot drift from what the agent will actually be offered.
 pub(crate) fn advertised_tool_names(phase: RunPhase) -> Vec<String> {
-    phase_tools(phase, expected_inventory(phase))
+    phase_tools(phase)
         .into_iter()
         .map(|tool| tool.name.into_owned())
         .collect()
@@ -962,7 +974,6 @@ pub(crate) fn advertised_tool_names(phase: RunPhase) -> Vec<String> {
 #[derive(Debug)]
 struct Inventory {
     phase: RunPhase,
-    operations: Vec<ProtocolOperation>,
 }
 
 #[derive(Debug)]
@@ -1063,7 +1074,7 @@ impl QuorumServer {
                 None,
             ));
         }
-        Ok(Inventory { phase, operations })
+        Ok(Inventory { phase })
     }
 
     async fn exchange(
@@ -1458,6 +1469,34 @@ impl QuorumServer {
     }
 }
 
+/// The protocol operations `tools/list` advertises to a run in `phase`.
+///
+/// A worker is advertised the union of both worker phases from its first
+/// listing. Claude, the persistent-child provider, attaches over stateless
+/// Streamable HTTP, which cannot deliver `tools/list_changed`, and is fed its
+/// rework turn in the same process; it never re-lists, so a phase-exact list
+/// would strand an initial worker continued into rework without its rework
+/// tools. Advertising is not authority: the endpoint re-derives the phase on
+/// every call and refuses an operation outside it
+/// (`ProtocolOperation::authorize` in `serve/agent_endpoint.rs`).
+fn advertised_operations(phase: RunPhase) -> Vec<ProtocolOperation> {
+    match phase {
+        RunPhase::InitialWorker | RunPhase::ReworkWorker => {
+            let mut union = expected_inventory(RunPhase::ReworkWorker);
+            for operation in expected_inventory(RunPhase::InitialWorker) {
+                if !union.contains(&operation) {
+                    union.push(operation);
+                }
+            }
+            union
+        }
+        RunPhase::Reviewer | RunPhase::Planner => expected_inventory(phase),
+    }
+}
+
+/// The operations the endpoint authorizes in `phase`. The endpoint's own
+/// inventory answer must equal this exactly; it is what a call is checked
+/// against, while [`advertised_operations`] is only what a client may cache.
 fn expected_inventory(phase: RunPhase) -> Vec<ProtocolOperation> {
     use ProtocolOperation::*;
     match phase {
@@ -1543,7 +1582,7 @@ impl ServerHandler for QuorumServer {
         if !self.is_http() {
             self.record_advertised_phase(phase);
         }
-        let tools = phase_tools(phase, inventory.operations);
+        let tools = phase_tools(phase);
         // MCP 2026-07-28 requires `ttlMs` and `cacheScope` on list results;
         // rmcp leaves both unset, and Claude Code then rejects the whole
         // inventory (the planner loses `submit_plan`). The inventory is
@@ -1682,9 +1721,10 @@ impl ServerHandler for QuorumServer {
     }
 }
 
-/// Keep a persistent provider's cached MCP tool list aligned with the
-/// daemon-derived phase. The endpoint remains the authority for every call;
-/// this only tells clients to rediscover the changed inventory.
+/// Tell a stdio client its run changed phase. The endpoint remains the
+/// authority for every call; this only invites rediscovery. Correctness never
+/// depends on it: HTTP cannot carry it, and a worker's advertised inventory is
+/// already the same in both of its phases ([`advertised_operations`]).
 async fn notify_phase_changes(server: QuorumServer, capability: String, peer: Peer<RoleServer>) {
     let mut interval = tokio::time::interval(PHASE_POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2296,10 +2336,42 @@ mod tests {
     /// for stdio providers (Codex, Grok) exactly as for HTTP (Claude).
     #[test]
     fn advertised_tools_cover_each_role_on_every_phase() {
+        // Both worker phases advertise one union inventory, so a persistent
+        // client that never re-lists still holds its rework tools.
+        let worker = [
+            "pull_request_read",
+            "add_issue_comment",
+            "add_reply_to_pull_request_comment",
+            "github_operation_read",
+            "delivery_report_write",
+            "submit_work",
+            "react",
+            "task_note",
+        ];
+        assert_eq!(advertised_tool_names(RunPhase::InitialWorker), worker);
+        assert_eq!(advertised_tool_names(RunPhase::ReworkWorker), worker);
+        for phase in [RunPhase::InitialWorker, RunPhase::ReworkWorker] {
+            for operation in expected_inventory(phase) {
+                assert!(advertised_operations(phase).contains(&operation), "{phase}");
+            }
+        }
+        // The launch-time role-tool check requires the rework operations of
+        // every worker launch, since a persistent provider never re-lists.
+        for operation in expected_inventory(RunPhase::ReworkWorker) {
+            assert!(
+                AgentMcpRole::Worker
+                    .required_tools()
+                    .contains(&operation.name()),
+                "{}",
+                operation.name()
+            );
+        }
+        // Reviewer and planner advertisements stay exactly their authority.
         assert_eq!(
-            advertised_tool_names(RunPhase::InitialWorker),
-            ["delivery_report_write", "submit_work", "react", "task_note"]
+            advertised_operations(RunPhase::Reviewer),
+            expected_inventory(RunPhase::Reviewer)
         );
+        assert!(advertised_operations(RunPhase::Planner).is_empty());
         assert_eq!(advertised_tool_names(RunPhase::Planner), ["submit_plan"]);
         for role in [
             AgentMcpRole::Worker,

@@ -281,6 +281,27 @@ files. This repo uses `scripts/serve-supervisor.sh` so Quorum can rebuild and
 restart after updating itself. Only one daemon can manage a repository database
 at a time.
 
+### Daemon commit identity
+
+Merge commits the daemon creates itself (branch sync merges and the base merge
+into a remediation/continuation worktree) carry one explicit author/committer
+identity, never whatever git happens to find in the daemon's environment. Set it
+in the serve config:
+
+```toml
+[commit_identity]
+name = "your-bot"
+email = "your-bot@example.com"
+```
+
+or with `--commit-identity-name` and `--commit-identity-email` (both required;
+flags override the table). When neither is set, the default is the host's global
+git identity (`git config --global user.name` / `user.email`), read once at
+startup. If no identity resolves, or a value is empty or malformed, `quorum
+serve` exits 2 at startup naming `[commit_identity]` instead of failing later in
+a sync. The startup banner shows the resolved identity and its source. The key
+is restart-only.
+
 ### Branch responsibilities for operators
 
 `base_branch` and `self_update_branch` are independent settings. Set
@@ -305,6 +326,11 @@ both the branch it fetches and the branch passed to daemon staleness checks. If
 it is unset, the supervisor accepts `QUORUM_BASE_BRANCH` as its legacy
 fallback; if both are unset, it uses `main`. A caller-supplied
 `--self-update-branch` takes precedence over both environment variables.
+The supervisor also forwards its own `REPO_DIR` as the daemon's
+`--self-update-source-dir` unless the caller already supplied that flag, so
+the staleness poll stays scoped to the checkout the supervisor rebuilds;
+when several supervisors share that checkout, it serializes their
+fetch/merge/`dev-install.sh` rebuild under a lock on that checkout's git dir.
 
 ## Give it work
 

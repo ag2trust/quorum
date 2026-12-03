@@ -129,8 +129,13 @@ state is namespaced below `/data/quorum` through `QUORUM_HOME`.
 
 For a fresh repository identity, the image atomically installs a Codex-only
 routing file at `/data/quorum/serve/<owner>__<name>.toml`; every managed role
-selects the bundled Codex CLI. An existing file at that path is never
-overwritten. Set `QUORUM_SERVE_CONFIG` to use another persistent file.
+selects the bundled Codex CLI. It also sets a placeholder `[commit_identity]`
+(`Quorum <quorum@localhost>`) for the daemon's own merge commits, because the
+image has no global git identity and `quorum serve` refuses to start without
+one; edit it to the identity those merges should carry. An existing file at
+that path is never overwritten, so an existing config without
+`[commit_identity]` needs the table added. Set `QUORUM_SERVE_CONFIG` to use
+another persistent file.
 
 ### Credentials
 

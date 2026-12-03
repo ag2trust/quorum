@@ -288,7 +288,7 @@ pub fn next_clean_path_excluding(
 /// the global waiter-cap gate: it leaves excess durable rows untouched until a
 /// retained waiter settles, rather than queueing an unbounded blocking task.
 /// A row bound to a judgment task is owned by that task's lifecycle, so its
-/// published PR never receives the clean path's approval-free merge authority.
+/// published PR never receives the clean path's reviewer-free merge authority.
 pub fn next_clean_path_excluding_at(
     conn: &Connection,
     excluded_ids: &[i64],
@@ -1340,7 +1340,9 @@ fn ci_failure_task_body(merge_sha: &str, pr: i64, failure_detail: &str) -> Strin
         }
     }
     body.push_str(
-        "\nFix forward on the existing sync branch. Do not rebase or force push, and do not \
+        "\nRead the failing check details and bounded failed-job log excerpts through \
+         `pull_request_read` (`get_check_runs`, `get_job_logs`); do not fall back to `gh`.\n\
+         \nFix forward on the existing sync branch. Do not rebase or force push, and do not \
          rewrite the merge commit. Commit only the changes needed to make CI pass.\n",
     );
     body
@@ -2417,7 +2419,7 @@ mod tests {
         assert_eq!(row.merge_sha.as_deref(), Some(merge_sha.as_str()));
         assert_eq!(row.pr, Some(7));
 
-        // The task lifecycle, not the approval-free clean path, owns the PR.
+        // The task lifecycle, not the reviewer-free clean path, owns the PR.
         assert!(next_clean_path(&conn).unwrap().is_none());
         assert!(is_valid_transition("conflict", "published"));
     }
