@@ -110,13 +110,71 @@ pub async fn reconcile_one(
         phase => Err(format!("unsupported active branch sync phase {phase}")),
     };
     if let Err(error) = result {
-        fail(config, &sync, &error).await?;
+        let failed = fail(config, &sync, &error).await?;
         log(&format!(
             "branch sync #{} {} failed: {error}",
             sync.id, sync.phase
         ));
+        if let Some(failed) = failed {
+            retire_failed_publication(config, worktrees, &failed).await;
+        }
     }
     Ok(())
+}
+
+/// After a clean-path row that already owns a PR fails, close that PR and
+/// remove its `sync/<id>` branch so it is not left open as unbacked drift.
+/// The row is already terminal: nothing here can change sync state, and
+/// every step is idempotent. Removing the remote head also closes the PR on
+/// GitHub if the explicit close failed. Failures are logged loudly.
+async fn retire_failed_publication(
+    config: &ServeConfig,
+    worktrees: &WorktreeManager,
+    sync: &BranchSync,
+) {
+    let Some(pr) = sync.pr.filter(|pr| *pr > 0) else {
+        return;
+    };
+    if sync.task_id.is_some() {
+        return;
+    }
+    let mut args = vec![
+        "pr".to_string(),
+        "close".to_string(),
+        pr.to_string(),
+        "--comment".to_string(),
+        format!(
+            "Branch sync #{} failed and will not be retried; the daemon closed this PR. \
+             See `branch_syncs.last_error` for the cause.",
+            sync.id
+        ),
+    ];
+    if !config.repo.is_empty() {
+        args.push("--repo".to_string());
+        args.push(config.repo.clone());
+    }
+    match run_branch_sync_gh(config, &args, "gh pr close").await {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => log(&format!(
+            "branch sync #{} failed PR #{pr} close failed: {}",
+            sync.id,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => log(&format!(
+            "branch sync #{} failed PR #{pr} close failed: {error}",
+            sync.id
+        )),
+    }
+    match super::remove_branch_sync_branch(config, worktrees, sync).await {
+        Ok(()) => log(&format!(
+            "branch sync #{}: failed PR #{pr} retired and sync branch removed",
+            sync.id
+        )),
+        Err(error) => log(&format!(
+            "branch sync #{} failed PR #{pr} branch removal failed: {error}",
+            sync.id
+        )),
+    }
 }
 
 /// Daemon intake pass: pick the oldest active `conflict` branch-sync row that
@@ -616,6 +674,15 @@ async fn begin_published_checks(
     let merge_sha = required(sync.merge_sha.as_deref(), "merge_sha")?;
     let target = resolve_pr_target(config, pr).await?;
     validate_published_target(&target, merge_sha, &sync.target_branch)?;
+    // A review policy the daemon provably cannot satisfy fails now, before
+    // the CI wait, instead of after a green gate.
+    {
+        let repo = config.repo_dir.clone();
+        let executor = Arc::clone(&config.merge_executor);
+        tokio::task::spawn_blocking(move || executor.branch_sync_approval_preflight(pr, &repo))
+            .await
+            .map_err(|error| format!("branch sync approval preflight join: {error}"))??;
+    }
     let db_path = config.db_path.clone();
     let id = sync.id;
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -814,6 +881,7 @@ async fn reconcile_merge(
             let base = sync.target_branch.clone();
             let repo = config.repo_dir.clone();
             let executor = Arc::clone(&config.merge_executor);
+            let approval_body = sync_approval_body(sync, &merge_sha);
             let context = merge::MergeContext {
                 reviewer_name: "daemon branch sync".to_string(),
                 review_task_id: sync.id,
@@ -821,7 +889,7 @@ async fn reconcile_merge(
                 expected_head_sha: merge_sha,
             };
             let result = tokio::task::spawn_blocking(move || {
-                executor.merge_without_approval(pr, &repo, &context)
+                executor.merge_branch_sync(pr, &repo, &context, &approval_body)
             })
             .await
             .map_err(|error| format!("branch sync merge execution join: {error}"))?;
@@ -838,6 +906,19 @@ async fn reconcile_merge(
             "branch sync PR #{pr} merge state could not be determined during merging reconciliation"
         )),
     }
+}
+
+/// Body of the daemon's formal approval on a review-required sync target.
+/// It is posted only from `merging`, i.e. after the required-jobs gate passed.
+fn sync_approval_body(sync: &BranchSync, merge_sha: &str) -> String {
+    format!(
+        "Daemon approval for branch sync #{id}: {source} → {target} at pinned head {merge_sha}. \
+         Every synced commit was already reviewed on {source}; the required CI gate passed at \
+         this exact head. No reviewer agent was involved (daemon model).",
+        id = sync.id,
+        source = sync.source_branch,
+        target = sync.target_branch,
+    )
 }
 
 async fn complete_verified_merge(
@@ -979,19 +1060,18 @@ async fn run_branch_sync_gh(
     .await
 }
 
-async fn fail(config: &ServeConfig, sync: &BranchSync, error: &str) -> Result<()> {
+/// Fail the row's current phase; `Some` is the row this call made terminal.
+async fn fail(config: &ServeConfig, sync: &BranchSync, error: &str) -> Result<Option<BranchSync>> {
     let db_path = config.db_path.clone();
     let id = sync.id;
     let phase = sync.phase.clone();
     let error = error.to_string();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<Option<BranchSync>> {
         let mut conn = quorum_core::db::open(&db_path)?;
-        let _ = branch_sync::fail(&mut conn, id, &phase, &error, quorum_core::clock::now())?;
-        Ok(())
+        branch_sync::fail(&mut conn, id, &phase, &error, quorum_core::clock::now())
     })
     .await
-    .map_err(|join| QuorumError::Io(format!("branch sync failure settlement join: {join}")))??;
-    Ok(())
+    .map_err(|join| QuorumError::Io(format!("branch sync failure settlement join: {join}")))?
 }
 
 fn required<'a>(value: Option<&'a str>, field: &str) -> std::result::Result<&'a str, String> {
@@ -1228,6 +1308,8 @@ mod tests {
         merge_heads: Mutex<Vec<String>>,
         wait_calls: std::sync::atomic::AtomicUsize,
         wait_delay: Option<Duration>,
+        approval_bodies: Mutex<Vec<String>>,
+        preflight_error: Option<String>,
     }
 
     impl SyncExecutor {
@@ -1248,6 +1330,8 @@ mod tests {
                 merge_heads: Mutex::new(Vec::new()),
                 wait_calls: std::sync::atomic::AtomicUsize::new(0),
                 wait_delay: None,
+                approval_bodies: Mutex::new(Vec::new()),
+                preflight_error: None,
             }
         }
 
@@ -1275,6 +1359,31 @@ mod tests {
                 message: "fake merge".to_string(),
                 failure_kind: (!self.merge_success)
                     .then_some(merge::MergeFailureKind::PolicyBlocked),
+            }
+        }
+
+        fn merge_branch_sync(
+            &self,
+            pr: i64,
+            repo_dir: &Path,
+            context: &merge::MergeContext,
+            approval_body: &str,
+        ) -> merge::MergeResult {
+            self.approval_bodies
+                .lock()
+                .unwrap()
+                .push(approval_body.to_string());
+            self.merge(pr, repo_dir, context)
+        }
+
+        fn branch_sync_approval_preflight(
+            &self,
+            _pr: i64,
+            _repo_dir: &Path,
+        ) -> std::result::Result<(), String> {
+            match &self.preflight_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
             }
         }
 
@@ -1960,7 +2069,20 @@ mod tests {
         {
             let open_heads = open_executor.merge_heads.lock().unwrap();
             assert_eq!(open_heads.as_slice(), &["c".repeat(40)]);
+            // The clean path hands the daemon approval body for exactly the
+            // pinned head: sync id, direction, head, and the passed CI gate.
+            let bodies = open_executor.approval_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1);
+            let body = &bodies[0];
+            assert!(
+                body.contains(&format!("branch sync #{}", open_row.id)),
+                "{body}"
+            );
+            assert!(body.contains("develop → main"), "{body}");
+            assert!(body.contains(&"c".repeat(40)), "{body}");
+            assert!(body.contains("required CI gate passed"), "{body}");
         }
+        assert!(merged_executor.approval_bodies.lock().unwrap().is_empty());
 
         let closed_db = root.path().join("closed.db");
         let closed_row = sync_at_phase(&closed_db, &source_sha, &target_sha, "merging");
@@ -1997,17 +2119,108 @@ mod tests {
         );
     }
 
+    /// Fake `gh` for one sync PR #42. Every argv is appended to
+    /// `<program>.log`. `pr close` marks the PR closed (`<program>.closed`);
+    /// an open-state `pr list` (the drift scan) lists #42 until then, while
+    /// publication's `--state all --head` adoption lookup always sees none.
     #[cfg(unix)]
     fn write_gh(program: &Path, head: &str, state: &str) {
         use std::os::unix::fs::PermissionsExt;
+        let log = program.with_extension("log");
+        let closed = program.with_extension("closed");
         std::fs::write(
             program,
             format!(
-                "#!/bin/sh\ncase \"$1 $2\" in\n  'pr list') echo '[]' ;;\n  'pr create') echo 'https://github.test/owner/repo/pull/42' ;;\n  'pr view') echo '{{\"headRefName\":\"sync/1\",\"headRefOid\":\"{head}\",\"isCrossRepository\":false,\"baseRefName\":\"main\",\"state\":\"{state}\"}}' ;;\n  *) exit 2 ;;\nesac\n"
+                "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$1 $2\" in\n  'pr list') case \" $* \" in\n      *' open '*) if [ -f '{closed}' ]; then echo '[]'; else echo '[{{\"number\":42,\"title\":\"Branch sync\",\"headRefName\":\"sync/1\"}}]'; fi ;;\n      *) echo '[]' ;;\n    esac ;;\n  'pr create') echo 'https://github.test/owner/repo/pull/42' ;;\n  'pr view') echo '{{\"headRefName\":\"sync/1\",\"headRefOid\":\"{head}\",\"isCrossRepository\":false,\"baseRefName\":\"main\",\"state\":\"{state}\"}}' ;;\n  'pr close') touch '{closed}' ;;\n  *) exit 2 ;;\nesac\n",
+                log = log.display(),
+                closed = closed.display(),
             ),
         )
         .unwrap();
         std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn gh_log(program: &Path) -> String {
+        std::fs::read_to_string(program.with_extension("log")).unwrap_or_default()
+    }
+
+    /// Unexpired `unbacked_pr` drift events for PR #42.
+    #[cfg(unix)]
+    fn unbacked_42(db_path: &Path) -> i64 {
+        let conn = quorum_core::db::open(db_path).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE kind='unbacked_pr' AND subject='pr#42'
+             AND expires_at > ?1",
+            [quorum_core::clock::now()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsatisfiable_review_policy_fails_before_ci_and_closes_the_pr() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("quorum.db");
+        let row = sync_at_phase(&db_path, &"a".repeat(40), &"b".repeat(40), "published");
+        let mut executor = SyncExecutor::new(
+            merge::ChecksOutcome::Ready,
+            merge::RequiredJobsOutcome::AllSucceeded,
+            MergeCommitStatus::Open,
+            None,
+            true,
+        );
+        executor.preflight_error = Some("target requires an approving review".into());
+        let executor = Arc::new(executor);
+        let config = config_with_executor(
+            root.path(),
+            db_path.clone(),
+            executor.clone(),
+            vec!["ci".to_string()],
+        );
+        std::fs::create_dir(root.path().join("repo")).unwrap();
+        let gh = root.path().join("fake-gh");
+        write_gh(&gh, &"c".repeat(40), "OPEN");
+
+        reconcile_one(
+            &config,
+            &WorktreeManager::new(),
+            &mut BranchSyncChecks::default(),
+        )
+        .await
+        .unwrap();
+
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let failed = branch_sync::get(&conn, row.id).unwrap().unwrap();
+        assert_eq!(failed.phase, "failed");
+        assert!(!failed.active);
+        assert!(failed
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("requires an approving review"));
+        assert_eq!(
+            executor
+                .wait_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no CI wait was started"
+        );
+        assert_eq!(
+            executor
+                .merge_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let log = gh_log(&gh);
+        assert!(
+            log.lines().any(
+                |line| line.starts_with("pr close 42 --comment Branch sync #")
+                    && line.ends_with("--repo owner/repo")
+            ),
+            "{log}"
+        );
     }
 
     #[cfg(unix)]
@@ -2246,6 +2459,23 @@ mod tests {
         assert_eq!(published.phase, "published");
         assert_eq!(published.pr, Some(42));
         drop(conn);
+        let remote_ref = format!("refs/heads/sync/{}", row.id);
+        let remote_has_sync_branch = || {
+            Command::new("git")
+                .arg("-C")
+                .arg(&bare)
+                .args(["rev-parse", "--verify", "--quiet", &remote_ref])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(remote_has_sync_branch());
+
+        // A live sync's PR is daemon-backed, not unbacked drift.
+        let credentials = crate::github_credentials::FakeCredentialSource::token("t");
+        super::super::run_drift_check_with_program(&db_path, "owner/repo", &credentials, &gh)
+            .unwrap();
+        assert_eq!(unbacked_42(&db_path), 0);
 
         write_gh(&gh, "stale", "OPEN");
         reconcile_one(&config, &manager, &mut checks).await.unwrap();
@@ -2268,5 +2498,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(errors, 1);
+        drop(conn);
+
+        // The failed sync retired its publication: PR closed with the sync
+        // id, `sync/<id>` gone remotely and locally, worktree removed.
+        let log = gh_log(&gh);
+        assert!(
+            log.lines().any(|line| line.starts_with(&format!(
+                "pr close 42 --comment Branch sync #{} failed",
+                row.id
+            ))),
+            "{log}"
+        );
+        assert!(!remote_has_sync_branch(), "remote sync branch removed");
+        assert!(!sync_worktree(&config, &failed).exists());
+        assert!(!Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--verify", "--quiet", &remote_ref])
+            .status()
+            .unwrap()
+            .success());
+
+        // The next drift tick does not report the failed sync's PR.
+        super::super::run_drift_check_with_program(&db_path, "owner/repo", &credentials, &gh)
+            .unwrap();
+        assert_eq!(unbacked_42(&db_path), 0);
+
+        // Negative control: had the PR stayed open, the now-terminal row no
+        // longer backs it and drift would flag it.
+        std::fs::remove_file(gh.with_extension("closed")).unwrap();
+        super::super::run_drift_check_with_program(&db_path, "owner/repo", &credentials, &gh)
+            .unwrap();
+        assert_eq!(unbacked_42(&db_path), 1);
     }
 }

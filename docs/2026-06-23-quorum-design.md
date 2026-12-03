@@ -725,13 +725,25 @@ flag (see Text safety). **Output is JSON by default** (only `status` renders a h
   exponential delay, and exhausting that allowance fails the row loudly with
   `branch_sync_failed`. Restart preserves the attempt and schedule, and reconstructs an
   interrupted in-flight wait without granting another allowance. Green checks cross
-  the durable `checks` → `merging` admission before one daemon-owned `gh pr merge` call, with
-  the prepared merge SHA and target branch revalidated but no formal approval review. After a
+  the durable `checks` → `merging` admission before one daemon-owned `gh pr merge
+  --match-head-commit` call, with the prepared merge SHA and target branch revalidated. No
+  reviewer agent is involved on the clean path. When GitHub's `reviewDecision` (read with the
+  merge credential) is `REVIEW_REQUIRED`, the daemon first posts its own formal approval through
+  the reviews API with `commit_id` bound to the pinned merge SHA; the body names the sync id,
+  source/target, pinned head, and the passed CI gate. A `null` decision (unprotected target) or
+  an existing `APPROVED` decision posts no review. An unreadable decision, a head that moved, or
+  a review requirement the merge identity cannot satisfy (it authored the PR) fails without
+  approving or merging; the last case is also checked when `published` is admitted to `checks`,
+  so it fails before the CI wait. After a
   reported merge, the daemon fetches the target, reads GitHub's immutable `mergeCommit`, and
   proves both pinned source and target tips are ancestors before `done` and
   `branch_sync_merged`. Any missing metadata or ancestry failure is loud `failed`, never
   silently done. Restart reconciliation of `merging` reads PR state: merged verifies ancestry,
-  open receives one pinned-head retry, and closed/unknown fails with evidence. `pinned` may end
+  open receives one pinned-head retry, and closed/unknown fails with evidence. When a clean-path
+  row that owns a PR fails, the daemon then closes that PR with a sync-id comment and removes the
+  `sync/<id>` branch, locally and on `origin`, plus its worktree. This step is best-effort and
+  idempotent, and its failures are logged. Drift scans treat PRs of active sync rows as
+  daemon-backed, so only an orphaned PR is reported. `pinned` may end
   `noop` or become `conflict`; `failed` and `cancelled` may end any active phase. Phase changes
   are guarded compare-and-set updates and reject backward, skipped, and same-phase writes, so
   stale or restarted executors cannot overwrite or reorder durable progress. Every terminal
