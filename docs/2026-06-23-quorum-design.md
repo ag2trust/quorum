@@ -717,6 +717,18 @@ flag (see Text safety). **Output is JSON by default** (only `status` renders a h
   statement, releasing the pair for a later request. Published/check/merge reconciliation yields
   to newly requested, pinned, or prepared rows so an older sync cannot starve fresh clean-path
   work.
+- Merge commit identity: the pinned sync merge and the remediation/continuation base merge
+  carry one explicit author/committer identity, passed to git through
+  `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, never ambient git config. `serve` resolves it once at
+  startup: `--commit-identity-name`/`--commit-identity-email` (both required), then the
+  restart-only `[commit_identity] name/email` serve config table (both required), then the
+  host's global git identity (`git config --global user.name`/`user.email`). Empty, whitespace-
+  padded, control-character, or angle-bracket values, and an email that is not one
+  `local@domain` token, are refused. An unresolvable or invalid identity is a usage error:
+  `serve` exits 2 before the banner or any daemon work, naming `[commit_identity]`, so a sync
+  never fails mid-merge for want of an identity. The banner logs the identity and its source.
+  Every production `WorktreeManager` comes from `ServeConfig::worktree_manager`, which applies
+  the resolved identity.
 - The daemon executes the clean path internally; no task is created merely to merge, publish,
   wait for checks, or complete a no-op. A conflict preserves the daemon-owned worktree's
   `MERGE_HEAD` and unmerged index, stays active for the later judgment task, and is never pushed.
