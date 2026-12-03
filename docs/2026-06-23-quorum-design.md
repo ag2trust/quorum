@@ -734,7 +734,11 @@ flag (see Text safety). **Output is JSON by default** (only `status` renders a h
   an existing `APPROVED` decision posts no review. An unreadable decision, a head that moved, or
   a review requirement the merge identity cannot satisfy (it authored the PR) fails without
   approving or merging; the last case is also checked when `published` is admitted to `checks`,
-  so it fails before the CI wait. After a
+  so it fails before the CI wait. A merge GitHub refuses as policy-pending ("base branch policy
+  prohibits the merge" while the approval or checks propagate) is retried in the same pass at
+  most `MAX_POLICY_RETRIES` (3) times, each after a pause of the checks poll interval capped at
+  10s. Every retry re-validates the pinned head and base and posts no second approval once the
+  decision reads `APPROVED`. Any other refusal, or exhausting the retries, fails the row. After a
   reported merge, the daemon fetches the target, reads GitHub's immutable `mergeCommit`, and
   proves both pinned source and target tips are ancestors before `done` and
   `branch_sync_merged`. Any missing metadata or ancestry failure is loud `failed`, never

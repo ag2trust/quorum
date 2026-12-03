@@ -26,6 +26,8 @@ const MAX_BRANCH_SYNC_CHECK_ATTEMPTS: i64 = merge::MAX_POLICY_RETRIES as i64 + 1
 /// lifecycle work even when an owner configures many independent sync pairs.
 const MAX_BRANCH_SYNC_CHECK_WAITS: usize = 2;
 const CHECK_RETRY_LIMIT_ERROR: &str = "branch sync CI wait retry limit exceeded";
+/// Upper bound on one pause between policy-pending sync merge attempts.
+const MAX_MERGE_POLICY_RETRY_DELAY_SECS: u64 = 10;
 
 /// Retained branch-sync CI work. At most [`MAX_BRANCH_SYNC_CHECK_WAITS`] full
 /// waits exist in this map; retry count and cadence are durable row fields.
@@ -881,23 +883,60 @@ async fn reconcile_merge(
             let base = sync.target_branch.clone();
             let repo = config.repo_dir.clone();
             let executor = Arc::clone(&config.merge_executor);
-            let approval_body = sync_approval_body(sync, &merge_sha);
-            let context = merge::MergeContext {
+            let approval_body = Arc::new(sync_approval_body(sync, &merge_sha));
+            let context = Arc::new(merge::MergeContext {
                 reviewer_name: "daemon branch sync".to_string(),
                 review_task_id: sync.id,
                 expected_base_branch: base,
                 expected_head_sha: merge_sha,
-            };
-            let result = tokio::task::spawn_blocking(move || {
-                executor.merge_branch_sync(pr, &repo, &context, &approval_body)
-            })
-            .await
-            .map_err(|error| format!("branch sync merge execution join: {error}"))?;
-            if !result.success {
-                return Err(format!(
-                    "branch sync merge PR #{pr} failed: {}",
+            });
+            // GitHub can refuse the merge as policy-pending ("base branch
+            // policy prohibits the merge") while a just-posted approval or
+            // the green checks are still propagating. Retry that one kind a
+            // bounded number of times. Every attempt is a full
+            // `merge_branch_sync`, which re-validates the pinned head and base
+            // before any write and skips re-approval once GitHub reports the
+            // decision as APPROVED. Any other failure is terminal at once.
+            let mut policy_retry = 0;
+            loop {
+                let result = {
+                    let repo = repo.clone();
+                    let executor = Arc::clone(&executor);
+                    let context = Arc::clone(&context);
+                    let approval_body = Arc::clone(&approval_body);
+                    tokio::task::spawn_blocking(move || {
+                        executor.merge_branch_sync(pr, &repo, &context, &approval_body)
+                    })
+                    .await
+                    .map_err(|error| format!("branch sync merge execution join: {error}"))?
+                };
+                if result.success {
+                    break;
+                }
+                if result.failure_kind != Some(merge::MergeFailureKind::PolicyPending) {
+                    return Err(format!(
+                        "branch sync merge PR #{pr} failed: {}",
+                        result.message
+                    ));
+                }
+                if policy_retry >= merge::MAX_POLICY_RETRIES {
+                    return Err(format!(
+                        "branch sync merge PR #{pr} failed: still policy-pending after {} \
+                         attempts: {}",
+                        policy_retry + 1,
+                        result.message
+                    ));
+                }
+                policy_retry += 1;
+                let delay = merge_policy_retry_delay_secs(config);
+                log(&format!(
+                    "branch sync #{} PR #{pr} merge policy-pending (retry {policy_retry}/{}) \
+                     in {delay}s: {}",
+                    sync.id,
+                    merge::MAX_POLICY_RETRIES,
                     result.message
                 ));
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
             }
             complete_verified_merge(config, worktrees, sync, pr).await
         }
@@ -906,6 +945,16 @@ async fn reconcile_merge(
             "branch sync PR #{pr} merge state could not be determined during merging reconciliation"
         )),
     }
+}
+
+/// Pause before re-attempting a policy-pending sync merge. It follows the
+/// checks poll cadence, capped so the bounded retries (at most
+/// [`merge::MAX_POLICY_RETRIES`]) stall one reconciliation pass for no more
+/// than `MAX_POLICY_RETRIES * MAX_MERGE_POLICY_RETRY_DELAY_SECS` seconds.
+fn merge_policy_retry_delay_secs(config: &ServeConfig) -> u64 {
+    config
+        .merge_checks_poll_secs
+        .min(MAX_MERGE_POLICY_RETRY_DELAY_SECS)
 }
 
 /// Body of the daemon's formal approval on a review-required sync target.
@@ -1311,6 +1360,8 @@ mod tests {
         wait_delay: Option<Duration>,
         approval_bodies: Mutex<Vec<String>>,
         preflight_error: Option<String>,
+        /// The next this-many merge calls are refused as policy-pending.
+        policy_pending_failures: Mutex<usize>,
     }
 
     impl SyncExecutor {
@@ -1333,6 +1384,7 @@ mod tests {
                 wait_delay: None,
                 approval_bodies: Mutex::new(Vec::new()),
                 preflight_error: None,
+                policy_pending_failures: Mutex::new(0),
             }
         }
 
@@ -1355,6 +1407,19 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(context.expected_head_sha.clone());
+            let refused = {
+                let mut left = self.policy_pending_failures.lock().unwrap();
+                let refused = *left > 0;
+                *left = left.saturating_sub(1);
+                refused
+            };
+            if refused {
+                return merge::MergeResult {
+                    success: false,
+                    message: "the base branch policy prohibits the merge".to_string(),
+                    failure_kind: Some(merge::MergeFailureKind::PolicyPending),
+                };
+            }
             merge::MergeResult {
                 success: self.merge_success,
                 message: "fake merge".to_string(),
@@ -2118,6 +2183,122 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    }
+
+    /// GitHub can refuse a clean sync merge as policy-pending while the
+    /// daemon approval or green checks propagate. The merge is retried with
+    /// the same pinned head and approval body until it lands, up to
+    /// `MAX_POLICY_RETRIES` retries; exhausting them fails the row loudly.
+    /// A non-policy-pending refusal is never retried (see
+    /// `merging_restart_reconciles_merged_open_and_closed_pr_states`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn policy_pending_sync_merge_retries_a_bounded_number_of_times() {
+        let root = tempfile::tempdir().unwrap();
+        let (_repo, source_sha, target_sha) = init_merge_reconciliation_repo(root.path(), false);
+        let pinned = "c".repeat(40);
+
+        let ok_db = root.path().join("retry-ok.db");
+        let ok_row = sync_at_phase(&ok_db, &source_sha, &target_sha, "merging");
+        let ok_executor = SyncExecutor::new(
+            merge::ChecksOutcome::Ready,
+            merge::RequiredJobsOutcome::AllSucceeded,
+            MergeCommitStatus::Open,
+            Some(target_sha.clone()),
+            true,
+        );
+        *ok_executor.policy_pending_failures.lock().unwrap() = 2;
+        let ok_executor = Arc::new(ok_executor);
+        let mut ok_config = config_with_executor(
+            root.path(),
+            ok_db.clone(),
+            ok_executor.clone(),
+            vec!["ci".to_string()],
+        );
+        ok_config.merge_checks_poll_secs = 0;
+        reconcile_one(
+            &ok_config,
+            &WorktreeManager::new(),
+            &mut BranchSyncChecks::default(),
+        )
+        .await
+        .unwrap();
+        let conn = quorum_core::db::open(&ok_db).unwrap();
+        let done = branch_sync::get(&conn, ok_row.id).unwrap().unwrap();
+        assert_eq!(done.phase, "done", "{:?}", done.last_error);
+        let merged_event: (String, String) = conn
+            .query_row(
+                "SELECT kind, body FROM events WHERE subject=?1 ORDER BY seq DESC LIMIT 1",
+                [format!("branch_sync#{}", ok_row.id)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(merged_event.0, "branch_sync_merged");
+        assert!(merged_event.1.contains(&target_sha));
+        assert_eq!(
+            ok_executor
+                .merge_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        assert_eq!(
+            ok_executor.merge_heads.lock().unwrap().as_slice(),
+            &[pinned.clone(), pinned.clone(), pinned.clone()]
+        );
+        {
+            let bodies = ok_executor.approval_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 3);
+            assert!(bodies.iter().all(|body| body == &bodies[0]));
+        }
+
+        let spent_db = root.path().join("retry-spent.db");
+        let spent_row = sync_at_phase(&spent_db, &source_sha, &target_sha, "merging");
+        let spent_executor = SyncExecutor::new(
+            merge::ChecksOutcome::Ready,
+            merge::RequiredJobsOutcome::AllSucceeded,
+            MergeCommitStatus::Open,
+            Some(target_sha.clone()),
+            true,
+        );
+        *spent_executor.policy_pending_failures.lock().unwrap() = usize::MAX;
+        let spent_executor = Arc::new(spent_executor);
+        let mut spent_config = config_with_executor(
+            root.path(),
+            spent_db.clone(),
+            spent_executor.clone(),
+            vec!["ci".to_string()],
+        );
+        spent_config.merge_checks_poll_secs = 0;
+        reconcile_one(
+            &spent_config,
+            &WorktreeManager::new(),
+            &mut BranchSyncChecks::default(),
+        )
+        .await
+        .unwrap();
+        let conn = quorum_core::db::open(&spent_db).unwrap();
+        let failed = branch_sync::get(&conn, spent_row.id).unwrap().unwrap();
+        assert_eq!(failed.phase, "failed");
+        assert!(!failed.active);
+        let error = failed.last_error.as_deref().unwrap();
+        let attempts = merge::MAX_POLICY_RETRIES as usize + 1;
+        assert!(
+            error.contains(&format!("still policy-pending after {attempts} attempts")),
+            "{error}"
+        );
+        assert!(error.contains("policy prohibits the merge"), "{error}");
+        assert_eq!(
+            spent_executor
+                .merge_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            attempts
+        );
+        assert!(spent_executor
+            .merge_heads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|head| head == &pinned));
     }
 
     /// Fake `gh` for one sync PR #42. Every argv is appended to
