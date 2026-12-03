@@ -155,19 +155,23 @@ impl ProtocolOperation {
                 "Read the pull request bound to this managed run. owner, repo, and pullNumber \
                  must name exactly that pull request. Methods: get (details), get_diff (the \
                  diff in bounded pages), get_files, get_review_comments, get_reviews, and \
-                 get_comments (general comments), each paged by page/perPage. Results are \
+                 get_comments (general comments), and get_check_runs (CI checks on the PR's \
+                 current head, with the job_id of each GitHub Actions job), each paged by \
+                 page/perPage; get_job_logs (jobId required) returns a bounded failure \
+                 excerpt of one failed Actions job on the current head. Results are \
                  size-bounded: truncated=true marks clipped text or omitted items, and \
                  has_next_page asks for the next page. The daemon performs the read; a call \
                  still running after a short wait returns its operationId for \
                  github_operation_read.",
                 github_schema(
                     json!({
-                        "method": {"type":"string","enum":["get","get_diff","get_files","get_review_comments","get_reviews","get_comments"]},
+                        "method": {"type":"string","enum":["get","get_diff","get_files","get_review_comments","get_reviews","get_comments","get_check_runs","get_job_logs"]},
                         "owner": bounded_string(1, 100),
                         "repo": bounded_string(1, 100),
                         "pullNumber": positive_integer(),
                         "page": {"type":"integer","minimum":1,"maximum":100},
-                        "perPage": {"type":"integer","minimum":1,"maximum":100}
+                        "perPage": {"type":"integer","minimum":1,"maximum":100},
+                        "jobId": positive_integer()
                     }),
                     &["method", "owner", "repo", "pullNumber"],
                 ),

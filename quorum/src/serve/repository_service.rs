@@ -108,6 +108,18 @@ const MAX_THREAD_HUNK_BYTES: usize = 4 * 1000;
 const PENDING_REVIEW_FILTER: &str = r#".[] | select(.state == "PENDING")"#;
 /// Fixed `--jq` filter that streams every item of every page.
 const EACH_ITEM_FILTER: &str = ".[]";
+/// Fixed `gh pr view` fields for the head-bound check rollup.
+const CHECK_ROLLUP_FIELDS: &str = "headRefOid,statusCheckRollup";
+/// Check-rollup entries one listing may hold before it fails closed.
+pub const MAX_LISTED_CHECKS: usize = 1000;
+/// Lines and serialized bytes of one `get_job_logs` excerpt. The excerpt is
+/// the pre-review CI gate's failure digest, which is already bounded by
+/// [`quorum_core::ci_digest::DIGEST_MAX_BYTES`]; these caps hold the
+/// response bound independently of that module.
+pub const MAX_JOB_LOG_EXCERPT_LINES: usize = 80;
+pub const MAX_JOB_LOG_EXCERPT_BYTES: usize = 8 * 1024;
+/// Rollup conclusions that mark a failed job whose log `get_job_logs` reads.
+const FAILED_CHECK_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "STARTUP_FAILURE"];
 
 /// The daemon-configured repository an operation targets. Built only by
 /// daemon code from repository config; never decoded from agent input.
@@ -199,6 +211,12 @@ pub enum RepositoryRequest {
     GetReviews { page: u32, per_page: u32 },
     /// `pull_request_read method=get_comments` (general PR comments).
     GetComments { page: u32, per_page: u32 },
+    /// `pull_request_read method=get_check_runs`: one page of the check
+    /// rollup on the target PR's current head.
+    GetCheckRuns { page: u32, per_page: u32 },
+    /// `pull_request_read method=get_job_logs`: the bounded failure excerpt
+    /// of one failed GitHub Actions job on the target PR's current head.
+    GetJobLogs { job_id: u64 },
     /// `add_issue_comment`: one general Markdown comment on the target PR.
     /// The executor appends the operation's hidden marker before the call.
     AddIssueComment { body: String },
@@ -258,6 +276,10 @@ pub enum RepositoryRequest {
     /// hidden operation marker.
     #[serde(skip_deserializing)]
     ListReviewComments { review_id: u64 },
+    /// Daemon-only: the whole check rollup of the target PR's current head,
+    /// which `get_job_logs` consults to prove the job failed on that head.
+    #[serde(skip_deserializing)]
+    ReadCheckRollup {},
 }
 
 /// Diff side of an inline comment anchor.
@@ -316,7 +338,9 @@ impl RepositoryRequest {
             Self::GetFiles { page, per_page }
             | Self::GetReviewComments { page, per_page }
             | Self::GetReviews { page, per_page }
-            | Self::GetComments { page, per_page } => page_ok(*page) && per_page_ok(*per_page),
+            | Self::GetComments { page, per_page }
+            | Self::GetCheckRuns { page, per_page } => page_ok(*page) && per_page_ok(*per_page),
+            Self::GetJobLogs { job_id } => *job_id >= 1,
             Self::AddIssueComment { body } => body_ok(body),
             Self::CreatePendingReview { commit_id, body } => {
                 is_object_id(commit_id) && body_ok(body)
@@ -347,7 +371,9 @@ impl RepositoryRequest {
             Self::SubmitPendingReview { review_id, body } => *review_id >= 1 && body_ok(body),
             Self::ReplyToReviewComment { comment_id, body } => *comment_id >= 1 && body_ok(body),
             Self::ResolveReviewThread { thread_node_id } => is_node_id(thread_node_id),
-            Self::ListPendingReviews {} | Self::ListReviewThreads {} => true,
+            Self::ListPendingReviews {} | Self::ListReviewThreads {} | Self::ReadCheckRollup {} => {
+                true
+            }
             Self::ListCommentReplies { comment_id } => *comment_id >= 1,
             Self::GetReview { review_id }
             | Self::DeletePendingReview { review_id }
@@ -380,6 +406,9 @@ impl RepositoryRequest {
             | Self::GetReviewComments { .. }
             | Self::GetReviews { .. }
             | Self::GetComments { .. }
+            | Self::GetCheckRuns { .. }
+            | Self::GetJobLogs { .. }
+            | Self::ReadCheckRollup {}
             | Self::ListPendingReviews {}
             | Self::GetReview { .. }
             | Self::ListReviewComments { .. } => OperationEffect::Read,
@@ -459,6 +488,29 @@ pub enum RepositoryResponse {
     ThreadResolved {
         thread_node_id: String,
     },
+    /// The check rollup of the target PR's current head.
+    CheckRollup(CheckRollup),
+}
+
+/// The check rollup GitHub reports for the target PR's current head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRollup {
+    pub head_sha: String,
+    pub checks: Vec<CheckRunRecord>,
+}
+
+/// One rollup entry: a check run, or a commit status (no `status`, its
+/// state as `conclusion`). `run_id`/`job_id` are parsed from an Actions
+/// job `details_url` and absent for any other check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRunRecord {
+    pub name: String,
+    pub workflow: Option<String>,
+    pub status: Option<String>,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+    pub run_id: Option<u64>,
+    pub job_id: Option<u64>,
 }
 
 /// One validated review thread of the target PR. `comment_ids` lists the
@@ -755,6 +807,9 @@ impl GhRepositoryService {
         pr: PullRequestNumber,
         request: &RepositoryRequest,
     ) -> Result<RepositoryResponse, RepositoryError> {
+        if let RepositoryRequest::GetJobLogs { job_id } = request {
+            return self.job_logs(target, pr, *job_id).await;
+        }
         let threads = match request {
             RepositoryRequest::GetReviewComments { .. } => {
                 match self
@@ -839,6 +894,94 @@ impl GhRepositoryService {
     }
 }
 
+impl GhRepositoryService {
+    /// `get_job_logs`: prove `job_id` is a failed Actions job in the target
+    /// PR's current-head check rollup, then stream its log through the
+    /// pre-review CI gate's bounded digest. The log is never buffered whole.
+    async fn job_logs(
+        &self,
+        target: &RepositoryTarget,
+        pr: PullRequestNumber,
+        job_id: u64,
+    ) -> Result<RepositoryResponse, RepositoryError> {
+        let rollup = match self
+            .run_with(target, pr, &RepositoryRequest::ReadCheckRollup {}, &[])
+            .await?
+        {
+            RepositoryResponse::CheckRollup(rollup) => rollup,
+            _ => {
+                return Err(RepositoryError::new(
+                    RepositoryErrorKind::InvalidResponse,
+                    "check rollup returned another response",
+                ))
+            }
+        };
+        let check = failed_job_check(&rollup, job_id)
+            .map_err(|reason| RepositoryError::new(RepositoryErrorKind::PermanentFailure, reason))?
+            .clone();
+        let token = publication_github_token(&self.credentials, "repository service")
+            .await
+            .map_err(|error| {
+                RepositoryError::new(RepositoryErrorKind::CredentialUnavailable, &error)
+            })?;
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.leading_args)
+            .args(gh_args(
+                target,
+                pr,
+                &RepositoryRequest::GetJobLogs { job_id },
+            ))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(target.repo_dir());
+        token.apply_to_command(&mut command);
+        let secret = token.expose_secret().to_string();
+        let timeout = self.timeout;
+        let run = tokio::task::spawn_blocking(move || {
+            super::merge::run_gh_bounded(
+                command,
+                std::time::Instant::now() + timeout,
+                timeout,
+                |stdout| quorum_core::ci_digest::digest_job_log(std::io::BufReader::new(stdout)),
+            )
+        })
+        .await
+        .map_err(|error| {
+            RepositoryError::new(
+                RepositoryErrorKind::TransientFailure,
+                &format!("job log fetch join: {error}"),
+            )
+        })?
+        .map_err(|error| {
+            use super::merge::CiDigestFetchError as E;
+            let kind = match error {
+                E::SpawnFailed => RepositoryErrorKind::SpawnFailed,
+                E::TimedOut { .. } => RepositoryErrorKind::TimedOut,
+                _ => RepositoryErrorKind::TransientFailure,
+            };
+            RepositoryError::new(kind, &format!("job log fetch: {error}"))
+        })?;
+        if !run.status.success() {
+            let stderr = String::from_utf8_lossy(&run.stderr_head).replace(&secret, "<redacted>");
+            return Err(RepositoryError::new(classify_gh_failure(&stderr), &stderr));
+        }
+        let digest = run.stdout.map_err(|error| {
+            RepositoryError::new(
+                RepositoryErrorKind::TransientFailure,
+                &format!("job log read: {error}"),
+            )
+        })?;
+        let run_id = check.run_id.unwrap_or_default();
+        let rendered = quorum_core::ci_digest::render_digest(&digest, &check.name, run_id, job_id);
+        Ok(RepositoryResponse::PullRequestRead(job_log_result(
+            &rollup.head_sha,
+            &check,
+            &rendered,
+        )))
+    }
+}
+
 impl RepositoryService for GhRepositoryService {
     fn execute<'a>(
         &'a self,
@@ -913,6 +1056,24 @@ fn gh_args(
         RepositoryRequest::GetComments { page, per_page } => {
             paged(&format!("issues/{n}/comments"), page, per_page)
         }
+        // The rollup is GitHub's view of the PR's current head; the page is
+        // cut by the daemon from the bounded response.
+        RepositoryRequest::GetCheckRuns { .. } | RepositoryRequest::ReadCheckRollup {} => {
+            let mut args = vec![
+                "pr".to_string(),
+                "view".to_string(),
+                n.to_string(),
+                "--json".to_string(),
+                CHECK_ROLLUP_FIELDS.to_string(),
+            ];
+            if let Some(slug) = target.gh_repo() {
+                args.push("--repo".to_string());
+                args.push(slug.to_string());
+            }
+            args
+        }
+        // Run only after the job is proven a failed check on the PR head.
+        RepositoryRequest::GetJobLogs { job_id } => api(format!("actions/jobs/{job_id}/logs")),
         RepositoryRequest::AddIssueComment { .. } => {
             post(format!("repos/{repo}/issues/{n}/comments"))
         }
@@ -1197,6 +1358,29 @@ fn parse_response_with_threads(
             parse_list::<GhIssueComment>(stdout)
                 .map(|v| v.into_iter().map(issue_comment_item).collect()),
         ),
+        RepositoryRequest::GetCheckRuns { page, per_page } => {
+            let rollup = parse_check_rollup(stdout)?;
+            let start = (*page as usize - 1).saturating_mul(*per_page as usize);
+            let items = rollup
+                .checks
+                .iter()
+                .skip(start)
+                .take(*per_page as usize)
+                .map(check_run_item)
+                .collect();
+            let mut result = fit_page("get_check_runs", *page, *per_page, items);
+            result["head_sha"] = json!(rollup.head_sha);
+            result["total_count"] = json!(rollup.checks.len());
+            result["has_next_page"] = json!(rollup.checks.len() > start + *per_page as usize);
+            Ok(RepositoryResponse::PullRequestRead(result))
+        }
+        RepositoryRequest::ReadCheckRollup {} => {
+            parse_check_rollup(stdout).map(RepositoryResponse::CheckRollup)
+        }
+        // Executed by `GhRepositoryService::job_logs`, which streams the log.
+        RepositoryRequest::GetJobLogs { .. } => {
+            Err("job logs are streamed, never parsed as one response".to_string())
+        }
         RepositoryRequest::AddIssueComment { .. } => {
             let created: GhIssueComment = serde_json::from_slice(stdout)
                 .map_err(|error| format!("gh api comment JSON: {error}"))?;
@@ -1866,6 +2050,126 @@ fn issue_comment_item(comment: GhIssueComment) -> Item {
         "html_url": clip(Some(&comment.html_url), short, &mut clipped),
     });
     (value, clipped)
+}
+
+/// Parse a `gh pr view --json headRefOid,statusCheckRollup` answer. Check
+/// runs carry `name`/`status`/`conclusion`/`detailsUrl`; commit statuses
+/// carry `context`/`state`/`targetUrl`.
+fn parse_check_rollup(stdout: &[u8]) -> Result<CheckRollup, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GhRollup {
+        head_ref_oid: String,
+        status_check_rollup: Option<Vec<GhCheck>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GhCheck {
+        name: Option<String>,
+        context: Option<String>,
+        workflow_name: Option<String>,
+        status: Option<String>,
+        conclusion: Option<String>,
+        state: Option<String>,
+        details_url: Option<String>,
+        target_url: Option<String>,
+    }
+    let rollup: GhRollup =
+        serde_json::from_slice(stdout).map_err(|error| format!("gh pr view JSON: {error}"))?;
+    if !is_object_id(&rollup.head_ref_oid) {
+        return Err("gh pr view returned an invalid head SHA".to_string());
+    }
+    let entries = rollup.status_check_rollup.unwrap_or_default();
+    if entries.len() > MAX_LISTED_CHECKS {
+        return Err("gh pr view listed too many checks".to_string());
+    }
+    let nonblank = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    let checks = entries
+        .into_iter()
+        .map(|check| {
+            let details_url = nonblank(check.details_url).or(nonblank(check.target_url));
+            let ids = details_url
+                .as_deref()
+                .and_then(super::merge::parse_actions_job_url);
+            CheckRunRecord {
+                name: nonblank(check.name)
+                    .or(nonblank(check.context))
+                    .unwrap_or_default(),
+                workflow: nonblank(check.workflow_name),
+                status: nonblank(check.status),
+                conclusion: nonblank(check.conclusion).or(nonblank(check.state)),
+                details_url,
+                run_id: ids.map(|(run, _)| run),
+                job_id: ids.map(|(_, job)| job),
+            }
+        })
+        .collect();
+    Ok(CheckRollup {
+        head_sha: rollup.head_ref_oid,
+        checks,
+    })
+}
+
+fn check_run_item(check: &CheckRunRecord) -> Item {
+    let mut clipped = false;
+    let short = MAX_SHORT_FIELD_BYTES;
+    let value = json!({
+        "name": clip(Some(&check.name), short, &mut clipped),
+        "workflow": clip(check.workflow.as_deref(), short, &mut clipped),
+        "status": clip(check.status.as_deref(), short, &mut clipped),
+        "conclusion": clip(check.conclusion.as_deref(), short, &mut clipped),
+        "details_url": clip(check.details_url.as_deref(), short, &mut clipped),
+        "run_id": check.run_id,
+        "job_id": check.job_id,
+    });
+    (value, clipped)
+}
+
+/// The rollup entry for Actions job `job_id`, which must have failed on the
+/// rollup's head. Anything else is refused before any log is fetched.
+fn failed_job_check(rollup: &CheckRollup, job_id: u64) -> Result<&CheckRunRecord, &'static str> {
+    let check = rollup
+        .checks
+        .iter()
+        .find(|check| check.job_id == Some(job_id))
+        .ok_or("jobId is not a GitHub Actions job on the pull request's current head")?;
+    match check.conclusion.as_deref() {
+        Some(conclusion) if FAILED_CHECK_CONCLUSIONS.contains(&conclusion) => Ok(check),
+        _ => Err("jobId names a job on the pull request's current head that has not failed"),
+    }
+}
+
+/// The leading lines of `text` within [`MAX_JOB_LOG_EXCERPT_LINES`] lines
+/// and [`MAX_JOB_LOG_EXCERPT_BYTES`] serialized bytes, and whether it was cut.
+fn job_log_excerpt(text: &str) -> (&str, bool) {
+    let mut end = 0;
+    for (count, line) in text.split_inclusive('\n').enumerate() {
+        if count == MAX_JOB_LOG_EXCERPT_LINES {
+            break;
+        }
+        end += line.len();
+    }
+    let kept = escaped_prefix(&text[..end], MAX_JOB_LOG_EXCERPT_BYTES);
+    (kept, kept.len() < text.len())
+}
+
+fn job_log_result(head_sha: &str, check: &CheckRunRecord, digest: &str) -> Value {
+    let (excerpt, cut) = job_log_excerpt(digest);
+    let mut clipped = cut;
+    let short = MAX_SHORT_FIELD_BYTES;
+    json!({
+        "method": "get_job_logs",
+        "head_sha": head_sha,
+        "job_id": check.job_id,
+        "run_id": check.run_id,
+        "name": clip(Some(&check.name), short, &mut clipped),
+        "workflow": clip(check.workflow.as_deref(), short, &mut clipped),
+        "conclusion": clip(check.conclusion.as_deref(), short, &mut clipped),
+        "details_url": clip(check.details_url.as_deref(), short, &mut clipped),
+        "excerpt": excerpt,
+        "excerpt_lines": excerpt.lines().count(),
+        "truncated": clipped,
+    })
 }
 
 /// Fit one GitHub page into [`READ_RESULT_BUDGET_BYTES`]. Items are kept in
@@ -2701,6 +3005,17 @@ mod tests {
                 },
             ),
             (
+                r#"{"kind":"get_check_runs","page":2,"per_page":100}"#,
+                RepositoryRequest::GetCheckRuns {
+                    page: 2,
+                    per_page: 100,
+                },
+            ),
+            (
+                r#"{"kind":"get_job_logs","job_id":42}"#,
+                RepositoryRequest::GetJobLogs { job_id: 42 },
+            ),
+            (
                 r#"{"kind":"add_issue_comment","body":"hi"}"#,
                 RepositoryRequest::AddIssueComment { body: "hi".into() },
             ),
@@ -2724,6 +3039,14 @@ mod tests {
             r#"{"kind":"add_issue_comment","body":"  "}"#,
             r#"{"kind":"add_issue_comment","body":"x","issue_number":3}"#,
             r#"{"kind":"get_check_runs"}"#,
+            r#"{"kind":"get_check_runs","page":1,"per_page":101}"#,
+            r#"{"kind":"get_check_runs","page":101,"per_page":1}"#,
+            r#"{"kind":"get_check_runs","page":0,"per_page":1}"#,
+            r#"{"kind":"get_job_logs","job_id":0}"#,
+            r#"{"kind":"get_job_logs"}"#,
+            r#"{"kind":"get_job_logs","job_id":1,"run_id":2}"#,
+            r#"{"kind":"get_job_logs","job_id":1,"head_sha":"abc"}"#,
+            r#"{"kind":"read_check_rollup"}"#,
             oversize.as_str(),
         ] {
             assert!(
@@ -2735,10 +3058,17 @@ mod tests {
             RepositoryRequest::AddIssueComment { body: "x".into() }.effect(),
             OperationEffect::Write
         );
-        assert_eq!(
-            RepositoryRequest::GetDiff { page: 1 }.effect(),
-            OperationEffect::Read
-        );
+        for read in [
+            RepositoryRequest::GetDiff { page: 1 },
+            RepositoryRequest::GetCheckRuns {
+                page: 1,
+                per_page: 1,
+            },
+            RepositoryRequest::GetJobLogs { job_id: 1 },
+            RepositoryRequest::ReadCheckRollup {},
+        ] {
+            assert_eq!(read.effect(), OperationEffect::Read);
+        }
     }
 
     #[test]
@@ -3843,5 +4173,275 @@ mod tests {
         assert_eq!(items[1]["thread_id"], Value::Null);
         assert_eq!(items[1]["resolved"], Value::Null);
         assert_eq!(items[1]["outdated"], true);
+    }
+    fn rollup_json(head: &str, checks: &[Value]) -> String {
+        json!({"headRefOid": head, "statusCheckRollup": checks}).to_string()
+    }
+
+    fn actions_check(name: &str, conclusion: &str, job: u64) -> Value {
+        json!({"__typename": "CheckRun", "name": name, "workflowName": "CI",
+               "status": "COMPLETED", "conclusion": conclusion,
+               "detailsUrl": format!("https://github.com/acme/widgets/actions/runs/7/job/{job}")})
+    }
+
+    #[test]
+    fn check_run_argv_is_head_bound_and_job_logs_names_only_the_job() {
+        let dir = PathBuf::from("/tmp");
+        let slug = RepositoryTarget::new(dir.clone(), Some("acme/widgets")).unwrap();
+        let bare = RepositoryTarget::new(dir, None).unwrap();
+        let checks = RepositoryRequest::GetCheckRuns {
+            page: 1,
+            per_page: 30,
+        };
+        assert_eq!(
+            gh_args(&slug, pr(9), &checks),
+            [
+                "pr",
+                "view",
+                "9",
+                "--json",
+                "headRefOid,statusCheckRollup",
+                "--repo",
+                "acme/widgets"
+            ]
+        );
+        assert_eq!(
+            gh_args(&bare, pr(9), &RepositoryRequest::ReadCheckRollup {}),
+            ["pr", "view", "9", "--json", "headRefOid,statusCheckRollup"]
+        );
+        assert_eq!(
+            gh_args(&slug, pr(9), &RepositoryRequest::GetJobLogs { job_id: 42 }),
+            ["api", "repos/acme/widgets/actions/jobs/42/logs"]
+        );
+        assert_eq!(gh_input(&checks), None);
+    }
+
+    #[test]
+    fn check_runs_page_within_item_and_byte_caps() {
+        let checks: Vec<Value> = (1..=250)
+            .map(|i| actions_check(&format!("job-{i}"), "SUCCESS", i))
+            .collect();
+        let listing = rollup_json(SHA, &checks);
+        let page = |page: u32, per_page: u32, stdout: &str| {
+            let RepositoryResponse::PullRequestRead(value) = parse_response(
+                pr(9),
+                &RepositoryRequest::GetCheckRuns { page, per_page },
+                stdout.as_bytes(),
+            )
+            .unwrap() else {
+                panic!("not a read result")
+            };
+            value
+        };
+        let first = page(1, 100, &listing);
+        assert_eq!(first["method"], "get_check_runs");
+        assert_eq!(first["head_sha"], SHA);
+        assert_eq!(first["total_count"], 250);
+        assert_eq!(first["items"].as_array().unwrap().len(), 100);
+        assert_eq!(first["has_next_page"], true);
+        assert_eq!(first["truncated"], false);
+        let item = &first["items"][0];
+        assert_eq!(item["name"], "job-1");
+        assert_eq!(item["workflow"], "CI");
+        assert_eq!(item["status"], "COMPLETED");
+        assert_eq!(item["conclusion"], "SUCCESS");
+        assert_eq!(item["run_id"], 7);
+        assert_eq!(item["job_id"], 1);
+        let last = page(3, 100, &listing);
+        assert_eq!(last["items"].as_array().unwrap().len(), 50);
+        assert_eq!(last["items"][0]["name"], "job-201");
+        assert_eq!(last["has_next_page"], false);
+        assert_eq!(page(4, 100, &listing)["items"], json!([]));
+
+        // Commit statuses carry their context/state; a non-Actions URL has no ids.
+        let status = json!({"__typename": "StatusContext", "context": "ci/legacy",
+                            "state": "ERROR", "targetUrl": "https://ci.example/1"});
+        let mixed = page(1, 10, &rollup_json(SHA, &[status]));
+        assert_eq!(mixed["items"][0]["name"], "ci/legacy");
+        assert_eq!(mixed["items"][0]["conclusion"], "ERROR");
+        assert_eq!(mixed["items"][0]["job_id"], Value::Null);
+
+        // Oversized fields are clipped and the page is cut at the byte budget.
+        let long = "n".repeat(3 * MAX_SHORT_FIELD_BYTES);
+        let wide: Vec<Value> = (1..=100)
+            .map(|i| actions_check(&format!("{long}{i}"), "FAILURE", i))
+            .collect();
+        let capped = page(1, 100, &rollup_json(SHA, &wide));
+        let kept = capped["items"].as_array().unwrap();
+        assert!(kept.len() < 100);
+        assert_eq!(capped["items_omitted"], 100 - kept.len());
+        assert_eq!(capped["truncated"], true);
+        assert!(kept[0]["name"].as_str().unwrap().len() <= MAX_SHORT_FIELD_BYTES);
+        assert!(capped.to_string().len() <= READ_RESULT_BUDGET_BYTES + 256);
+
+        // An invalid head or an oversized rollup fails closed.
+        let too_many: Vec<Value> = (1..=MAX_LISTED_CHECKS as u64 + 1)
+            .map(|i| actions_check("x", "SUCCESS", i))
+            .collect();
+        for invalid in [
+            rollup_json("not-a-sha", &checks[..1]),
+            rollup_json(SHA, &too_many),
+            "{}".to_string(),
+        ] {
+            assert!(parse_response(
+                pr(9),
+                &RepositoryRequest::ReadCheckRollup {},
+                invalid.as_bytes()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn job_logs_require_a_failed_actions_job_on_the_head() {
+        let RepositoryResponse::CheckRollup(rollup) = parse_response(
+            pr(9),
+            &RepositoryRequest::ReadCheckRollup {},
+            rollup_json(
+                SHA,
+                &[
+                    actions_check("lint", "SUCCESS", 1),
+                    actions_check("test", "FAILURE", 2),
+                    actions_check("slow", "TIMED_OUT", 3),
+                    json!({"name": "pending", "status": "IN_PROGRESS",
+                           "detailsUrl": "https://github.com/acme/widgets/actions/runs/7/job/4"}),
+                ],
+            )
+            .as_bytes(),
+        )
+        .unwrap() else {
+            panic!("not a rollup")
+        };
+        assert_eq!(failed_job_check(&rollup, 2).unwrap().name, "test");
+        assert_eq!(failed_job_check(&rollup, 3).unwrap().name, "slow");
+        for refused in [1, 4, 99] {
+            assert!(failed_job_check(&rollup, refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn job_log_excerpt_is_capped_in_lines_and_bytes() {
+        let short = "a\nb\nc\n";
+        assert_eq!(job_log_excerpt(short), (short, false));
+        let many: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let (kept, cut) = job_log_excerpt(&many);
+        assert!(cut);
+        assert_eq!(kept.lines().count(), MAX_JOB_LOG_EXCERPT_LINES);
+        assert!(kept.starts_with("line 0\n"));
+        let wide = "x".repeat(MAX_JOB_LOG_EXCERPT_BYTES * 2);
+        let (kept, cut) = job_log_excerpt(&wide);
+        assert!(cut);
+        assert_eq!(kept.len(), MAX_JOB_LOG_EXCERPT_BYTES);
+        // Escaped size, not raw size, is bounded.
+        let quotes = "\"".repeat(MAX_JOB_LOG_EXCERPT_BYTES);
+        let (kept, _) = job_log_excerpt(&quotes);
+        assert!(json!(kept).to_string().len() <= MAX_JOB_LOG_EXCERPT_BYTES + 2);
+    }
+
+    #[tokio::test]
+    async fn job_logs_stream_a_bounded_digest_of_the_failed_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeCredentialSource::token(SECRET));
+        let rollup = rollup_json(
+            SHA,
+            &[
+                actions_check("lint", "SUCCESS", 1),
+                actions_check("test", "FAILURE", 2),
+            ],
+        );
+        std::fs::write(dir.path().join("rollup.json"), &rollup).unwrap();
+        // A multi-megabyte log (above the response byte cap) streams through
+        // the digest; the failing tail before `##[error]` is the excerpt.
+        let body = r#"case "$1" in
+pr) cat "$(dirname "$0")/rollup.json" ;;
+api) echo "$2" > "$(dirname "$0")/log-endpoint"
+     i=0; while [ $i -lt 40000 ]; do echo "2026-01-01T00:00:00.0000000Z noise line $i padding padding padding"; i=$((i+1)); done
+     echo "2026-01-01T00:00:00.0000000Z error[E0308]: mismatched types"
+     echo "2026-01-01T00:00:00.0000000Z ##[error]Process completed with exit code 101." ;;
+esac"#;
+        let service = service(
+            &source,
+            script(dir.path(), body),
+            Duration::from_secs(30),
+            DEFAULT_RESPONSE_BYTE_LIMIT,
+        );
+        let target = target(dir.path());
+        let RepositoryResponse::PullRequestRead(result) = service
+            .execute(&target, pr(9), &RepositoryRequest::GetJobLogs { job_id: 2 })
+            .await
+            .unwrap()
+        else {
+            panic!("not a read result")
+        };
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("log-endpoint"))
+                .unwrap()
+                .trim(),
+            "repos/acme/widgets/actions/jobs/2/logs"
+        );
+        assert_eq!(result["method"], "get_job_logs");
+        assert_eq!(result["name"], "test");
+        assert_eq!(result["conclusion"], "FAILURE");
+        assert_eq!(result["job_id"], 2);
+        assert_eq!(result["run_id"], 7);
+        assert_eq!(result["head_sha"], SHA);
+        let excerpt = result["excerpt"].as_str().unwrap();
+        assert!(excerpt.contains("mismatched types"), "{excerpt}");
+        assert!(!excerpt.contains("noise line 0 "), "{excerpt}");
+        assert!(excerpt.len() <= MAX_JOB_LOG_EXCERPT_BYTES);
+        assert!(result["excerpt_lines"].as_u64().unwrap() <= MAX_JOB_LOG_EXCERPT_LINES as u64);
+        assert!(result.to_string().len() <= READ_RESULT_BUDGET_BYTES);
+
+        // A passing job, or one not on the head, is refused before any log fetch.
+        std::fs::remove_file(dir.path().join("log-endpoint")).unwrap();
+        for job_id in [1, 3] {
+            let error = service
+                .execute(&target, pr(9), &RepositoryRequest::GetJobLogs { job_id })
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, RepositoryErrorKind::PermanentFailure);
+            assert!(!dir.path().join("log-endpoint").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn job_log_fetch_failures_are_classified_without_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeCredentialSource::token(SECRET));
+        std::fs::write(
+            dir.path().join("rollup.json"),
+            rollup_json(SHA, &[actions_check("test", "FAILURE", 2)]),
+        )
+        .unwrap();
+        for (stderr, expected) in [
+            (
+                "HTTP 502: Bad Gateway",
+                RepositoryErrorKind::TransientFailure,
+            ),
+            ("HTTP 410: Gone", RepositoryErrorKind::PermanentFailure),
+        ] {
+            let body = format!(
+                r#"case "$1" in
+pr) cat "$(dirname "$0")/rollup.json" ;;
+api) echo "{stderr} $GH_TOKEN" >&2; exit 1 ;;
+esac"#
+            );
+            let service = service(
+                &source,
+                script(dir.path(), &body),
+                Duration::from_secs(10),
+                DEFAULT_RESPONSE_BYTE_LIMIT,
+            );
+            let error = service
+                .execute(
+                    &target(dir.path()),
+                    pr(9),
+                    &RepositoryRequest::GetJobLogs { job_id: 2 },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, expected, "{stderr}");
+            assert!(!error.to_string().contains(SECRET));
+        }
     }
 }
