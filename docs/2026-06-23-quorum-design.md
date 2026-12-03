@@ -177,6 +177,25 @@ the GitHub collaboration MCP technical spec). Restricted internal model roles re
 separate orchestrator MCP below has its own listener and authentication and is not implied by
 this agent interface.
 
+**CI check and job-log reads.** `pull_request_read` carries two closed methods for the gated
+pre-review and post-approval CI failure paths: `get_check_runs` pages the daemon-read check
+rollup of the bound PR's current head, and `get_job_logs` (`jobId`, as listed by a prior
+`get_check_runs` call) proves the named job is a failed Actions job on that same head before
+streaming a bounded excerpt of its log. Both reuse the method's existing target binding
+(`owner`/`repo`/`pullNumber` are checked against the run's own daemon-derived PR, never
+agent-chosen) and the same `page`/`perPage` paging bounds as the other `pull_request_read`
+methods. `get_check_runs` caps the rollup at `MAX_LISTED_CHECKS` (1000) entries; `get_job_logs`
+caps its excerpt at `MAX_JOB_LOG_EXCERPT_LINES` (80) lines and `MAX_JOB_LOG_EXCERPT_BYTES`
+(8 KiB), reusing the pre-review CI gate's own failure-digest bound
+(`quorum_core::ci_digest::DIGEST_MAX_BYTES`) rather than buffering a job's log whole. Per-phase
+authority is the same table as every other `pull_request_read` method: available to a reviewer
+and to a rework worker (a worker run with a durable bound PR), refused to an initial worker with
+`forbidden_operation`. The agent never receives a GitHub token or calls `gh` directly; the
+daemon alone holds Repository Service credentials and performs the read. Pre-review and
+post-approval CI-failure rework feedback (`quorum/src/serve/mod.rs`) and the branch-sync
+CI-failure remediation task body (`ci_failure_task_body`, `quorum-core/src/branch_sync.rs`) tell
+the worker to use these two methods instead of falling back to `gh`.
+
 ### Worker inventory across phases
 
 Decision (task #527): a worker run is advertised the **union** of the initial-worker and

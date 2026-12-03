@@ -12090,6 +12090,8 @@ async fn handle_pre_review_checks_failure(
     let names = failing_checks.join(", ");
     let mut feedback = format!(
         "CI checks failed before review for PR #{pr}: {names}\n\n\
+         Read the failing check details and bounded failed-job log excerpts through \
+         `pull_request_read` (`get_check_runs`, `get_job_logs`); do not fall back to `gh`.\n\n\
          Fix the failing checks, commit, and submit the existing PR again without pushing."
     );
     for digest in failed_job_digest_feedback(config, task_id, pr, head_sha, failing_checks).await {
@@ -16486,6 +16488,9 @@ async fn tick(
                             let reviewer_name = reviewers[ri].agent_name.clone();
                             let rework_msg = format!(
                                 "CI checks failed for PR #{pr_num}: {names}\n\n\
+                                 Read the failing check details and bounded failed-job log \
+                                 excerpts through `pull_request_read` (`get_check_runs`, \
+                                 `get_job_logs`); do not fall back to `gh`.\n\n\
                                  Fix the failing checks, commit, and submit again without pushing.",
                             );
                             let actionable_event =
@@ -39479,6 +39484,8 @@ mod tests {
     fn pre_review_ci_base_feedback(pr: i64, names: &str) -> String {
         format!(
             "CI checks failed before review for PR #{pr}: {names}\n\n\
+             Read the failing check details and bounded failed-job log excerpts through \
+             `pull_request_read` (`get_check_runs`, `get_job_logs`); do not fall back to `gh`.\n\n\
              Fix the failing checks, commit, and submit the existing PR again without pushing."
         )
     }

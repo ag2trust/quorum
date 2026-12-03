@@ -1340,7 +1340,9 @@ fn ci_failure_task_body(merge_sha: &str, pr: i64, failure_detail: &str) -> Strin
         }
     }
     body.push_str(
-        "\nFix forward on the existing sync branch. Do not rebase or force push, and do not \
+        "\nRead the failing check details and bounded failed-job log excerpts through \
+         `pull_request_read` (`get_check_runs`, `get_job_logs`); do not fall back to `gh`.\n\
+         \nFix forward on the existing sync branch. Do not rebase or force push, and do not \
          rewrite the merge commit. Commit only the changes needed to make CI pass.\n",
     );
     body
