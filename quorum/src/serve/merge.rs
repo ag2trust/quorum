@@ -5232,6 +5232,48 @@ exit "$code"
         assert!(calls_for(&gh.calls(), "merge").is_empty());
     }
 
+    /// A merge refused as policy-pending right after the approval is a
+    /// `PolicyPending` result the branch-sync caller retries. The retry is a
+    /// fresh `merge_branch_sync`: once GitHub reports the approval
+    /// (`APPROVED`) it merges at the same pinned head without a second review,
+    /// so the whole retried sync posts exactly one approval.
+    #[cfg(unix)]
+    #[test]
+    fn branch_sync_merge_policy_pending_retry_posts_exactly_one_approval() {
+        let ctx = test_ctx();
+        let gh = merge_fixture(
+            &probe_json("false", r#""REVIEW_REQUIRED""#),
+            r#""REVIEW_REQUIRED""#,
+        );
+        gh.respond("approve", "{}", 0);
+        gh.fail(
+            "merge",
+            "X Pull request o/r#1 is not mergeable: the base branch policy prohibits the merge.",
+            1,
+        );
+        let exec = merge_exec(&gh);
+        let first = exec.merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(!first.success);
+        assert_eq!(first.failure_kind, Some(MergeFailureKind::PolicyPending));
+        assert_eq!(approve_calls(&gh.calls()).len(), 1);
+
+        // The approval has propagated; the retry merges without re-approving.
+        gh.respond("probe", &probe_json("false", r#""APPROVED""#), 0);
+        gh.respond("decision", r#"{"reviewDecision":"APPROVED"}"#, 0);
+        gh.respond("merge", "", 0);
+        let retry = exec.merge_branch_sync(1, Path::new("/tmp"), &ctx, SYNC_APPROVAL_BODY);
+        assert!(retry.success, "{retry:?}");
+        let calls = gh.calls();
+        let approvals = approve_calls(&calls);
+        assert_eq!(approvals.len(), 1, "exactly one approval across the retry");
+        assert_eq!(approvals[0].argv, expected_sync_approve_argv("abc123"));
+        assert_eq!(
+            calls_for(&calls, "merge"),
+            vec![expected_merge_argv(), expected_merge_argv()]
+        );
+        assert!(calls_for(&calls, "review").is_empty());
+    }
+
     /// The daemon cannot satisfy a review requirement when its merge
     /// identity authored the PR, and an unreadable policy fails closed. In
     /// both cases nothing is approved or merged.
