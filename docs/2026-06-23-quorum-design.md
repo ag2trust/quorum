@@ -183,10 +183,11 @@ rollup of the bound PR's current head, and `get_job_logs` (`jobId`, as listed by
 `get_check_runs` call) proves the named job is a failed Actions job on that same head before
 streaming a bounded excerpt of its log. Both reuse the method's existing target binding
 (`owner`/`repo`/`pullNumber` are checked against the run's own daemon-derived PR, never
-agent-chosen) and the same `page`/`perPage` paging bounds as the other `pull_request_read`
-methods. `get_check_runs` caps the rollup at `MAX_LISTED_CHECKS` (1000) entries; `get_job_logs`
-caps its excerpt at `MAX_JOB_LOG_EXCERPT_LINES` (80) lines and `MAX_JOB_LOG_EXCERPT_BYTES`
-(8 KiB) rather than buffering a job's log whole. These caps are held independently of the
+agent-chosen). `get_check_runs` takes the same `page`/`perPage` paging bounds as the other
+`pull_request_read` methods, capping the rollup at `MAX_LISTED_CHECKS` (1000) entries.
+`get_job_logs` takes no paging arguments at all — it is instead bounded by
+`MAX_JOB_LOG_EXCERPT_LINES` (80) lines and `MAX_JOB_LOG_EXCERPT_BYTES` (8 KiB) rather than
+buffering a job's log whole. These caps are held independently of the
 pre-review CI gate's own failure-digest bound (`quorum_core::ci_digest::DIGEST_MAX_BYTES`,
 4096 bytes); the two are separate constants. Per-phase
 authority is the same table as every other `pull_request_read` method: available to a reviewer
