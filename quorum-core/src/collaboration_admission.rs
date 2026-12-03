@@ -213,7 +213,12 @@ pub enum CollaborationAdmissionError {
     CapabilityRejected,
     AttemptNotFound,
     AttemptNotActive,
+    /// The attempt's task, agent, role, or PR differs from daemon authority.
     AttemptBindingMismatch,
+    /// The run's bound attempt belongs to an earlier lifecycle generation
+    /// (`tasks.rework_round`) or reviewer launch SHA: the daemon has started
+    /// a new turn, and the stale binding is never reused for it.
+    AttemptGenerationSuperseded,
     ActiveAttemptExists,
     AttemptExpired,
     AttemptLimitReached,
@@ -1007,9 +1012,12 @@ pub enum RunAttemptResolution {
 /// retention bound.
 ///
 /// - An unexpired attempt already bound to `run_id` is returned only when it
-///   is `active` for the run's current logical turn. A binding left from an
-///   earlier lifecycle generation or launch SHA is rejected as
-///   `AttemptBindingMismatch`: it is never silently reused for a new turn.
+///   is `active` for the run's current logical turn. Otherwise it is rejected,
+///   never silently reused for a new turn, with a distinct closed code:
+///   `AttemptBindingMismatch` when task, agent, role, or PR drifted;
+///   `AttemptNotActive` when the bound row left `active`; and
+///   `AttemptGenerationSuperseded` when the lifecycle generation
+///   (`tasks.rework_round`) or reviewer launch SHA advanced.
 /// - Otherwise, every `active` attempt whose bound capability is revoked or
 ///   gone is an orphan (its run can never call again). Orphans are revoked
 ///   here through [`revoke_dead_run_attempts`] and their queued, provably
@@ -1095,23 +1103,31 @@ fn ensure_run_attempt_in_tx(
         .transpose()?
         .flatten();
     if let Some((attempt_id, stored)) = bound {
-        let current = stored.state == CollaborationAttemptState::Active
-            && stored.task_id == run.task_id
-            && stored.agent == run.agent
-            && stored.role == run.role
-            && stored.pr_number == pr_number
-            && stored.head_sha.as_deref()
-                == reviewer_head_sha.as_ref().map(ReviewerHeadSha::as_str)
-            && stored.lifecycle_generation == authority.lifecycle_generation;
-        return Ok(if current {
-            RunAttemptResolution::Bound(CollaborationAttemptStatus {
+        // Each non-current cause is its own closed code, checked from most to
+        // least severe; every one still rejects the stale binding.
+        let rejection = if stored.task_id != run.task_id
+            || stored.agent != run.agent
+            || stored.role != run.role
+            || stored.pr_number != pr_number
+        {
+            Some(CollaborationAdmissionError::AttemptBindingMismatch)
+        } else if stored.state != CollaborationAttemptState::Active {
+            Some(CollaborationAdmissionError::AttemptNotActive)
+        } else if stored.lifecycle_generation != authority.lifecycle_generation
+            || stored.head_sha.as_deref() != reviewer_head_sha.as_ref().map(ReviewerHeadSha::as_str)
+        {
+            Some(CollaborationAdmissionError::AttemptGenerationSuperseded)
+        } else {
+            None
+        };
+        return Ok(match rejection {
+            Some(rejection) => RunAttemptResolution::Rejected(rejection),
+            None => RunAttemptResolution::Bound(CollaborationAttemptStatus {
                 attempt_id: CollaborationAttemptId::new(attempt_id)?,
                 state: stored.state,
                 lifecycle_generation: stored.lifecycle_generation,
                 expires_at: stored.expires_at,
-            })
-        } else {
-            RunAttemptResolution::Rejected(CollaborationAdmissionError::AttemptBindingMismatch)
+            }),
         });
     }
 
@@ -1868,6 +1884,52 @@ pub(crate) fn revoke_dead_run_attempts(tx: &Connection, now: i64, limit: i64) ->
         )?;
         let rows = statement
             .query_map([limit], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for attempt_id in &attempt_ids {
+        tx.execute(
+            "UPDATE github_collaboration_attempts
+             SET state='revoked', active_run_id=NULL, expires_at=MIN(expires_at, ?2),
+                 updated_at=?2
+             WHERE attempt_id=?1 AND state='active'",
+            params![attempt_id, now],
+        )?;
+        cancel_unsent_operations(tx, attempt_id, now)?;
+    }
+    if !attempt_ids.is_empty() {
+        crate::review_publication_slots::sync_in_tx(tx, now)?;
+    }
+    Ok(attempt_ids.len())
+}
+
+/// Terminalize every `active` attempt of `task_id` bound to a lifecycle
+/// generation other than `generation`, the task's new `rework_round`. The
+/// daemon calls this in the same transaction as the lifecycle write that
+/// advances the generation, so a run that stays live across the new turn (a
+/// sticky worker resumed for the next rework round) is rebound: its stale
+/// binding is released and its next collaboration call issues a fresh attempt
+/// for the new generation. A stale attempt is otherwise inert yet stays bound,
+/// which leaves the live run with every GitHub operation rejected as
+/// `AttemptGenerationSuperseded`.
+///
+/// The stale binding is never reused: it is revoked exactly as
+/// [`revoke_dead_run_attempts`] revokes a dead run's binding (retention ended,
+/// provably unsent rows cancelled, claimed or possibly-sent rows keep their
+/// disposition). Returns the number of attempts terminalized.
+pub(crate) fn revoke_superseded_generation_attempts(
+    tx: &Connection,
+    task_id: i64,
+    generation: i64,
+    now: i64,
+) -> Result<usize> {
+    let attempt_ids: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT attempt_id FROM github_collaboration_attempts
+             WHERE task_id=?1 AND state='active' AND lifecycle_generation<>?2",
+        )?;
+        let rows = statement
+            .query_map(params![task_id, generation], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows
     };
@@ -2735,7 +2797,9 @@ mod tests {
                 "att-new-3",
                 23
             ),
-            RunAttemptResolution::Rejected(CollaborationAdmissionError::AttemptBindingMismatch)
+            RunAttemptResolution::Rejected(
+                CollaborationAdmissionError::AttemptGenerationSuperseded
+            )
         );
         let attempts: i64 = conn
             .query_row(
@@ -2767,6 +2831,331 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sha.as_deref(), Some(REVIEW_SHA));
+    }
+
+    fn attempt_rows(conn: &Connection) -> Vec<(String, i64, String, Option<String>, i64, i64)> {
+        conn.prepare(
+            "SELECT attempt_id,lifecycle_generation,state,active_run_id,created_at,updated_at
+             FROM github_collaboration_attempts ORDER BY attempt_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Task #505 candidate cause 1 — the incident's cause. A sticky worker run
+    /// stays live while its rework push goes to review and failing checks
+    /// start the next rework round for the same author. The run regains
+    /// authority under `rework_round` 2, but its attempt is bound to round 1.
+    /// Task #507: the daemon's generation-advancing transition rebinds the
+    /// live run in the same transaction — the stale attempt is revoked (never
+    /// reused) and the run's next call is admitted on a fresh attempt bound to
+    /// the new generation.
+    #[test]
+    fn candidate_cause_1_rework_round_advance_under_a_live_worker_rebinds_its_attempt() {
+        use crate::lifecycle::Event;
+        let (_dir, mut conn) = open_tmp();
+        insert_worker_task(&conn, 1, "Worker", WORKER_PR);
+        conn.execute("UPDATE tasks SET rework_round=1 WHERE id=1", [])
+            .unwrap();
+        insert_live_worker(&mut conn, 1, "Worker", "run-a", 10);
+        let worker = CollaborationRole::Worker;
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-g1", 20)),
+            "att-g1"
+        );
+
+        crate::tasks::apply_event(&mut conn, "Worker", 1, &Event::ReworkPushed, 21).unwrap();
+        assert_eq!(
+            ensure(&mut conn, "run-a", worker, "att-x", 22),
+            RunAttemptResolution::Rejected(CollaborationAdmissionError::CapabilityRejected)
+        );
+        // Negative path: a transition that keeps the generation leaves the
+        // live run's binding untouched.
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![(
+                "att-g1".into(),
+                1,
+                "active".into(),
+                Some("run-a".into()),
+                20,
+                20
+            )]
+        );
+        let checks_failed = Event::ChecksFailed {
+            checks: vec!["container".into()],
+        };
+        let advanced = crate::tasks::apply_event(&mut conn, "daemon", 1, &checks_failed, 23)
+            .unwrap()
+            .task;
+        assert_eq!(
+            (advanced.status.as_str(), advanced.rework_round),
+            ("rework", 2)
+        );
+        // The same transaction revoked the round-1 binding and released the
+        // live run, so no stale attempt remains bound to it.
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![("att-g1".into(), 1, "revoked".into(), None, 20, 23)]
+        );
+
+        // The live run is admitted again on a fresh round-2 attempt.
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-g2", 24)),
+            "att-g2"
+        );
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![
+                ("att-g1".into(), 1, "revoked".into(), None, 20, 23),
+                (
+                    "att-g2".into(),
+                    2,
+                    "active".into(),
+                    Some("run-a".into()),
+                    24,
+                    24
+                ),
+            ]
+        );
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-g3", 25)),
+            "att-g2"
+        );
+    }
+
+    /// Task #507 negative path: the generation guard itself is unchanged. A
+    /// binding from an earlier generation that the daemon did not release is
+    /// still rejected with the precise code, never reused for the new turn.
+    #[test]
+    fn earlier_generation_binding_outside_a_daemon_transition_stays_rejected() {
+        let (_dir, mut conn) = open_tmp();
+        insert_worker_task(&conn, 1, "Worker", WORKER_PR);
+        insert_live_worker(&mut conn, 1, "Worker", "run-a", 10);
+        let worker = CollaborationRole::Worker;
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-g0", 20)),
+            "att-g0"
+        );
+        conn.execute("UPDATE tasks SET rework_round=1 WHERE id=1", [])
+            .unwrap();
+        assert_eq!(
+            ensure(&mut conn, "run-a", worker, "att-g1", 21),
+            RunAttemptResolution::Rejected(
+                CollaborationAdmissionError::AttemptGenerationSuperseded
+            )
+        );
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![(
+                "att-g0".into(),
+                0,
+                "active".into(),
+                Some("run-a".into()),
+                20,
+                20
+            )]
+        );
+    }
+
+    /// The daemon-side revoke is scoped to the task's stale generations: the
+    /// current generation and other tasks' attempts are untouched.
+    #[test]
+    fn revoke_superseded_generation_attempts_is_scoped_to_stale_generations() {
+        let (_dir, mut conn) = open_tmp();
+        insert_worker_task(&conn, 1, "Worker", WORKER_PR);
+        insert_worker_task(&conn, 2, "Other", WORKER_PR);
+        insert_live_worker(&mut conn, 1, "Worker", "run-a", 10);
+        insert_live_worker(&mut conn, 2, "Other", "run-b", 10);
+        let worker = CollaborationRole::Worker;
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-a", 20)),
+            "att-a"
+        );
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-b", worker, "att-b", 20)),
+            "att-b"
+        );
+        // Same generation: nothing to revoke.
+        assert_eq!(
+            revoke_superseded_generation_attempts(&conn, 1, 0, 21).unwrap(),
+            0
+        );
+        assert_eq!(
+            revoke_superseded_generation_attempts(&conn, 1, 1, 22).unwrap(),
+            1
+        );
+        let rows = attempt_rows(&conn);
+        assert_eq!(
+            rows,
+            vec![
+                ("att-a".into(), 0, "revoked".into(), None, 20, 22),
+                (
+                    "att-b".into(),
+                    0,
+                    "active".into(),
+                    Some("run-b".into()),
+                    20,
+                    20
+                ),
+            ]
+        );
+    }
+
+    /// Task #505 candidate cause 2 — ruled out. Every production transition
+    /// out of `active` clears `active_run_id` in the same statement, so the
+    /// run's next call never sees a non-active *bound* row, and the dead-run
+    /// sweep never touches a live run's attempt. Only a row that kept its
+    /// binding outside `active` (unreachable through these APIs) reports the
+    /// precise `AttemptNotActive`.
+    #[test]
+    fn candidate_cause_2_bound_attempt_leaving_active_never_yields_binding_mismatch() {
+        type Terminal = fn(
+            &mut Connection,
+            &CreateCollaborationAttemptRequest,
+            i64,
+        ) -> Result<CollaborationAttemptTransitionResult>;
+        let worker = CollaborationRole::Worker;
+        let setup = || {
+            let (dir, mut conn) = open_tmp();
+            insert_worker_task(&conn, 1, "Worker", WORKER_PR);
+            insert_live_worker(&mut conn, 1, "Worker", "run-a", 10);
+            assert_eq!(
+                bound_id(&ensure(&mut conn, "run-a", worker, "att-1", 20)),
+                "att-1"
+            );
+            (dir, conn)
+        };
+        let request = worker_request("att-1", "run-a", 1, "Worker", 0);
+
+        let (_dir, mut conn) = setup();
+        crate::sweep::sweep_on_write(&conn, 21, 100).unwrap();
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-2", 22)),
+            "att-1"
+        );
+
+        let (_dir, mut conn) = setup();
+        assert!(matches!(
+            mark_awaiting_resume(&mut conn, &request, 21).unwrap(),
+            CollaborationAttemptTransitionResult::Transitioned(_)
+        ));
+        assert_eq!(
+            ensure(&mut conn, "run-a", worker, "att-2", 22),
+            RunAttemptResolution::Rejected(CollaborationAdmissionError::ActiveAttemptExists)
+        );
+
+        let terminals: [Terminal; 2] = [complete_attempt, revoke_attempt];
+        for terminal in terminals {
+            let (_dir, mut conn) = setup();
+            assert!(matches!(
+                terminal(&mut conn, &request, 21).unwrap(),
+                CollaborationAttemptTransitionResult::Transitioned(_)
+            ));
+            assert_eq!(
+                bound_id(&ensure(&mut conn, "run-a", worker, "att-2", 22)),
+                "att-2"
+            );
+        }
+
+        let (_dir, mut conn) = setup();
+        conn.execute(
+            "UPDATE github_collaboration_attempts SET state='awaiting_resume'
+             WHERE attempt_id='att-1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            ensure(&mut conn, "run-a", worker, "att-2", 22),
+            RunAttemptResolution::Rejected(CollaborationAdmissionError::AttemptNotActive)
+        );
+    }
+
+    /// Task #505 candidate cause 3 — ruled out. A continue-PR worker's PR is
+    /// `refs.pr` or `continue_pr`; publishing the same PR is not drift, and a
+    /// disagreeing pair fails authority closed. Only rewriting `continue_pr`
+    /// itself under a live run is genuine identity drift.
+    #[test]
+    fn candidate_cause_3_pr_drift_for_a_continue_pr_worker_is_identity_drift_only() {
+        let (_dir, mut conn) = open_tmp();
+        conn.execute(
+            "INSERT INTO tasks(
+                 id,title,status,assignee,author,created_by,created_at,updated_at,continue_pr
+             ) VALUES (1,'continue','working','Worker','Worker','owner',1,1,?1)",
+            [WORKER_PR],
+        )
+        .unwrap();
+        insert_live_worker(&mut conn, 1, "Worker", "run-a", 10);
+        let worker = CollaborationRole::Worker;
+        let set_refs_pr = |conn: &Connection, pr: i64| {
+            conn.execute(
+                "UPDATE tasks SET refs=?1 WHERE id=1",
+                [serde_json::json!({ "pr": pr }).to_string()],
+            )
+            .unwrap();
+        };
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-1", 20)),
+            "att-1"
+        );
+
+        set_refs_pr(&conn, WORKER_PR);
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-a", worker, "att-2", 21)),
+            "att-1"
+        );
+
+        set_refs_pr(&conn, WORKER_PR + 1);
+        assert_eq!(
+            ensure(&mut conn, "run-a", worker, "att-2", 22),
+            RunAttemptResolution::Rejected(CollaborationAdmissionError::CapabilityRejected)
+        );
+
+        conn.execute(
+            "UPDATE tasks SET refs=NULL, continue_pr=?1 WHERE id=1",
+            [WORKER_PR + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            ensure(&mut conn, "run-a", worker, "att-2", 23),
+            RunAttemptResolution::Rejected(CollaborationAdmissionError::AttemptBindingMismatch)
+        );
+        assert_eq!(attempt_rows(&conn).len(), 1);
+    }
+
+    #[test]
+    fn reviewer_attempt_for_an_old_head_is_superseded_after_a_new_launch_sha() {
+        let (_dir, mut conn) = open_tmp();
+        insert_live_reviewer(&mut conn, "run-review");
+        let reviewer = CollaborationRole::Reviewer;
+        assert_eq!(
+            bound_id(&ensure(&mut conn, "run-review", reviewer, "att-r", 20)),
+            "att-r"
+        );
+        conn.execute(
+            "UPDATE agent_runs SET review_head_sha=?1 WHERE review_cap_run_id='run-review'",
+            ["f".repeat(40)],
+        )
+        .unwrap();
+        assert_eq!(
+            ensure(&mut conn, "run-review", reviewer, "att-r2", 21),
+            RunAttemptResolution::Rejected(
+                CollaborationAdmissionError::AttemptGenerationSuperseded
+            )
+        );
+        assert_eq!(attempt_rows(&conn).len(), 1);
     }
 
     #[test]

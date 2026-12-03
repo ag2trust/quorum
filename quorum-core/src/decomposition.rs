@@ -586,7 +586,11 @@ fn planning_retry_candidate(
                AND d.hold_code IN ('provider-attempts-exhausted',
                                    'proposal-attempts-exhausted',?4)
                AND d.operator_retry_count BETWEEN 0 AND ?2
-               AND d.accepted_proposal_json IS NULL
+               -- A pre-fix provider cap-hold reached in preclassifying or
+               -- validating kept its unmaterialized proposal; the retry
+               -- UPDATE discards it. Materialization stays rejected below.
+               AND (d.accepted_proposal_json IS NULL
+                    OR d.hold_code='provider-attempts-exhausted')
                AND d.accepted_plan_revision IS NULL
                AND t.status='failed' AND t.assignee IS NULL AND t.reviewer IS NULL
                AND t.revision=d.planned_source_revision
@@ -706,8 +710,10 @@ pub fn retry_exhausted_planning(
              provider_failures=CASE WHEN hold_code='provider-attempts-exhausted'
                                     THEN 0 ELSE provider_failures END,
              operator_retry_count=?2,planner_session_id=NULL,frozen_base_sha=NULL,
+             accepted_proposal_json=NULL,accepted_classifications_json=NULL,
              hold_code=NULL,hold_summary=NULL,updated_at=?3
          WHERE id=?1 AND state='held' AND active=0 AND freeze_active=0
+           AND accepted_plan_revision IS NULL
            AND hold_code=?4 AND operator_retry_count=?5",
         params![graph_id, generation, now, hold_code, retry_count],
     )?;
@@ -1106,8 +1112,12 @@ pub fn record_attempt(
     let next_count = current + 1;
     tx.execute(&sql, params![graph_id, next_count, now])?;
     if next_count == cap {
+        // An exhaustion reached in preclassifying/validating discards the
+        // unmaterialized proposal and its classification with the hold, like
+        // the proposal-exhausted rejection path, so the hold stays retryable.
         tx.execute(
             "UPDATE task_decompositions SET state='held',freeze_active=0,
+                 accepted_proposal_json=NULL,accepted_classifications_json=NULL,
                  hold_code=?2,hold_summary=?3,updated_at=?4 WHERE id=?1",
             params![graph_id, format!("{kind}-attempts-exhausted"), summary, now],
         )?;
@@ -3300,6 +3310,7 @@ fn finalize_recovery_delivery(
                      '$.daemon_parked',
                      '$.daemon_parked_reason',
                      '$.daemon_resume_status',
+                     '$.daemon_parked_by',
                      '$.daemon_publication'),
                  '$.merge_commit_sha',
                  ?5,
@@ -7541,7 +7552,6 @@ mod tests {
         for mutation in [
             "UPDATE task_decompositions SET hold_code='scope-blocker' WHERE id=?1",
             "UPDATE task_decompositions SET provider_failures=1 WHERE id=?1",
-            "UPDATE task_decompositions SET accepted_proposal_json='[]' WHERE id=?1",
             "UPDATE task_decompositions SET accepted_plan_revision=1 WHERE id=?1",
             "UPDATE task_decompositions SET active=1 WHERE id=?1",
             "UPDATE task_decompositions SET freeze_active=1 WHERE id=?1",
@@ -7636,6 +7646,199 @@ mod tests {
             [graph],
         )
         .unwrap();
+        assert_exhausted_retry_rejected(conn, graph);
+    }
+
+    /// A provider exhaustion reached in the Arbiter (`validating`) phase holds
+    /// the graph without its unmaterialized proposal or classification, so
+    /// the hold is operator-retryable like a planner-phase exhaustion.
+    #[test]
+    fn provider_cap_hold_from_validating_discards_accepted_proposal() {
+        let mut conn = setup();
+        let graph = planning_graph(&mut conn);
+        assert!(accept_proposal(&mut conn, graph, "[]", 3).unwrap());
+        assert!(accept_classifications(&mut conn, graph, r#"{"tasks":[]}"#, 4).unwrap());
+        for index in 0..MAX_PROVIDER_FAILURES {
+            let at = 10 + index * 3;
+            if index > 0 {
+                assert!(reacquire_freeze(&mut conn, graph, 1, at).unwrap());
+                assert!(set_frozen_phase(
+                    &mut conn,
+                    graph,
+                    "freeze-requested",
+                    "validating",
+                    None,
+                    at + 1
+                )
+                .unwrap());
+                assert_eq!(
+                    accepted_columns(&conn, graph),
+                    (
+                        "validating".into(),
+                        Some("[]".into()),
+                        Some(r#"{"tasks":[]}"#.into())
+                    ),
+                    "a below-cap provider backoff keeps the accepted proposal"
+                );
+            }
+            assert!(record_attempt(
+                &mut conn,
+                graph,
+                "provider",
+                "arbiter-provider",
+                "arbiter failed",
+                at + 2
+            )
+            .unwrap()
+            .is_some());
+        }
+        assert_eq!(
+            accepted_columns(&conn, graph),
+            ("held".into(), None, None),
+            "the cap-hold discards the proposal and its classification"
+        );
+        let hold: (String, String) = conn
+            .query_row(
+                "SELECT d.hold_code,t.status FROM task_decompositions d
+                 JOIN tasks t ON t.id=d.source_task_id WHERE d.id=?1",
+                [graph],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            hold,
+            ("provider-attempts-exhausted".into(), "failed".into())
+        );
+        assert_eq!(
+            retry_exhausted_planning(&mut conn, 1, "operator", 40).unwrap(),
+            PlanningRetryOutcome::Retried {
+                graph_id: graph,
+                generation: 1,
+            }
+        );
+    }
+
+    /// Mark an exhausted-provider hold with the pre-fix shape: the cap-hold
+    /// reached in `validating` kept the accepted proposal and classification.
+    fn pre_fix_validating_provider_hold() -> (Connection, i64) {
+        let (conn, graph) = exhausted_provider();
+        conn.execute(
+            "UPDATE task_decompositions
+             SET accepted_proposal_json='[]',accepted_classifications_json='{}',
+                 planner_session_id='stale-planner'
+             WHERE id=?1",
+            [graph],
+        )
+        .unwrap();
+        (conn, graph)
+    }
+
+    #[test]
+    fn pre_fix_provider_hold_with_accepted_proposal_is_retryable() {
+        let (mut conn, graph) = pre_fix_validating_provider_hold();
+        assert!(exhausted_planning_retry_is_eligible(&conn, 1, 30).unwrap());
+        assert_eq!(
+            retry_exhausted_planning(&mut conn, 1, "operator", 30).unwrap(),
+            PlanningRetryOutcome::Retried {
+                graph_id: graph,
+                generation: 1,
+            }
+        );
+        let restored: (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT d.state,d.accepted_proposal_json,d.accepted_classifications_json,
+                        d.planner_session_id,d.provider_failures,d.proposal_attempts,t.status
+                 FROM task_decompositions d JOIN tasks t ON t.id=d.source_task_id
+                 WHERE d.id=?1",
+                [graph],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            restored,
+            (
+                "provider-backoff".into(),
+                None,
+                None,
+                None,
+                0,
+                0,
+                "planning".into()
+            )
+        );
+    }
+
+    #[test]
+    fn pre_fix_provider_hold_stays_rejected_once_materialized() {
+        let accepted = |conn: &Connection, graph: i64| -> Option<String> {
+            conn.query_row(
+                "SELECT accepted_proposal_json FROM task_decompositions WHERE id=?1",
+                [graph],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let (conn, graph) = pre_fix_validating_provider_hold();
+        conn.execute(
+            "UPDATE task_decompositions SET accepted_plan_revision=1 WHERE id=?1",
+            [graph],
+        )
+        .unwrap();
+        assert!(!exhausted_planning_retry_is_eligible(&conn, 1, 90).unwrap());
+        let mut conn = conn;
+        assert_eq!(
+            retry_exhausted_planning(&mut conn, 1, "operator", 90).unwrap(),
+            PlanningRetryOutcome::NotEligible
+        );
+        assert_eq!(accepted(&conn, graph).as_deref(), Some("[]"));
+        assert_exhausted_retry_rejected(conn, graph);
+
+        let (mut conn, graph) = pre_fix_validating_provider_hold();
+        let child = crate::tasks::create(
+            &mut conn,
+            "owner",
+            "generated child",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            80,
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status='failed' WHERE id=?1", [child])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO task_graph_members(graph_id,task_id,local_key,plan_revision,active)
+             VALUES (?1,?2,'child',1,0)",
+            params![graph, child],
+        )
+        .unwrap();
+        assert_eq!(
+            retry_exhausted_planning(&mut conn, 1, "operator", 90).unwrap(),
+            PlanningRetryOutcome::NotEligible
+        );
+        assert_eq!(accepted(&conn, graph).as_deref(), Some("[]"));
         assert_exhausted_retry_rejected(conn, graph);
     }
 

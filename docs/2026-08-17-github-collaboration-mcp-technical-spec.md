@@ -377,9 +377,20 @@ is its own operation. Failures surface as typed tool errors: `github_rate_limite
 (a possibly-sent write, never re-sent), and `github_operation_cancelled`.
 
 Until provisioning-bound attempt issuance lands, the endpoint resolves the run's attempt on its
-first collaboration call (`ensure_run_attempt`): an attempt bound to the run is reused only for
-the same lifecycle generation and launch SHA; otherwise a new attempt is issued under the
-ordinary issuance checks. An active attempt whose run capability is revoked (by any path) or
+first collaboration call (`ensure_run_attempt`): an attempt bound to the run is reused only while
+it is `active` for the same lifecycle generation and launch SHA; when no attempt is bound, a new
+attempt is issued under the ordinary issuance checks. A bound attempt that cannot serve the run
+is never reused or replaced for it; the call fails with a distinct clean-negative code (no
+`errors` row) per cause:
+
+- `attempt_generation_superseded`: the task's lifecycle generation (`rework_round`) or the
+  reviewer launch SHA advanced after the attempt was issued. This is the case of a run that
+  stays live across a new turn, for example a sticky worker resumed for the next rework round.
+- `attempt_not_active`: the bound attempt is no longer `active`.
+- `operation_unavailable` carrying `attempt_binding_mismatch`: the attempt's task, agent, role,
+  or PR differs from the run's daemon-derived authority.
+
+An active attempt whose run capability is revoked (by any path) or
 missing is terminal: generic sweep, attempt issuance, operation admission, and executor claim
 each revoke it, end its retention, and cancel its queued provably unsent rows; the executor
 neither claims nor starts a send for it. A claimed or possibly-sent row keeps its disposition and

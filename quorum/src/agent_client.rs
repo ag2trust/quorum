@@ -375,11 +375,14 @@ fn message_seq(result: ResponseResult) -> Result<i64> {
 /// fault such as `review_head_unavailable`, is an internal failure (exit 3).
 fn endpoint_rejection<T>(code: String, message: &str) -> Result<T> {
     match code.as_str() {
-        "unauthorized" | "invalid_operation" | "forbidden_operation" | "operation_unavailable" => {
-            Err(QuorumError::Usage(format!(
-                "agent endpoint rejected managed completion: {code}"
-            )))
-        }
+        "unauthorized"
+        | "invalid_operation"
+        | "forbidden_operation"
+        | "operation_unavailable"
+        | "attempt_generation_superseded"
+        | "attempt_not_active" => Err(QuorumError::Usage(format!(
+            "agent endpoint rejected managed completion: {code}"
+        ))),
         review if crate::serve::agent_endpoint::REVIEW_REFUSAL_CODES.contains(&review) => {
             Err(QuorumError::Usage(format!(
                 "agent endpoint rejected managed completion: {code}: {message}"
@@ -469,7 +472,14 @@ mod tests {
                 .to_string();
             assert!(message.contains(code) && message.contains("publish first"));
         }
-        for code in ["unauthorized", "invalid_operation", "forbidden_operation"] {
+        for code in [
+            "unauthorized",
+            "invalid_operation",
+            "forbidden_operation",
+            "operation_unavailable",
+            "attempt_generation_superseded",
+            "attempt_not_active",
+        ] {
             assert_eq!(exit(code), 2, "{code}");
         }
         for code in [

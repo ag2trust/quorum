@@ -1113,7 +1113,9 @@ mod tests {
                     .map(|level| (level.to_string(), pool.clone()))
                     .collect(),
             },
-            repo_dir,
+            repo_dir: repo_dir.clone(),
+            self_update_source_dir: repo_dir,
+            session_base: worktree_base.with_file_name("sessions"),
             worktree_base,
             names_file: None,
             agent_bin: None,
@@ -1149,6 +1151,7 @@ mod tests {
             max_active_graphs: 2,
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
+            external_runner: None,
         }
     }
 

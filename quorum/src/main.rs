@@ -11,6 +11,7 @@ mod cli;
 mod cockpit;
 mod config;
 mod coordinator;
+mod external_runner_spec;
 mod github_credentials;
 mod graph_blocker;
 mod input;
@@ -206,6 +207,7 @@ fn command_source(cmd: &cli::Command) -> &'static str {
         cli::Command::Classify { .. } => "classify",
         cli::Command::TaskClose { .. } => "task-close",
         cli::Command::TaskRetry { .. } => "task-retry",
+        cli::Command::TaskAnswer { .. } => "task-answer",
         cli::Command::DecompositionAdoptRecovery { .. } => "decomposition-adopt-recovery",
         cli::Command::Kill { .. } => "kill",
         cli::Command::ReviewInterpret { .. } => "review-interpret",
@@ -1385,6 +1387,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                     // fields are not consulted by merge_commit_status.
                     base_branch: "main".into(),
                     self_update_branch: "main".into(),
+                    gh_program: std::path::PathBuf::from("gh"),
                 };
                 match executor.merge_commit_status(pr, std::path::Path::new(".")) {
                     serve::merge::MergeCommitStatus::Merged {
@@ -1440,6 +1443,24 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
         }
         cli::Command::TaskRetry { task_id, by } => {
             let (json, exit) = coordinator::task_retry(&paths::db_path()?, task_id, &by, now)?;
+            println!("{json}");
+            Ok(exit)
+        }
+        cli::Command::TaskAnswer {
+            task_id,
+            by,
+            body_stdin,
+            body_file,
+            repo,
+        } => {
+            let answer = read_optional_body(body_stdin, body_file)?.ok_or_else(|| {
+                QuorumError::Usage(
+                    "--body-stdin or --body-file is required for `task-answer`".into(),
+                )
+            })?;
+            let resolved_repo = resolve_repo_override(repo.as_deref())?;
+            let db_path = paths::ensure_repo_dir(&resolved_repo)?;
+            let (json, exit) = coordinator::task_answer(&db_path, task_id, &by, &answer, now)?;
             println!("{json}");
             Ok(exit)
         }
@@ -1532,6 +1553,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             repo,
             base_branch,
             self_update_branch,
+            self_update_source_dir,
             exit_when_gone,
             doctor_enabled,
         } => {
@@ -1673,6 +1695,11 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 } else {
                     r_base_branch.clone()
                 };
+            // The self-update source dir has no file-config counterpart: it
+            // defaults to the resolved repo_dir so a daemon run without a
+            // supervisor polls the same repo it manages, exactly as before.
+            let r_self_update_source_dir =
+                resolve_str(self_update_source_dir.as_deref(), None, &r_repo_dir.value);
             let r_merge_checks_timeout = resolve_val(
                 merge_checks_timeout_secs,
                 file_cfg.merge_checks_timeout_secs,
@@ -1756,6 +1783,8 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 .and_then(|c| c.sandbox.clone())
                 .unwrap_or_else(|| "danger-full-access".to_string());
             let grok = serve_config::resolve_grok_adapter(file_cfg.grok.as_ref())?;
+            let external_runner =
+                serve_config::resolve_external_runner(&file_cfg)?.map(std::sync::Arc::new);
             let agent_mcp = serve_config::resolve_agent_mcp(&file_cfg)?;
 
             // Print the resolved config banner.
@@ -1766,6 +1795,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 worktree_base: &r_wt,
                 base_branch: &r_base_branch,
                 self_update_branch: &r_self_update_branch,
+                self_update_source_dir: &r_self_update_source_dir,
                 cap: &r_cap,
                 reviewer_cap: &r_reviewer_cap,
                 model_profiles: &model_profiles,
@@ -1801,6 +1831,15 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
 
             let db = paths::ensure_repo_dir(&r_repo.value)?;
 
+            let state_dir = db
+                .parent()
+                .ok_or_else(|| QuorumError::Io("quorum.db path has no parent directory".into()))?;
+            let r_session_base = serve_config::resolve_session_base(
+                file_cfg.session_base.as_deref(),
+                state_dir,
+                std::path::Path::new(&r_wt.value),
+            )?;
+
             let merge_executor: std::sync::Arc<dyn serve::merge::MergeExecutor> =
                 if let Some(cmd) = merge_cmd {
                     std::sync::Arc::new(serve::merge::CommandMergeExecutor {
@@ -1816,15 +1855,19 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                             ),
                         ),
                         // PR authoring stays on the publishing identity (the
-                        // token gh itself would use), never the merge token:
-                        // a merge-account-authored PR cannot be approved by
-                        // the merge account.
+                        // token gh itself would use), never the merge token.
+                        // When no merge_token_file is configured, this makes
+                        // publication and merge the same identity: GhMergeExecutor
+                        // detects that per PR (viewerDidAuthor) and runs
+                        // one-identity mode, posting a COMMENT verdict instead
+                        // of a formal APPROVE/REQUEST_CHANGES review.
                         publication_credentials: std::sync::Arc::new(
                             github_credentials::LocalDefaultCredentialSource::new(None),
                         ),
                         gh_repo: resolve_gh_repo(&r_repo_dir.value),
                         base_branch: r_base_branch.value.clone(),
                         self_update_branch: r_self_update_branch.value.clone(),
+                        gh_program: std::path::PathBuf::from("gh"),
                     })
                 };
 
@@ -1851,6 +1894,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 cap: r_cap.value,
                 repo_dir: std::path::PathBuf::from(r_repo_dir.value),
                 worktree_base: std::path::PathBuf::from(r_wt.value),
+                session_base: r_session_base,
                 names_file: r_names.value.map(std::path::PathBuf::from),
                 agent_bin: r_agent_bin.value,
                 codex_sandbox,
@@ -1881,6 +1925,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 repo: r_repo.value,
                 base_branch: r_base_branch.value,
                 self_update_branch: r_self_update_branch.value,
+                self_update_source_dir: std::path::PathBuf::from(r_self_update_source_dir.value),
                 exit_when_gone: exit_when_gone.map(std::path::PathBuf::from),
                 required_jobs: r_required_jobs,
                 master_ci_gate: r_master_ci_gate.value,
@@ -1898,6 +1943,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 // Set by `run_serve` once the agent MCP listener is bound.
                 agent_mcp_url: None,
                 review_publication: None,
+                external_runner,
             };
             Ok(serve::run_serve(config, agent_mcp)?)
         }
@@ -2086,9 +2132,12 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                         &dup_context,
                         agent_bin.as_deref(),
                         !no_bare_agent,
+                        // The built-in default classifier profile runs on Claude.
+                        serve::runner::AgentKind::Claude,
                         serve::classifier::CLASSIFIER_MODEL,
                         serve::classifier::CLASSIFIER_EFFORT,
                         "workspace-write",
+                        None,
                         "",
                     )
                     .await

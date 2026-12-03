@@ -3732,7 +3732,8 @@ fn alert_messages(conn: &Connection, now: i64) -> Result<Vec<AlertMessage>> {
 ///
 /// Two sources:
 /// 1. Tasks with `body = MERGE_BLOCKED_BODY` — merge-blocked by conflict (review-only
-///    tasks whose PR has conflicts; daemon parks them until mergeable again).
+///    tasks whose PR has conflicts; daemon parks them until mergeable again), or
+///    refs carrying `PRE_REVIEW_MERGE_BLOCKED_REF` (the same, before review).
 /// 2. Tasks in `merging` status — approved, waiting for CI/merge to complete.
 ///
 /// Neither is terminal; dependents stay blocked by the normal dep rule.
@@ -3743,20 +3744,27 @@ fn merge_blockers(conn: &Connection, now: i64) -> Result<Vec<MergeBlockerView>> 
     let mut stmt = conn.prepare(
         "SELECT id, title, refs, status, updated_at, rework_round
          FROM tasks
-         WHERE body = ?1 AND status NOT IN ('done', 'failed', 'cancelled')
+         WHERE (body = ?1 OR json_extract(refs, ?2) IS NOT NULL)
+           AND status NOT IN ('done', 'failed', 'cancelled')
          ORDER BY updated_at ASC",
     )?;
     let rows = stmt
-        .query_map(params![crate::tasks::MERGE_BLOCKED_BODY], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i32>(5)?,
-            ))
-        })?
+        .query_map(
+            params![
+                crate::tasks::MERGE_BLOCKED_BODY,
+                format!("$.{}", crate::tasks::PRE_REVIEW_MERGE_BLOCKED_REF)
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i32>(5)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, title, refs, status, updated_at, rework_round) in rows {
         result.push(MergeBlockerView {
@@ -6161,6 +6169,19 @@ mod tests {
             [graph_id],
         )
         .unwrap();
+        // A pre-fix provider cap-hold reached in validating kept its
+        // unmaterialized proposal; retry discards it, so it stays retryable.
+        assert!(
+            decomposition_status(&c, 100)
+                .unwrap()
+                .unwrap()
+                .retryable_planning_hold
+        );
+        c.execute(
+            "UPDATE task_decompositions SET accepted_plan_revision=1 WHERE id=?1",
+            [graph_id],
+        )
+        .unwrap();
         assert!(
             !decomposition_status(&c, 100)
                 .unwrap()
@@ -6169,7 +6190,8 @@ mod tests {
         );
 
         c.execute(
-            "UPDATE task_decompositions SET accepted_proposal_json=NULL WHERE id=?1",
+            "UPDATE task_decompositions
+             SET accepted_proposal_json=NULL,accepted_plan_revision=NULL WHERE id=?1",
             [graph_id],
         )
         .unwrap();

@@ -155,19 +155,23 @@ impl ProtocolOperation {
                 "Read the pull request bound to this managed run. owner, repo, and pullNumber \
                  must name exactly that pull request. Methods: get (details), get_diff (the \
                  diff in bounded pages), get_files, get_review_comments, get_reviews, and \
-                 get_comments (general comments), each paged by page/perPage. Results are \
+                 get_comments (general comments), and get_check_runs (CI checks on the PR's \
+                 current head, with the job_id of each GitHub Actions job), each paged by \
+                 page/perPage; get_job_logs (jobId required) returns a bounded failure \
+                 excerpt of one failed Actions job on the current head. Results are \
                  size-bounded: truncated=true marks clipped text or omitted items, and \
                  has_next_page asks for the next page. The daemon performs the read; a call \
                  still running after a short wait returns its operationId for \
                  github_operation_read.",
                 github_schema(
                     json!({
-                        "method": {"type":"string","enum":["get","get_diff","get_files","get_review_comments","get_reviews","get_comments"]},
+                        "method": {"type":"string","enum":["get","get_diff","get_files","get_review_comments","get_reviews","get_comments","get_check_runs","get_job_logs"]},
                         "owner": bounded_string(1, 100),
                         "repo": bounded_string(1, 100),
                         "pullNumber": positive_integer(),
                         "page": {"type":"integer","minimum":1,"maximum":100},
-                        "perPage": {"type":"integer","minimum":1,"maximum":100}
+                        "perPage": {"type":"integer","minimum":1,"maximum":100},
+                        "jobId": positive_integer()
                     }),
                     &["method", "owner", "repo", "pullNumber"],
                 ),
@@ -1497,6 +1501,10 @@ fn tool_error(code: &str) -> CallToolResult {
         "unauthorized" => "run authority rejected",
         "forbidden_operation" => "tool is forbidden for the current run phase",
         "operation_unavailable" => "tool execution is not available in this delivery",
+        "attempt_generation_superseded" => {
+            "collaboration attempt belongs to an earlier task generation or review head"
+        }
+        "attempt_not_active" => "collaboration attempt is no longer active",
         "operation_not_found" => "operation not found",
         "operation_rejected" => "operation read rejected",
         "invalid_operation" => "tool request rejected",
@@ -2247,6 +2255,23 @@ fn required_env(name: &str, max_bytes: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each stale-attempt cause keeps its own tool-error text instead of the
+    /// generic fallback.
+    #[test]
+    fn stale_attempt_codes_render_distinct_tool_errors() {
+        let text = |code: &str| serde_json::to_value(tool_error(code)).unwrap().to_string();
+        let fallback = text("unknown_code");
+        let superseded = text("attempt_generation_superseded");
+        let not_active = text("attempt_not_active");
+        assert!(
+            superseded.contains("earlier task generation"),
+            "{superseded}"
+        );
+        assert!(not_active.contains("no longer active"), "{not_active}");
+        assert_ne!(superseded, fallback);
+        assert_ne!(not_active, fallback);
+    }
 
     /// The adapter's per-phase inventory, which the launch-time role-tool
     /// check reads through `advertised_tool_names`, is exactly the endpoint's
