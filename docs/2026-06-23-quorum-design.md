@@ -2537,6 +2537,41 @@ return available usage, and be killed and reaped as a process group. A runner ma
 select work, change lifecycle state directly, formally approve or merge, mark a task
 done, or redefine review policy.
 
+#### Managed-run environment
+
+One policy, `runner::ManagedRunEnv`, is created per spawned provider process and is held
+by its process wrapper for the child's lifetime. Every spawn path (Claude, Codex, Grok and
+external) calls `ManagedRunEnv::apply` after the spec environment and every
+provider-specific edit, including Grok's managed `HOME`/`XDG_CONFIG_HOME` remap. Nothing
+changes the environment after that call except the process-tree marker. The policy does three things:
+
+- It removes ambient GitHub, Quorum-home and operator authority
+  (`MANAGED_RUN_REMOVED_ENV`).
+- It sets `GH_CONFIG_DIR` to a fresh, empty, owner-only (0700) directory, so an ambient
+  `gh` login is unusable.
+- It sets `GIT_CONFIG_GLOBAL` to a run-private, owner-only copy of the daemon's effective
+  global git config: a 0600 file inside a 0700 tempdir. A `git config --global` write from
+  the agent changes only that copy and never the host file. Git reads `GIT_CONFIG_GLOBAL`
+  ahead of `HOME`, so a provider `HOME` remap does not bypass the copy.
+
+The copy is seeded at spawn, using git's own global lookup in the daemon environment. If
+`GIT_CONFIG_GLOBAL` is set, only that file is read. Otherwise git reads
+`$XDG_CONFIG_HOME/git/config` (or `~/.config/git/config`) and then `~/.gitconfig`, and
+the copy contains both in that order because git loads both. Identity, `credential.helper`
+and every other setting are copied verbatim, so host credential helpers keep working. Some
+include directives depend on the file's location or on `HOME`, and these are rewritten to
+absolute paths so the copy resolves them exactly as the original did:
+
+- relative and `~/` values of `include.path` and `includeIf.*.path`;
+- `./` and `~/` patterns in `includeIf "gitdir[/i]:…"` conditions.
+
+Without this rewrite, an include such as `path = .gitconfig.local` would resolve inside the
+run tempdir and would be skipped silently. A missing host file contributes nothing, and
+having no source at all produces an empty run file. An unreadable or malformed host file
+fails the spawn loudly; the run never falls back to the host file. Both private locations
+are removed when the `ManagedRunEnv` drops at run cleanup. External runner specs may not
+map either `GH_CONFIG_DIR` or `GIT_CONFIG_GLOBAL`.
+
 ### Internal run contract
 
 Role orchestration starts a turn with the smallest provider-neutral request consumed by

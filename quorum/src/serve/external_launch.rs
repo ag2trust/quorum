@@ -31,7 +31,7 @@ pub const SESSION_DIR_ENV: &str = "QUORUM_SESSION_DIR";
 /// (`external_runner_spec.rs`, `check_env_name`) already refuses them; this
 /// launch-time check keeps a spec that bypassed validation from reaching the
 /// child with one.
-const REFUSED_ENV_NAMES: &[&str] = &["PATH", "HOME", "GH_CONFIG_DIR"];
+const REFUSED_ENV_NAMES: &[&str] = &["PATH", "HOME", "GH_CONFIG_DIR", "GIT_CONFIG_GLOBAL"];
 const REFUSED_ENV_PREFIXES: &[&str] = &["QUORUM_", "LD_", "DYLD_"];
 
 /// Spec "Access levels": the access level follows the managed launch role.
@@ -252,7 +252,8 @@ pub fn environment(
 }
 
 /// Apply the layered environment to `command`, with `ManagedRunEnv` last so
-/// its removals and private `GH_CONFIG_DIR` win over every earlier layer. A
+/// its removals, private `GH_CONFIG_DIR` and private `GIT_CONFIG_GLOBAL` win
+/// over every earlier layer. A
 /// run without a slot directory never inherits [`SESSION_DIR_ENV`] from the
 /// daemon's own environment either.
 pub(crate) fn configure_environment(
@@ -716,6 +717,7 @@ mod tests {
             "PATH",
             "HOME",
             "GH_CONFIG_DIR",
+            "GIT_CONFIG_GLOBAL",
             "GH_TOKEN",
             "QUORUM_HOME",
             "QUORUM_RUN_ID",
