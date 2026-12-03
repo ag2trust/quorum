@@ -4243,8 +4243,10 @@ fetches, merges, and rebuilds. The same precedence applies to
 Several supervisor processes sharing one checkout serialize the
 fetch/fast-forward-merge/`dev-install.sh` sequence under a lock scoped to
 that checkout's git dir (`flock(1)` on `.git/quorum-self-update.lock`, or a
-`mkdir`-based `.git/quorum-self-update.lock.d` fallback when `flock` is
-unavailable). Acquisition waits up to `QUORUM_BUILD_TIMEOUT` seconds
+pid-file fallback at `.git/quorum-self-update.lock.pid` — created via the
+shell's own `noclobber` `O_CREAT|O_EXCL` open, not an external `mkdir`, whose
+behavior on racing `EEXIST` is unreliable across coreutils implementations —
+when `flock` is unavailable). Acquisition waits up to `QUORUM_BUILD_TIMEOUT` seconds
 (default 300); on timeout, the supervisor alerts and relaunches the old
 binary without fetching or building — it does not retry until a new
 self-update exit signals again. A no-op fast-forward merge (another
