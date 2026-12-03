@@ -164,8 +164,10 @@ and any `agent_bin` substituted for it — supersedes the earlier split of stdio
 in-container agents and a separately started `--listen` HTTP server for agents outside the
 container. The transport is stateless: every `tools/list` and tool call is authorized and resolved
 against the daemon endpoint from the bearer alone, so a live phase change (e.g., worker to rework)
-needs no push notification or control-frame handoff, and the adapter itself keeps no session
-state and is neither durable authority nor a second source of coordination state. It forwards
+needs no push notification or control-frame handoff for authority, and the adapter itself keeps
+no session state and is neither durable authority nor a second source of coordination state.
+Statelessness does not refresh a client's cached tool list, which is why a worker's advertised
+inventory is the same in both of its phases (see *Worker inventory across phases* below). It forwards
 closed typed requests to a narrow local daemon endpoint, SQLite holds every durable operation
 request and binding, and `quorum serve` executes remote GitHub work outside transactions. If the
 listener cannot bind, managed launches are refused loudly; there is no stdio fallback, and the
@@ -174,6 +176,64 @@ unaffected by this decision: they still declare `quorum agent-mcp` as their own 
 the GitHub collaboration MCP technical spec). Restricted internal model roles receive no MCP. The
 separate orchestrator MCP below has its own listener and authentication and is not implied by
 this agent interface.
+
+### Worker inventory across phases
+
+Decision (task #527): a worker run is advertised the **union** of the initial-worker and
+rework-worker inventories from its first `tools/list`, on both transports, and per-phase authority
+is enforced only at call time by the daemon endpoint. Reviewer and planner advertisements are
+unchanged and still equal their phase authority exactly.
+
+Root cause (**Verified**). Session Hinge-khh5 (#522) kept the initial-worker inventory through
+pre-review CI rework because the client never re-listed, not because the phase was derived
+wrongly:
+
+- Phase derivation is correct. `resolve_live_run_context`
+  (`quorum-core/src/capabilities.rs`) yields `ReworkWorker` for a `working`/`rework` worker task
+  whose durable PR exists, and the endpoint inventory answers that phase
+  (`capabilities.rs` unit test `resolve_live_worker_derives_initial_and_rework_context`; the HTTP test
+  `pull_request_read_and_comment_run_through_the_daemon_executor` lists and calls after the
+  task enters rework).
+- Claude is a `TurnMode::PersistentChild` (`quorum/src/serve/runner.rs`, `turn_mode`), and
+  pre-review CI remediation feeds the rework prompt into that same live process
+  (`deliver_pre_review_remediation` → `feed_worker_turn`, `quorum/src/serve/mod.rs`). No new
+  MCP session starts.
+- The HTTP transport cannot carry `notifications/tools/list_changed` and so does not advertise
+  `listChanged` (`get_info`, `quorum/src/agent_mcp.rs`); the stdio watcher
+  (`notify_phase_changes`) exists only on stdio, which Claude does not use.
+- Observed with the real Claude CLI 2.1.326 against the real daemon endpoint and HTTP listener,
+  with phase-exact advertisement temporarily restored: every Messages request across the initial
+  turn, the DB transition into rework, and the following rework turn offered exactly
+  `delivery_report_write`, `submit_work`, `react`, `task_note`. The client never re-fetched the
+  inventory, so `pull_request_read` was unavailable in rework.
+
+Why union with call-time enforcement rather than the alternatives. A phase-derivation fix has
+nothing to fix. Relying on client refresh is not possible over stateless HTTP and would leave
+correctness to provider behavior that Quorum cannot observe. A worker continued into rework can use
+only the tools it was offered at launch, so those tools have to be offered from the start.
+Advertising grants nothing: `ProtocolOperation::authorize`
+(`quorum/src/serve/agent_endpoint.rs`) re-derives the live phase on every protocol call and
+refuses an out-of-phase operation with `forbidden_operation` before anything is queued. A
+rework-only operation called by an initial worker gets the message "operation is available to a
+worker only in rework, once its pull request exists". Any other out-of-phase call (for example a
+worker calling a pending-review tool) gets "operation is not available to this run". The
+endpoint's own `inventory` answer stays phase-exact. The adapter still checks it against
+`expected_inventory`, and `advertised_operations` derives the union from it. The launch-time
+role-tool check (`AgentMcpRole::required_tools`) now requires the rework operations
+(`pull_request_read`, `add_issue_comment`, `add_reply_to_pull_request_comment`,
+`github_operation_read`, `delivery_report_write`) in both worker phases. A launch whose wiring
+could not offer them is refused before the worker spawns. The stdio `tools/list_changed` hint
+remains, but nothing depends on it.
+
+Provider-boundary evidence. The env-gated real-binary test
+`real_claude_worker_continued_into_rework_reads_check_runs_over_http_agent_mcp`
+(`quorum/tests/claude_agent_mcp_http.rs`, skipped without `claude` on PATH, no token spend via a
+local fake Messages API) runs the real CLI as one persistent stream-json worker over the HTTP
+agent MCP. While the run is an initial worker, `pull_request_read method=get_check_runs` is
+refused with the rework reason and nothing is queued. The test then moves the task into rework
+with PR 77. On the next turn, fed to the same process, the same call is executed by the daemon
+and returns the check rollup. Exactly one `github_agent_operations` row is written. The test
+passed with Claude Code 2.1.326.
 
 ## Orchestrator MCP
 

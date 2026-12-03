@@ -166,6 +166,29 @@ impl ProtocolOperation {
             LiveRunPhase::Reviewer => !matches!(self, Self::DeliveryReportWrite),
         }
     }
+
+    /// The call-time phase gate every protocol operation passes. A worker is
+    /// advertised the union of both worker phases (a persistent provider
+    /// never re-lists its tools when its run enters rework), so this check,
+    /// not the advertised list, is what keeps a rework-only operation from an
+    /// initial-worker run.
+    fn authorize(self, phase: LiveRunPhase) -> std::result::Result<(), EndpointFailure> {
+        if self.allowed_in(phase) {
+            Ok(())
+        } else if phase == LiveRunPhase::InitialWorker
+            && self.allowed_in(LiveRunPhase::ReworkWorker)
+        {
+            Err(EndpointFailure::new(
+                "forbidden_operation",
+                "operation is available to a worker only in rework, once its pull request exists",
+            ))
+        } else {
+            Err(EndpointFailure::new(
+                "forbidden_operation",
+                "operation is not available to this run",
+            ))
+        }
+    }
 }
 
 /// The protocol operations the endpoint authorizes in `phase`, in inventory
@@ -1168,12 +1191,7 @@ fn process_request_blocking(
             ..
         } => {
             let context = resolve_any_role(&tx, &request.capability)?;
-            if !operation.allowed_in(context.phase) {
-                return Err(EndpointFailure::new(
-                    "forbidden_operation",
-                    "operation is not available to this run",
-                ));
-            }
+            operation.authorize(context.phase)?;
             // The admitted GitHub tools were routed before this transaction
             // opened; what remains here is the operation read and any tool
             // whose delivery slice has not landed.
@@ -1848,12 +1866,7 @@ fn resolve_github_context(
             .map_err(|_| EndpointFailure::new("internal", "request processing failed"))?;
         resolve_any_role(&tx, capability)?
     };
-    if !operation.allowed_in(context.phase) {
-        return Err(EndpointFailure::new(
-            "forbidden_operation",
-            "operation is not available to this run",
-        ));
-    }
+    operation.authorize(context.phase)?;
     let pr = context.pr.ok_or(EndpointFailure::new(
         "forbidden_operation",
         "this run has no bound pull request",
@@ -4478,6 +4491,56 @@ mod tests {
         assert_eq!(names(LiveRunPhase::ReworkWorker).len(), 5);
         assert_eq!(names(LiveRunPhase::Reviewer).len(), 7);
         assert!(!names(LiveRunPhase::Reviewer).contains(&ProtocolOperation::DeliveryReportWrite));
+    }
+
+    /// The call-time gate names why a rework-only operation is refused to an
+    /// initial worker, and refuses every other out-of-phase call generically.
+    #[test]
+    fn out_of_phase_operations_are_refused_with_a_clear_reason() {
+        let refusal = |operation: ProtocolOperation, phase| {
+            let failure = operation.authorize(phase).expect_err("out of phase");
+            (failure.code, failure.message.into_owned())
+        };
+        for operation in phase_operations(LiveRunPhase::ReworkWorker) {
+            if operation == ProtocolOperation::DeliveryReportWrite {
+                assert!(operation.authorize(LiveRunPhase::InitialWorker).is_ok());
+                continue;
+            }
+            assert_eq!(
+                refusal(operation, LiveRunPhase::InitialWorker),
+                (
+                    "forbidden_operation",
+                    "operation is available to a worker only in rework, once its pull \
+                     request exists"
+                        .to_string()
+                ),
+                "{operation:?}"
+            );
+            assert!(operation.authorize(LiveRunPhase::ReworkWorker).is_ok());
+        }
+        for (operation, phase) in [
+            (
+                ProtocolOperation::PullRequestReviewWrite,
+                LiveRunPhase::InitialWorker,
+            ),
+            (
+                ProtocolOperation::ResolveReviewThread,
+                LiveRunPhase::ReworkWorker,
+            ),
+            (
+                ProtocolOperation::DeliveryReportWrite,
+                LiveRunPhase::Reviewer,
+            ),
+        ] {
+            assert_eq!(
+                refusal(operation, phase),
+                (
+                    "forbidden_operation",
+                    "operation is not available to this run".to_string()
+                ),
+                "{operation:?} {phase:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

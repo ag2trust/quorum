@@ -489,11 +489,20 @@ fn stdio_shell_is_tools_only_live_scoped_and_performs_no_github_work() {
     let initial = worker.request(2, "tools/list", json!({}));
     // stdio advertises the same signalling tools as HTTP, so a stdio
     // provider never needs a shell fallback for a signal its role relies on.
-    assert_eq!(
-        tool_names(&initial),
-        vec!["delivery_report_write", "submit_work", "react", "task_note"]
-    );
-    let schema = &initial["result"]["tools"][0]["inputSchema"];
+    // A worker is advertised the union of both worker phases from its first
+    // listing; the endpoint gates each call by the run's current phase.
+    let worker_inventory = vec![
+        "pull_request_read",
+        "add_issue_comment",
+        "add_reply_to_pull_request_comment",
+        "github_operation_read",
+        "delivery_report_write",
+        "submit_work",
+        "react",
+        "task_note",
+    ];
+    assert_eq!(tool_names(&initial), worker_inventory);
+    let schema = &tool(&initial, "delivery_report_write")["inputSchema"];
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(
         schema["required"],
@@ -533,6 +542,26 @@ fn stdio_shell_is_tools_only_live_scoped_and_performs_no_github_work() {
         }),
     );
     assert_tool_error(&initial_read, "tool is forbidden for the current run phase");
+    // Listed, but refused at call time until the run reaches rework.
+    let initial_checks = worker.request(
+        23,
+        "tools/call",
+        json!({
+            "name":"pull_request_read",
+            "arguments":{"method":"get_check_runs","owner":"test","repo":"repo","pullNumber":42}
+        }),
+    );
+    assert_eq!(
+        initial_checks["result"]["isError"], true,
+        "{initial_checks:#}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(tool_text(&initial_checks)).unwrap(),
+        json!({
+            "code":"forbidden_operation",
+            "message":"operation is available to a worker only in rework, once its pull request exists"
+        })
+    );
 
     let unknown = worker.request(
         5,
@@ -575,19 +604,8 @@ fn stdio_shell_is_tools_only_live_scoped_and_performs_no_github_work() {
     let notification = worker.wait_for_notification("notifications/tools/list_changed");
     assert!(notification.get("id").is_none());
     let rework = worker.request(8, "tools/list", json!({}));
-    assert_eq!(
-        tool_names(&rework),
-        vec![
-            "pull_request_read",
-            "add_issue_comment",
-            "add_reply_to_pull_request_comment",
-            "github_operation_read",
-            "delivery_report_write",
-            "submit_work",
-            "react",
-            "task_note"
-        ]
-    );
+    // Same inventory: a client that ignored the notification loses nothing.
+    assert_eq!(tool_names(&rework), worker_inventory);
 
     let read_schema = &tool(&rework, "github_operation_read")["inputSchema"];
     assert_eq!(read_schema["required"], json!(["attemptId", "operationId"]));
