@@ -637,6 +637,18 @@ pub enum Command {
         /// tasks stalled with no active worker/reviewer. Default: off.
         #[arg(long)]
         doctor_enabled: bool,
+        /// Author/committer name for commits the daemon's own git merges create
+        /// (branch sync, remediation/continuation base merges). Requires
+        /// --commit-identity-email. Overrides [commit_identity] name/email in the
+        /// config file. Default: the host's global git identity
+        /// (git config --global user.name / user.email), read once at startup.
+        /// When no identity resolves, serve exits 2 at startup.
+        #[arg(long, requires = "commit_identity_email")]
+        commit_identity_name: Option<String>,
+        /// Author/committer email for daemon merge commits. Requires
+        /// --commit-identity-name. See --commit-identity-name.
+        #[arg(long, requires = "commit_identity_name")]
+        commit_identity_email: Option<String>,
     },
     /// Stream rendered events from an agent's session log. Resolves the agent's
     /// in-flight session log via the journal, else the newest retained session

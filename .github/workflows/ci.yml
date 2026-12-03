@@ -43,6 +43,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # `quorum serve` resolves its merge commit identity at startup and
+      # falls back to the host global git identity; daemon tests rely on it.
+      - name: Configure git for test repos
+        run: |
+          git config --global user.email "ci@test.com"
+          git config --global user.name "CI"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Compile once, then keep the existing four-thread budget split across

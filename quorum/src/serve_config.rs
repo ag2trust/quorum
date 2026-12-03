@@ -276,6 +276,10 @@ declare_serve_file_config! {
     orchestrator_mcp_listen: Option<std::net::SocketAddr>,
     /// The one external CLI declaration. Restart-only.
     external_runner: Option<crate::external_runner_spec::ExternalRunnerFile>,
+    /// `[commit_identity]`: author/committer for commits the daemon's own git
+    /// merges create. Unset falls back to the host's global git identity,
+    /// captured once at startup. Restart-only.
+    commit_identity: Option<CommitIdentityFileConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +374,7 @@ const SERVE_FILE_CONFIG_KEY_REGISTRY: &[(&str, ConfigKeyDisposition)] = &[
     ("agent_mcp_allowed_hosts", ConfigKeyDisposition::Runtime),
     ("orchestrator_mcp_listen", ConfigKeyDisposition::Runtime),
     ("external_runner", ConfigKeyDisposition::RestartOnly),
+    ("commit_identity", ConfigKeyDisposition::RestartOnly),
     #[cfg(test)]
     ("test_only_unconsumed", ConfigKeyDisposition::Deprecated),
 ];
@@ -622,6 +627,193 @@ impl Default for GrokResolvedConfig {
     }
 }
 
+/// `[commit_identity]` in serve config. Both parts are required when the
+/// table is present, so an identity is never assembled from two sources.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommitIdentityFileConfig {
+    pub name: String,
+    pub email: String,
+}
+
+/// Where the resolved daemon commit identity came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitIdentitySource {
+    Flag,
+    File,
+    /// `git config --global user.name` / `user.email`, read once at startup.
+    HostGlobal,
+}
+
+impl CommitIdentitySource {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Flag => "--commit-identity-name/--commit-identity-email",
+            Self::File => "serve config [commit_identity]",
+            Self::HostGlobal => "host global git config",
+        }
+    }
+}
+
+/// The resolved daemon commit identity and its source, for the startup banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCommitIdentity {
+    pub identity: crate::serve::worktree::CommitIdentity,
+    pub source: CommitIdentitySource,
+}
+
+impl std::fmt::Display for ResolvedCommitIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} <{}> ({})",
+            self.identity.name,
+            self.identity.email,
+            self.source.describe()
+        )
+    }
+}
+
+/// How to fix an unresolvable identity; every startup refusal names it.
+const COMMIT_IDENTITY_REMEDY: &str = "set [commit_identity] name and email in the serve config \
+     (or --commit-identity-name and --commit-identity-email), or configure the host's global \
+     git identity (git config --global user.name / user.email)";
+
+/// Reject a commit identity git would refuse or silently rewrite: an empty
+/// part, surrounding whitespace, control characters, or angle brackets; and
+/// an email that is not a single `local@domain` token.
+pub fn validate_commit_identity(
+    name: &str,
+    email: &str,
+    source: CommitIdentitySource,
+) -> Result<()> {
+    let key = |part: &str| match source {
+        CommitIdentitySource::Flag => format!("--commit-identity-{part}"),
+        CommitIdentitySource::File => format!("commit_identity.{part}"),
+        CommitIdentitySource::HostGlobal => format!("host global git user.{part}"),
+    };
+    for (part, value) in [("name", name), ("email", email)] {
+        let problem = if value.trim().is_empty() {
+            Some("must not be empty")
+        } else if value.trim() != value {
+            Some("must not have leading or trailing whitespace")
+        } else if value.chars().any(char::is_control) {
+            Some("must not contain control characters")
+        } else if value.contains(['<', '>']) {
+            Some("must not contain '<' or '>'")
+        } else if part == "email"
+            && (value.chars().any(char::is_whitespace)
+                || value.matches('@').count() != 1
+                || value.starts_with('@')
+                || value.ends_with('@'))
+        {
+            Some("must be a single local@domain address without whitespace")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return Err(QuorumError::Usage(format!(
+                "daemon commit identity: {} {problem}; {COMMIT_IDENTITY_REMEDY}",
+                key(part)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the identity the daemon applies to its own merge commits:
+/// explicit flags, then the `[commit_identity]` table, then the host's global
+/// git identity via `host` (called only when neither is configured). An
+/// unresolvable or invalid identity is a usage error, so `serve` fails at
+/// startup instead of mid-sync.
+pub fn resolve_commit_identity(
+    flag: Option<(&str, &str)>,
+    file: Option<&CommitIdentityFileConfig>,
+    host: impl FnOnce() -> Result<(Option<String>, Option<String>)>,
+) -> Result<ResolvedCommitIdentity> {
+    let (name, email, source) = if let Some((name, email)) = flag {
+        (
+            name.to_string(),
+            email.to_string(),
+            CommitIdentitySource::Flag,
+        )
+    } else if let Some(file) = file {
+        (
+            file.name.clone(),
+            file.email.clone(),
+            CommitIdentitySource::File,
+        )
+    } else {
+        let (name, email) = host()?;
+        let missing: Vec<&str> = [("user.name", &name), ("user.email", &email)]
+            .into_iter()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key)
+            .collect();
+        if !missing.is_empty() {
+            let verb = if missing.len() == 1 { "is" } else { "are" };
+            return Err(QuorumError::Usage(format!(
+                "serve cannot resolve the daemon commit identity: no [commit_identity] is \
+                 configured and host global git {} {verb} unset; {COMMIT_IDENTITY_REMEDY}",
+                missing.join(" and ")
+            )));
+        }
+        (
+            name.unwrap_or_default(),
+            email.unwrap_or_default(),
+            CommitIdentitySource::HostGlobal,
+        )
+    };
+    validate_commit_identity(&name, &email, source)?;
+    Ok(ResolvedCommitIdentity {
+        identity: crate::serve::worktree::CommitIdentity { name, email },
+        source,
+    })
+}
+
+/// Read the host's global git identity (`git config --global`). `envs` is
+/// applied to the git child only; tests use it to point `GIT_CONFIG_GLOBAL`
+/// at a temporary file. An unset key is `None`; any other git failure is an
+/// error, never an implicit identity.
+pub fn host_global_git_identity(
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> Result<(Option<String>, Option<String>)> {
+    let read = |key: &str| -> Result<Option<String>> {
+        let mut command = quorum_core::git::git_command("git");
+        command
+            .args(["config", "--global", "--get", key])
+            .stdin(std::process::Stdio::null());
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        let out = command.output().map_err(|error| {
+            QuorumError::Io(format!(
+                "cannot run git to read host global {key} for the daemon commit identity: {error}"
+            ))
+        })?;
+        match out.status.code() {
+            Some(0) => {
+                let value = String::from_utf8(out.stdout).map_err(|_| {
+                    QuorumError::Usage(format!(
+                        "daemon commit identity: host global git {key} is not valid UTF-8; \
+                         {COMMIT_IDENTITY_REMEDY}"
+                    ))
+                })?;
+                let value = value.strip_suffix('\n').unwrap_or(&value);
+                Ok(Some(value.to_string()))
+            }
+            Some(1) => Ok(None),
+            _ => Err(QuorumError::Usage(format!(
+                "daemon commit identity: git config --global --get {key} failed ({}): {}; \
+                 {COMMIT_IDENTITY_REMEDY}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    };
+    Ok((read("user.name")?, read("user.email")?))
+}
+
 /// The default agent MCP bind: loopback, kernel-assigned port.
 pub const DEFAULT_AGENT_MCP_LISTEN: std::net::SocketAddr =
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
@@ -745,6 +937,13 @@ pub fn load(path: &Path, explicit: bool) -> Result<ServeFileConfig> {
             validate_sync_pairs(&cfg.sync_pairs)?;
             resolve_resource_monitor_config(&cfg)?;
             resolve_external_runner(&cfg)?;
+            if let Some(identity) = &cfg.commit_identity {
+                validate_commit_identity(
+                    &identity.name,
+                    &identity.email,
+                    CommitIdentitySource::File,
+                )?;
+            }
             warn_for_deprecated_keys(&s)?;
             Ok(cfg)
         }
@@ -903,6 +1102,7 @@ fn restart_only_key_changed(
 ) -> bool {
     match key {
         "session_base" => running.session_base != candidate.session_base,
+        "commit_identity" => running.commit_identity != candidate.commit_identity,
         "external_runner" => {
             let filled =
                 |cfg: &ServeFileConfig| cfg.external_runner.as_ref().map(|f| f.with_defaults());
@@ -1781,6 +1981,7 @@ pub struct BannerData<'a> {
     pub disk_critical_free_gib: &'a Sourced<u64>,
     pub memory_warn_available_pct: &'a Sourced<u8>,
     pub memory_critical_available_pct: &'a Sourced<u8>,
+    pub commit_identity: &'a ResolvedCommitIdentity,
 }
 
 /// Format the startup banner showing resolved config + sources.
@@ -1809,6 +2010,10 @@ pub fn banner(d: &BannerData<'_>) -> String {
     lines.push(format!("  repo_dir:                  {}", d.repo_dir));
     lines.push(format!("  worktree_base:             {}", d.worktree_base));
     lines.push(format!("  base_branch:               {}", d.base_branch));
+    lines.push(format!(
+        "  commit_identity:           {}",
+        d.commit_identity
+    ));
     lines.push(format!(
         "  self_update_branch:        {}",
         d.self_update_branch
@@ -2442,6 +2647,194 @@ primary = 100
             msg.contains("bogus_key"),
             "error should name the bad key: {msg}"
         );
+    }
+
+    fn commit_identity_file(source: &str) -> Result<ServeFileConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        std::fs::write(&path, format!("{source}{VALID_ROUTING}")).unwrap();
+        load(&path, true)
+    }
+
+    #[test]
+    fn commit_identity_key_parses_when_present_and_is_optional() {
+        let cfg = commit_identity_file(
+            "[commit_identity]\nname = \"ag2trust-dev\"\nemail = \"dev@example.invalid\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.commit_identity,
+            Some(CommitIdentityFileConfig {
+                name: "ag2trust-dev".into(),
+                email: "dev@example.invalid".into(),
+            })
+        );
+        // Additive: a config without the table still parses and validates.
+        assert_eq!(
+            commit_identity_file("cap = 2\n").unwrap().commit_identity,
+            None
+        );
+    }
+
+    #[test]
+    fn commit_identity_key_rejects_malformed_or_empty_values() {
+        for (source, needle) in [
+            ("[commit_identity]\nname = \"n\"\n", "email"),
+            ("[commit_identity]\nemail = \"e@x\"\n", "name"),
+            (
+                "[commit_identity]\nname = \"n\"\nemail = \"e@x\"\nsigning = 1\n",
+                "signing",
+            ),
+            (
+                "[commit_identity]\nname = \"\"\nemail = \"e@x\"\n",
+                "commit_identity.name",
+            ),
+            (
+                "[commit_identity]\nname = \"  \"\nemail = \"e@x\"\n",
+                "commit_identity.name",
+            ),
+            (
+                "[commit_identity]\nname = \"n\"\nemail = \"\"\n",
+                "commit_identity.email",
+            ),
+            (
+                "[commit_identity]\nname = \"a\\nb\"\nemail = \"e@x\"\n",
+                "commit_identity.name",
+            ),
+            (
+                "[commit_identity]\nname = \"<n>\"\nemail = \"e@x\"\n",
+                "commit_identity.name",
+            ),
+            (
+                "[commit_identity]\nname = \" n\"\nemail = \"e@x\"\n",
+                "commit_identity.name",
+            ),
+            (
+                "[commit_identity]\nname = \"n\"\nemail = \"no-at-sign\"\n",
+                "commit_identity.email",
+            ),
+            (
+                "[commit_identity]\nname = \"n\"\nemail = \"a b@x\"\n",
+                "commit_identity.email",
+            ),
+            (
+                "[commit_identity]\nname = \"n\"\nemail = \"a@b@c\"\n",
+                "commit_identity.email",
+            ),
+            ("commit_identity = \"n <e@x>\"\n", "commit_identity"),
+        ] {
+            let err = commit_identity_file(source).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{source:?}: {err}");
+            assert!(err.to_string().contains(needle), "{source:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn commit_identity_is_restart_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        let write = |name: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[commit_identity]\nname = \"{name}\"\nemail = \"{name}@x\"\n{VALID_ROUTING}"
+                ),
+            )
+            .unwrap();
+        };
+        write("a");
+        let mut running = load(&path, true).unwrap();
+        write("b");
+        let err = reload(&mut running, &path).unwrap_err();
+        assert!(err.to_string().contains("commit_identity"), "{err}");
+        assert_eq!(running.commit_identity.unwrap().name, "a");
+    }
+
+    fn no_host() -> Result<(Option<String>, Option<String>)> {
+        panic!("host identity must not be read when one is configured")
+    }
+
+    #[test]
+    fn commit_identity_resolution_prefers_flag_then_file_then_host() {
+        let file = CommitIdentityFileConfig {
+            name: "File".into(),
+            email: "file@example.invalid".into(),
+        };
+        let flag =
+            resolve_commit_identity(Some(("Flag", "flag@example.invalid")), Some(&file), no_host)
+                .unwrap();
+        assert_eq!(flag.source, CommitIdentitySource::Flag);
+        assert_eq!(flag.identity.name, "Flag");
+        assert_eq!(flag.identity.email, "flag@example.invalid");
+
+        let from_file = resolve_commit_identity(None, Some(&file), no_host).unwrap();
+        assert_eq!(from_file.source, CommitIdentitySource::File);
+        assert_eq!(from_file.identity.name, "File");
+        assert_eq!(from_file.identity.email, "file@example.invalid");
+
+        let host = resolve_commit_identity(None, None, || {
+            Ok((Some("Host".into()), Some("host@example.invalid".into())))
+        })
+        .unwrap();
+        assert_eq!(host.source, CommitIdentitySource::HostGlobal);
+        assert_eq!(host.identity.name, "Host");
+
+        let bad_flag =
+            resolve_commit_identity(Some(("Flag", "")), Some(&file), no_host).unwrap_err();
+        assert_eq!(bad_flag.exit_code(), 2);
+        assert!(
+            bad_flag.to_string().contains("--commit-identity-email"),
+            "{bad_flag}"
+        );
+    }
+
+    #[test]
+    fn commit_identity_host_fallback_reads_the_global_config_from_the_git_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            "[user]\n\tname = Host Global\n\temail = host@example.invalid\n",
+        )
+        .unwrap();
+        let envs = [("GIT_CONFIG_GLOBAL", global.as_os_str())];
+        let resolved =
+            resolve_commit_identity(None, None, || host_global_git_identity(&envs)).unwrap();
+        assert_eq!(resolved.source, CommitIdentitySource::HostGlobal);
+        assert_eq!(resolved.identity.name, "Host Global");
+        assert_eq!(resolved.identity.email, "host@example.invalid");
+
+        // A configured identity wins over a resolvable host identity.
+        let file = CommitIdentityFileConfig {
+            name: "Configured".into(),
+            email: "configured@example.invalid".into(),
+        };
+        let configured =
+            resolve_commit_identity(None, Some(&file), || host_global_git_identity(&envs)).unwrap();
+        assert_eq!(configured.source, CommitIdentitySource::File);
+        assert_eq!(configured.identity.name, "Configured");
+    }
+
+    #[test]
+    fn commit_identity_unresolvable_without_config_or_host_identity_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty-gitconfig");
+        std::fs::write(&empty, "").unwrap();
+        let envs = [("GIT_CONFIG_GLOBAL", empty.as_os_str())];
+        let err =
+            resolve_commit_identity(None, None, || host_global_git_identity(&envs)).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let msg = err.to_string();
+        assert!(msg.contains("[commit_identity]"), "{msg}");
+        assert!(msg.contains("user.name and user.email are unset"), "{msg}");
+
+        let name_only = dir.path().join("name-only-gitconfig");
+        std::fs::write(&name_only, "[user]\n\tname = Only Name\n").unwrap();
+        let envs = [("GIT_CONFIG_GLOBAL", name_only.as_os_str())];
+        let err =
+            resolve_commit_identity(None, None, || host_global_git_identity(&envs)).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("user.email is unset"), "{err}");
     }
 
     #[test]
@@ -3709,10 +4102,23 @@ worktree_base = "/tmp/wt"
                 value: crate::resource_health::DEFAULT_MEMORY_CRITICAL_AVAILABLE_PCT,
                 source: Source::Default,
             },
+            commit_identity: &ResolvedCommitIdentity {
+                identity: crate::serve::worktree::CommitIdentity {
+                    name: "Daemon".into(),
+                    email: "daemon@example.invalid".into(),
+                },
+                source: CommitIdentitySource::HostGlobal,
+            },
         });
         assert!(
             b.contains("config file:               /path/to/config.toml"),
             "{b}"
+        );
+        assert!(
+            b.contains(
+                "commit_identity:           Daemon <daemon@example.invalid> (host global git config)"
+            ),
+            "commit identity should be shown with its source: {b}"
         );
         assert!(b.contains("8 (file)"), "cap should show file source: {b}");
         assert!(

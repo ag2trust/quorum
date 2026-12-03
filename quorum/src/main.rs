@@ -81,6 +81,13 @@ primary = 100
 # sync_pairs = [[\"main\", \"develop\"], [\"develop\", \"main\"]] # disabled when omitted
 # self_update_branch = \"main\" # daemon update poll; defaults to resolved base_branch
 
+## Daemon merge commit identity (branch sync, continuation base merges).
+## Default: host global git user.name/user.email read at startup; serve exits 2
+## when neither this table nor the host identity resolves. Restart-only.
+# [commit_identity]
+# name = \"Your Bot\"
+# email = \"bot@example.com\"
+
 ## Agent MCP (Streamable HTTP at http://<addr>/mcp, bearer = QUORUM_RUN_ID)
 # agent_mcp_listen = \"127.0.0.1:0\"     # default: loopback, ephemeral port
 # agent_mcp_allowed_hosts = [\"host:port\"] # required for a non-loopback bind
@@ -1556,6 +1563,8 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             self_update_source_dir,
             exit_when_gone,
             doctor_enabled,
+            commit_identity_name,
+            commit_identity_email,
         } => {
             // The orchestrator MCP token is not a daemon input. If the
             // operator exported it anyway, drop it here, before any thread
@@ -1786,6 +1795,15 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             let external_runner =
                 serve_config::resolve_external_runner(&file_cfg)?.map(std::sync::Arc::new);
             let agent_mcp = serve_config::resolve_agent_mcp(&file_cfg)?;
+            // Captured once, before any daemon work: an unresolvable identity
+            // fails startup instead of a later sync or remediation merge.
+            let commit_identity = serve_config::resolve_commit_identity(
+                commit_identity_name
+                    .as_deref()
+                    .zip(commit_identity_email.as_deref()),
+                file_cfg.commit_identity.as_ref(),
+                || serve_config::host_global_git_identity(&[]),
+            )?;
 
             // Print the resolved config banner.
             let banner_text = banner(&BannerData {
@@ -1823,6 +1841,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 disk_critical_free_gib: &r_disk_critical,
                 memory_warn_available_pct: &r_memory_warn,
                 memory_critical_available_pct: &r_memory_critical,
+                commit_identity: &commit_identity,
             });
             eprintln!(
                 "quorum serve: {}",
@@ -1944,6 +1963,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 agent_mcp_url: None,
                 review_publication: None,
                 external_runner,
+                commit_identity: commit_identity.identity,
             };
             Ok(serve::run_serve(config, agent_mcp)?)
         }
