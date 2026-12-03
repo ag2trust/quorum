@@ -186,8 +186,9 @@ streaming a bounded excerpt of its log. Both reuse the method's existing target 
 agent-chosen) and the same `page`/`perPage` paging bounds as the other `pull_request_read`
 methods. `get_check_runs` caps the rollup at `MAX_LISTED_CHECKS` (1000) entries; `get_job_logs`
 caps its excerpt at `MAX_JOB_LOG_EXCERPT_LINES` (80) lines and `MAX_JOB_LOG_EXCERPT_BYTES`
-(8 KiB), reusing the pre-review CI gate's own failure-digest bound
-(`quorum_core::ci_digest::DIGEST_MAX_BYTES`) rather than buffering a job's log whole. Per-phase
+(8 KiB) rather than buffering a job's log whole. These caps are held independently of the
+pre-review CI gate's own failure-digest bound (`quorum_core::ci_digest::DIGEST_MAX_BYTES`,
+4096 bytes); the two are separate constants. Per-phase
 authority is the same table as every other `pull_request_read` method: available to a reviewer
 and to a rework worker (a worker run with a durable bound PR), refused to an initial worker with
 `forbidden_operation`. The agent never receives a GitHub token or calls `gh` directly; the
