@@ -184,8 +184,9 @@ rollup of the bound PR's current head, and `get_job_logs` (`jobId`, as listed by
 streaming a bounded excerpt of its log. Both reuse the method's existing target binding
 (`owner`/`repo`/`pullNumber` are checked against the run's own daemon-derived PR, never
 agent-chosen). `get_check_runs` takes the same `page`/`perPage` paging bounds as the other
-`pull_request_read` methods, capping the rollup at `MAX_LISTED_CHECKS` (1000) entries.
-`get_job_logs` takes no paging arguments at all — it is instead bounded by
+`pull_request_read` methods, but is fail-closed rather than truncating: if the rollup exceeds
+`MAX_LISTED_CHECKS` (1000) entries on any page, the whole call errors instead of returning a
+partial page. `get_job_logs` takes no paging arguments at all — it is instead bounded by
 `MAX_JOB_LOG_EXCERPT_LINES` (80) lines and `MAX_JOB_LOG_EXCERPT_BYTES` (8 KiB) rather than
 buffering a job's log whole. These caps are held independently of the
 pre-review CI gate's own failure-digest bound (`quorum_core::ci_digest::DIGEST_MAX_BYTES`,
