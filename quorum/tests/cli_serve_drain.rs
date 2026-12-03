@@ -888,6 +888,194 @@ fn build_staleness_polls_self_update_branch_not_task_base() {
     handle.stop();
 }
 
+/// `--self-update-source-dir` redirects the build-staleness poll away from
+/// `repo_dir`. A managed repo that doesn't even have the self-update branch
+/// must not break staleness polling when a separate source dir carries it,
+/// and an advance in that source dir must still drain the daemon.
+#[test]
+fn self_update_source_dir_overrides_repo_dir_for_staleness_poll() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let source_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+
+    // The managed repo has no "main" branch at all; it must never be the
+    // target of the self-update staleness poll.
+    let repo = repo_dir.path().to_string_lossy().to_string();
+    Command::new("git")
+        .args(["-C", &repo, "init", "-b", "trunk"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["-C", &repo, "config", "user.email", "test@test.com"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["-C", &repo, "config", "user.name", "Test"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["-C", &repo, "commit", "--allow-empty", "-m", "init"])
+        .status()
+        .unwrap();
+
+    init_git_repo(source_dir.path());
+    let source_dir_str = source_dir.path().to_string_lossy().to_string();
+
+    let names_file = write_names_file(home.path());
+    Command::new(cargo_bin("quorum"))
+        .env("QUORUM_HOME", home.path())
+        .env("QUORUM_REPO", "test/repo")
+        .arg("init")
+        .status()
+        .unwrap();
+
+    let mut handle = ServeHandle::start(
+        home.path(),
+        repo_dir.path(),
+        wt_base.path(),
+        &names_file,
+        "true",
+        &[
+            "--self-update-drain",
+            "--self-update-source-dir",
+            &source_dir_str,
+            "--sha-poll-interval-secs",
+            "30",
+        ],
+    );
+
+    assert!(
+        handle.wait_for("decision=Current", 15),
+        "did not observe initial current build-staleness decision from the source dir: {:?}",
+        handle.lines
+    );
+    assert!(
+        handle
+            .lines
+            .iter()
+            .any(|line| line.contains(&format!("source_dir={source_dir_str}"))),
+        "staleness log did not report the resolved self-update source dir: {:?}",
+        handle.lines
+    );
+
+    Command::new("git")
+        .args([
+            "-C",
+            &source_dir_str,
+            "commit",
+            "--allow-empty",
+            "-m",
+            "advance main",
+        ])
+        .status()
+        .unwrap();
+
+    assert!(
+        handle.wait_for("decision=Behind", 45),
+        "did not observe build SHA advancement via the self-update source dir: {:?}",
+        handle.lines
+    );
+    let status = handle
+        .wait_exit(10)
+        .expect("serve did not exit after self-update drain");
+    assert_eq!(
+        status.code(),
+        Some(75),
+        "self-update drain via source dir must hand off to the supervisor with exit 75; lines: {:?}",
+        handle.lines
+    );
+}
+
+/// With `--self-update-source-dir` set, an advance on the managed repo's own
+/// branch must never be mistaken for a self-update: only the source dir is
+/// ever polled.
+#[test]
+fn self_update_source_dir_ignores_repo_dir_advance() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let source_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+
+    // Both start aligned with the running build, but only source_dir is ever
+    // supposed to be read by the staleness poll.
+    init_git_repo(repo_dir.path());
+    init_git_repo(source_dir.path());
+    let source_dir_str = source_dir.path().to_string_lossy().to_string();
+
+    let names_file = write_names_file(home.path());
+    Command::new(cargo_bin("quorum"))
+        .env("QUORUM_HOME", home.path())
+        .env("QUORUM_REPO", "test/repo")
+        .arg("init")
+        .status()
+        .unwrap();
+
+    let mut handle = ServeHandle::start(
+        home.path(),
+        repo_dir.path(),
+        wt_base.path(),
+        &names_file,
+        "true",
+        &[
+            "--self-update-drain",
+            "--self-update-source-dir",
+            &source_dir_str,
+            "--sha-poll-interval-secs",
+            "30",
+        ],
+    );
+
+    assert!(
+        handle.wait_for("decision=Current", 15),
+        "did not observe initial current build-staleness decision: {:?}",
+        handle.lines
+    );
+
+    // Advance the managed repo's own branch. If the poll ever fell back to
+    // repo_dir, this would look identical to a self-update and drain.
+    let repo = repo_dir.path().to_string_lossy().to_string();
+    Command::new("git")
+        .args([
+            "-C",
+            &repo,
+            "commit",
+            "--allow-empty",
+            "-m",
+            "advance repo_dir main",
+        ])
+        .status()
+        .unwrap();
+
+    // source_dir never advanced, so the next poll tick must still report
+    // Current; waiting for it both proves the point and drains the log
+    // lines emitted during the wait.
+    assert!(
+        handle.wait_for("decision=Current", 45),
+        "did not observe a second current decision after repo_dir advanced: {:?}",
+        handle.lines
+    );
+    assert!(
+        !handle
+            .lines
+            .iter()
+            .any(|line| line.contains("decision=Behind")),
+        "repo_dir advancing must not be read as self-update staleness: {:?}",
+        handle.lines
+    );
+    assert!(
+        !handle.lines.iter().any(|line| line.contains("DRAIN:")),
+        "repo_dir advancing must not trigger a drain when a source dir is set: {:?}",
+        handle.lines
+    );
+    assert!(
+        handle.child.try_wait().unwrap().is_none(),
+        "repo_dir advancing must not stop the daemon: {:?}",
+        handle.lines
+    );
+    handle.stop();
+}
+
 /// Trigger B's idle path: the daemon starts at build SHA A, origin/main
 /// advances to B, then the empty roster completes the self-update drain.
 /// The exit status, rather than a log line, is the supervisor handoff contract.

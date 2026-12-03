@@ -867,6 +867,22 @@ full idle window to react to the completion. Because activity can only be record
 while the slot is still under the busy ceiling, a persistent worker is reaped at most
 about `max_busy_idle_secs + max_idle_secs` after its last daemon-fed turn. At most 8
 self-continued turns are tolerated per daemon-fed turn.
+
+The two between-turn reap reasons are distinct, and one classification decides both the
+worker and reviewer watchdogs. A slot reaped while the busy ceiling was selected
+(outstanding work or an open self-continued turn) is logged as
+`WATCHDOG: worker X exceeded busy ceiling Ns on task #T (outstanding work: …)`, naming
+the launching command when the provider reported it. Its end reason is `busy_ceiling`,
+and its task note says the same. Only a plain-idle reap is a zombie (`idle_reaped`). A
+worker `busy_ceiling` reap requeues without spending a recovery attempt while the task's
+cumulative busy-ceiling slot time stays within `max_task_wall_secs`. That total is kept
+in `refs.busy_ceiling_wall_secs`, decided in the same immediate transaction as the
+`AgentFailed`, and cleared on the delivery handoff that also resets `recovery_attempts`.
+Past that total, or with no `max_task_wall_secs` configured, the reap is an ordinary
+charged failure, so the recovery budget still fails the task. When the next worker
+resumes a `busy_ceiling` recover ref, its resume note quotes the predecessor's
+outstanding command and elapsed time. It tells the worker to run that verification once
+in the foreground.
 A reviewer that already recorded its verdict and waits for its sticky re-review — task in
 `rework` (worker rework or CI remediation), in `merging` (merge failure resumes the
 reviewer), or `in-review` with the CI-gated `ResumeReviewer` still pending — is not an
@@ -905,6 +921,48 @@ setting is not an end-to-end wall-clock cap for the full task lifecycle.
 `max_turn_wall_secs` is deprecated and is no longer enforced as a per-turn wall-clock
 limit. Existing configurations may retain it as a compatibility alias for the idle
 setting, but new configurations must use `max_idle_secs`.
+
+### Managed process trees (`serve/proctree.rs`)
+
+Every managed agent runs in its own process group, and per-agent teardown is an
+immediate `killpg(SIGKILL)` of the spawn-time group. A descendant that calls `setsid` or
+`setpgid` escapes that group. The process-tree module closes the gap without extra
+privileges.
+
+- **Marker.** Each spawn gets a fresh random tree token (a v4 UUID, lowercase hex),
+  exported as `QUORUM_PROC_TREE`. Descendants inherit it across `fork`/`exec`,
+  `setsid`/`setpgid`, and reparenting. The value is a `:`-separated list. An inherited
+  marker keeps its valid tokens and the new token is appended, bounded at 16 entries with
+  the outermost dropped first, so agents of a nested daemon stay attributable to the
+  outer agent. A process belongs to a tree only when one list element equals the token
+  exactly.
+- **Discovery** is a bounded same-uid scan. Linux reads `/proc/<pid>/environ`, plus
+  `/proc/<pid>/stat` for state and `ppid`. macOS uses `proc_listallpids`,
+  `proc_pidinfo(PROC_PIDTBSDINFO)`, and `sysctl(KERN_PROCARGS2)`. Zombies are not members.
+  `ppid` ancestry from a marked member is a reporting-only secondary signal: those
+  processes are waited for or reported, but they are never signalled individually.
+- **Kill.** `kill_tree_now` is synchronous, with no sleep and no wait. It `SIGKILL`s the
+  spawn-time group only when the caller asks (the existing pgid-reuse guard stays with
+  the caller). It then `SIGKILL`s every member whose marker re-verifies immediately
+  before the signal. On Linux the check and the signal go through one pidfd, so a reused
+  pid is never hit. It never signals the daemon pid, the daemon's process group,
+  pid/pgid `<= 1`, or a process without this exact token, which covers every other
+  agent.
+- **Reap.** `reap_tree` repeats the marker kill and polls until no member remains. It is
+  bounded by the caller's deadline and by `TREE_REAP_TIMEOUT` (5 s), the only post-kill
+  wait bound. On timeout it logs the token, pgid, and survivor count and returns
+  `TimedOut { survivors }` instead of an error.
+- **No SIGTERM stage.** There is no per-agent grace delay. The daemon-level grace is
+  unchanged: the first `SIGINT`/`SIGTERM` enters drain, then `drain_timeout_secs`, then
+  force-kill.
+- **Rejected alternatives.** A per-agent cgroup or systemd scope is exact but Linux-only
+  and needs user-systemd delegation. A daemon-wide `PR_SET_CHILD_SUBREAPER` is
+  Linux-only and loses per-agent attribution, because orphans reparent to the daemon
+  anonymously.
+- **Limitations.** A descendant that scrubs its entire environment **and** leaves the
+  process group is not found once its marked ancestors are gone. A descendant whose
+  environment the same uid cannot read (set-uid or non-dumpable) is neither found nor
+  signalled. That is the fail-safe direction: an unverifiable process is never killed.
 
 ### Cutover recipe (lifecycle refactor)
 
@@ -1012,9 +1070,12 @@ only through an explicit outside request)
 - `VerdictApprove` → Merging · effects: MergePr
 - `VerdictChanges` → Rework · effects: IncrementReworkRound, ResumeWorker
 - `ChecksFailed` → Rework · effects: IncrementReworkRound, ResumeWorker
+- `MergeConflict` (pre-review: GitHub reports `DIRTY` for the recorded head) → Rework ·
+  effects: IncrementReworkRound, ResumeWorker (at the rework cap → Failed · effects:
+  NotifyOwner, ReleaseLease). Same cap accounting as the merge-time conflict.
 - `VerdictChanges` (review_only=true) → Rework · effects: IncrementReworkRound,
   ResumeWorker (at the rework cap → Failed · effects: NotifyOwner, ReleaseLease)
-- `VerdictChanges` / `ChecksFailed` (no_rework=true) → **Done** · effects: ReleaseLease,
+- `VerdictChanges` / `ChecksFailed` / `MergeConflict` (no_rework=true) → **Done** · effects: ReleaseLease,
   PostFindingsNote, NotifyOwner. Takes precedence over the rework cap; never
   IncrementReworkRound or ResumeWorker. R1 changes therefore end the task before any R2.
 - `VerdictChanges` (rework_round ≥ the task's stamped rework cap) → Failed · effects: NotifyOwner, ReleaseLease
@@ -1409,10 +1470,29 @@ Before reconciliation, `quorum status` surfaces these rows as critical health al
 For PR-backed tasks, the GitHub PR is the source of truth for the review conversation:
 findings (BLOCKING and advisory), advisory suggestions, author responses/pushback,
 reviewer resolution of prior findings, and evidence. Quorum coordinates lifecycle,
-provisioning, validated publication, the final formal APPROVE, and merge. Agents author the
-conversation through the run-bound GitHub collaboration MCP; Quorum preserves their Markdown,
-anchors contributions to the authorized PR/revision, and never derives lifecycle transitions
-from comment text. Concretely:
+provisioning, validated publication, the final formal review verdict, and merge. Agents author
+the conversation through the run-bound GitHub collaboration MCP; Quorum preserves their
+Markdown, anchors contributions to the authorized PR/revision, and never derives lifecycle
+transitions from comment text.
+
+The daemon's merge identity runs in one of two modes, detected per PR by probing the merge
+credential's GitHub identity (`viewerDidAuthor`) rather than by static configuration:
+
+- **Two-identity:** a merge credential distinct from the publishing identity (configured
+  `merge_token_file`) that did not author the PR. The daemon posts the formal
+  `APPROVE`/`REQUEST_CHANGES` review from that merge account, as described below.
+- **One-identity:** no distinct merge credential is configured, or the merge credential
+  authored the PR anyway. GitHub refuses a self-review, so the daemon posts a `COMMENT`
+  review carrying the verdict text and a head-SHA-bound dedupe marker instead of a formal
+  review. The marker only prevents a duplicate comment on retry; the daemon's `COMMENT` is
+  never an approval or a request for changes in GitHub's own terms. The daemon merges on the
+  combination of its own passed `COMMENT` verdict, GitHub's `reviewDecision`, and green
+  required checks. When branch protection still reports `REVIEW_REQUIRED` — because it
+  requires an approving review from someone other than the PR author, which the merge
+  identity cannot give itself — the daemon parks the merge with a message that a person must
+  approve the head SHA, rather than merging around that requirement.
+
+Concretely:
 
 - **Reviewer agents** complete their planned audit for the reviewed SHA before
   submitting a verdict: discovering one blocker does not end exploration. They
@@ -1479,11 +1559,17 @@ from comment text. Concretely:
   submit payload is a lifecycle signal, not a second review ledger — the ledger is
   the PR. The `--feedback` string is preserved as rework-turn context for the warm
   worker but is not the authoritative record.
-- **Daemon retains:** the final formal `gh pr review --approve` (posted from the merge
-  account) and `gh pr merge`. Reviewer-owned APPROVE and merge remain forbidden.
+- **Daemon retains:** the final formal approved-verdict review and `gh pr merge`.
+  Two-identity mode posts `gh pr review --approve` from the merge account; one-identity
+  mode posts a `COMMENT` review carrying the approved verdict and head-bound dedupe marker
+  instead, because GitHub refuses a self-approval. Reviewer-owned APPROVE and merge remain
+  forbidden either way.
 - **Daemon writes** the formal REQUEST_CHANGES review from the merge account when a
-  reviewer signals `changes`. This is lifecycle authority, not the findings ledger;
-  the reviewer's inline and summary comments remain the source of truth.
+  reviewer signals `changes`; in one-identity mode it writes a `COMMENT` review carrying the
+  changes verdict and dedupe marker instead, because GitHub refuses `--request-changes` on
+  your own PR. Either way this is lifecycle authority, not the findings ledger; the
+  reviewer's inline and summary comments remain the source of truth, and the marker's only
+  job is suppressing a duplicate comment on retry — it is never treated as an approval.
 
 **Iterative verdict-context contract.** Any bounded Quorum loop in which one role produces an
 artifact and another role reviews it preserves three distinct things across every permitted
@@ -1650,6 +1736,25 @@ provisioning and merge.
   clear only stale runtime ownership, and retry remediation on the existing PR branch.
   Provisioning exhaustion parks loudly in `failed` with a `rework` resume marker; it never
   degrades to a generic `open` task or a fresh implementation prompt.
+- **Pre-review conflict.** GitHub runs no `pull_request` workflows on a conflicting PR,
+  so its rollup stays empty and every required job reads `absent`. Before the gate starts
+  or evaluates a wait, the shared per-PR mergeability read (same `pre_review_external_poll_due`
+  cadence, one `gh pr view --json mergeStateStatus,state,headRefOid` call) is checked: only
+  `DIRTY` reported for exactly the recorded head (the `pr_targets` publication baseline,
+  else the head the gate tracks) is a conflict. `UNKNOWN`, `BLOCKED`, `BEHIND`, `UNSTABLE`,
+  a failed read (fail-open `Mergeable`), and a `DIRTY` report for any other head keep the
+  normal gate. On a conflict an implementation task fires `MergeConflict` from `in-review`
+  with the merge-time `merge_base_remediation_message` feedback for its effective target
+  branch, persisted as the same durable remediation intent as `ChecksFailed` (check label
+  `merge-conflict`), so restart provisions exactly one remediation worker. A review-only
+  task is not reworked: it is marked with the daemon-owned refs key
+  `pre_review_merge_blocked` (the body, its review contract, is untouched) and resumes the
+  normal gate once the PR is no longer conflicting (no approval exists to re-fire). While
+  blocked, each mergeability read stamps the shared cadence, so a blocked task makes at
+  most one GitHub read per `merge_checks_poll_secs` window. A
+  `no_rework` task closes `done` with `review_outcome=merge_conflict`. As defense in depth,
+  a gate failure whose required jobs are all `absent` re-reads head-bound mergeability once
+  and routes a `DIRTY` exact head to the conflict path instead of CI feedback.
 - Gate state is optimization-only memory. On shutdown it is dropped without mutating the
   task; restart finds the durable `in-review` task and polls again. Stateful lifecycle work
   is never raced inside `select!`.
@@ -2291,7 +2396,7 @@ approval-rate, average-blocker, and journal-cost columns are omitted: the first
 two were not backed by complete facts evidence and the journal cost was not
 durable provider-reported cost. `perf-facts-v1` itself is unchanged.
 
-## Built-in coding runners: Claude, Codex, and Grok Build
+## Coding runners: Claude, Codex, Grok Build, and External
 
 **Date:** 2026-07-24 (provider-neutral launch and recovery state 2026-08-05)
 **Status:** Approved design; Claude and Codex managed lifecycle active; Grok Build
@@ -2299,12 +2404,21 @@ is enabled for managed workers only. Planner and reviewer roles remain gated.
 
 ### Decision and boundary
 
-Quorum supports exactly three explicit built-in coding runners in this design:
+Quorum supports exactly three built-in coding-CLI adapters in this design, plus one
+data-declared fourth runner:
 
 - `claude` preserves the existing persistent Claude Code stream-json behavior.
 - `codex` uses the stable non-interactive Codex CLI JSONL interface.
 - `grok` uses the official Grok Build CLI's native headless `streaming-json`
   interface for managed workers only. Planner and reviewer roles remain gated.
+- `external` (2026-11-20) drives any headless CLI described by the `[external_runner]`
+  serve config table: one fixed adapter in Quorum's code, parameterized by a validated
+  declaration — there is no provider trait and no plugin loading, and at most one
+  declaration per daemon. Unlike Grok, the external runner is not limited to workers:
+  worker, reviewer, planner, classifier, arbiter, and collector roles may all route to
+  it, with access level and blocked-outcome handling set by role (doctor stays
+  non-external). Full contract:
+  `docs/2026-11-20-external-cli-runner-technical-spec.md`.
 
 This is a closed Rust enum, not a public provider trait or plugin API:
 
@@ -2313,12 +2427,24 @@ enum AgentKind {
     Claude,
     Codex,
     Grok,
+    External,
 }
 ```
 
 The runner boundary exists only to keep coding-CLI process details out of the Git/PR
-lifecycle. Supporting another runner requires an explicit code, test, configuration,
-and design change.
+lifecycle. Supporting a protocol family beyond these four requires an explicit code,
+test, configuration, and design change; fitting another CLI into the external
+adapter's single declared protocol needs only configuration.
+
+#### Runner identity
+
+For `claude`, `codex`, and `grok`, the runner is still derived from the model string
+(`AgentKind::for_model`) and checked against the routed profile's declared `runner` at
+every launch entry point — a mismatch is refused. `external` is never derived this way:
+the runner comes from the routed profile's `runner = "external"`, the model string
+passes through verbatim to the CLI without a cross-check, and `LaunchRequest` carries
+the routed `runner: AgentKind` explicitly, so every `RunnerProc` entry point dispatches
+on it instead of re-deriving it from the model.
 
 The daemon gives each managed run exactly one task and role, an isolated worktree and
 branch, a run-scoped `QUORUM_RUN_ID`, model and effort selection, role instructions,
@@ -2738,7 +2864,14 @@ Fail-safe: if the snapshot fails, nothing is removed or deleted, and an `errors`
 (`source=worktree_recover`) plus at most one live owner alert per (task, subject) are
 written. A kept registered checkout is retried by the next provisioning of the same task
 (which owns the task after its atomic claim and so preserves and releases a leftover
-registered checkout at its worktree path first) or by startup GC.
+registered checkout at its worktree path first) or by startup GC. An *unregistered*
+directory at that path, left when a teardown's `git worktree remove` failed midway, holds no git
+state to snapshot. Startup GC leaves it. The next provisioning of the task removes it and logs the removal, then provisions
+and resumes from the recover ref as usual. Removal is refused, which fails provisioning loudly,
+unless the path is a real directory directly under `worktree_base`, is not a registered worktree,
+is named by no journal row, and holds no `.git` directory or `.git` file whose gitdir still
+exists. A provisioning failure parks after the strike threshold with reason
+`provisioning failed N time(s) before agent start: <classified cause>`, not as an agent death.
 
 Resume: when the daemon provisions the next worker for the task, the newest trusted recover
 ref seeds it if it descends from the provisioning start: the kept task branch tip
@@ -2929,7 +3062,7 @@ section pins the adapter safety profile for those managed worker launches.
 
 Never infer runner kind from the executable filename. Existing top-level
 `no_bare_agent` and `allowed_tools` remain backward-compatible Claude settings.
-Runner-specific configuration is scoped under `[claude]`, `[codex]`, or `[grok]`.
+Runner-specific configuration is scoped under `[claude]`, `[codex]`, `[grok]`, or `[external_runner]`.
 
 Each pool is materialized as a randomized 100-slot epoch containing exactly the configured
 number of slots for each profile. The daemon persists the shuffled order and position before
@@ -3199,15 +3332,39 @@ blocking finding records a normal `proposal` attempt whose summary is the Arbite
 returns the graph to `planning` so the planner re-proposes against those findings — the next
 proposal is classified again before any Arbiter run; *reject_source* holds the graph and fails the source for a required
 owner decision, materializing no children; and a malformed, absent, or provider/protocol-failed
-verdict records a `provider` attempt (fail closed — never a silent approval). Every terminal
+verdict records a `provider` attempt (fail closed — never a silent approval), except that a
+proposal's first malformed verdict takes one bounded format retry first (below). Every terminal
 Arbiter outcome also writes exactly one additional `decomposition_attempts` row with
 `kind='verdict'`: its reason code is `arbiter-approve`, `arbiter-changes`,
 `arbiter-reject-source`, or `arbiter-provider`, and its bounded JSON summary contains the verdict,
 findings (`severity` and `summary`), blocking count, duration, response bytes, assistant-event
 and tool counts, plus provider, model, and effort. This observational verdict row neither changes
 lifecycle nor consumes a budget; only `proposal` and `provider` attempts count toward their
-existing limits. Its JSON stays valid while being reduced to the existing 2 KiB attempt-summary
-cap. A *changes* verdict consumes the existing three-per-revision proposal budget; a provider
+existing limits. Its JSON stays valid while being reduced to the shared attempt-summary cap
+(`ATTEMPT_SUMMARY_MAX_BYTES`, 8 KiB). When a terminal success result fails strict verdict parsing
+(empty text, prose or other wrappers, trailing bytes, or a shape/semantic error — never a
+timeout, output-cap, process/auth, or non-success terminal failure), the `arbiter-provider`
+verdict row additionally carries `response_excerpt` (`head` and `tail`, each at most 512 bytes
+of the raw response cut on UTF-8 boundaries, and `truncated` when bytes were omitted), the
+`session_log_dir` directory name when a session log exists, and `format_retry` (`true` when
+the failure was answered with the format retry instead of a charge, `false` when it was charged).
+**Format retry:** the first such parse failure for a classified proposal does not record a
+`provider` attempt. The daemon kills and reaps the Arbiter, writes only the observational
+`arbiter-provider` verdict row with `format_retry: true`, keeps the durable proposal and
+classification pair in `validating`, and spawns one fresh Arbiter whose prompt appends a fixed
+corrective note (the previous reply contained text outside the single JSON object); the note never
+echoes prior response text. If that re-run also fails to parse, it records exactly one `provider`
+attempt as above. The bound is durable: the retry is pending exactly while the `format_retry:
+true` verdict row is the newest attempt row for the graph's current source revision and operator
+retry generation, so any later verdict, spawn/view failure, or re-plan supersedes it and gives a
+later proposal its own single retry. A daemon restart during the retry resumes through the normal
+`validating` path (still carrying the note) without granting a second retry or charging twice.
+Timeout, output-cap, process/auth, and non-success terminal failures never take the format
+retry. That parse-failure row is held to 2 KiB: the excerpt and then the
+session-log name shrink before any envelope text, and any excerpt shrink sets `truncated`. The
+excerpt is durable diagnostic evidence only and never enters a prompt; parsing stays strict with
+no lenient extraction from prose. Every `arbiter-provider` `provider` attempt summary is prefixed
+with `[session log: <dir>]` when a session log exists. A *changes* verdict consumes the existing three-per-revision proposal budget; a provider
 failure consumes the separate provider budget. Approval is keyed on the guarded materialization
 write, so a daemon restart that re-spawns and re-polls a fresh Arbiter cannot double-materialize.
 Lifecycle order: `planning` -> `preclassifying` (classifier) -> `validating` (Arbiter) ->

@@ -332,6 +332,8 @@ impl EndpointFailure {
             | "operation_not_found"
             | "operation_rejected"
             | "operation_limit_reached"
+            | "attempt_generation_superseded"
+            | "attempt_not_active"
             | "invalid_plan"
             | "already_submitted"
             | "submit_budget_exhausted" => false,
@@ -1262,6 +1264,10 @@ struct PullRequestReadArguments {
     page: Option<u32>,
     #[serde(default, rename = "perPage")]
     per_page: Option<u32>,
+    /// `get_job_logs` only: the failed Actions job, as listed by
+    /// `get_check_runs`.
+    #[serde(default, rename = "jobId")]
+    job_id: Option<u64>,
 }
 
 /// Closed `add_issue_comment` arguments; the target fields are assertions.
@@ -1668,6 +1674,12 @@ fn prepare_github_request(
             let page = arguments.page.unwrap_or(1);
             let per_page = arguments.per_page.unwrap_or(DEFAULT_READ_PER_PAGE);
             let paged = |kind: &str| json!({"kind": kind, "page": page, "per_page": per_page});
+            if arguments.job_id.is_some() != (arguments.method == "get_job_logs") {
+                return Err(EndpointFailure::new(
+                    "invalid_operation",
+                    "jobId is required by get_job_logs and accepted by no other method",
+                ));
+            }
             let request = match arguments.method.as_str() {
                 "get" => json!({"kind": "get_pull_request"}),
                 "get_diff" => json!({"kind": "get_diff", "page": page}),
@@ -1675,6 +1687,8 @@ fn prepare_github_request(
                 "get_review_comments" => paged("get_review_comments"),
                 "get_reviews" => paged("get_reviews"),
                 "get_comments" => paged("get_comments"),
+                "get_check_runs" => paged("get_check_runs"),
+                "get_job_logs" => json!({"kind": "get_job_logs", "job_id": arguments.job_id}),
                 _ => {
                     return Err(EndpointFailure::new(
                         "invalid_operation",
@@ -1785,6 +1799,23 @@ fn admission_code(error: CollaborationAdmissionError) -> String {
         .unwrap_or_else(|| "rejected".to_owned())
 }
 
+/// A run's collaboration attempt that can no longer serve a call for a cause
+/// the agent cannot correct. Each cause keeps its own closed code, equal to
+/// the core admission code, instead of a generic unavailability.
+fn attempt_rejection(rejection: CollaborationAdmissionError) -> Option<EndpointFailure> {
+    match rejection {
+        CollaborationAdmissionError::AttemptGenerationSuperseded => Some(EndpointFailure::new(
+            "attempt_generation_superseded",
+            "this run's collaboration attempt belongs to an earlier task generation or review head",
+        )),
+        CollaborationAdmissionError::AttemptNotActive => Some(EndpointFailure::new(
+            "attempt_not_active",
+            "this run's collaboration attempt is no longer active",
+        )),
+        _ => None,
+    }
+}
+
 /// Admit one `pull_request_read` or `add_issue_comment` call into the
 /// durable outbox for the daemon executor. Authority, phase, the target, and
 /// the run's collaboration attempt all come from daemon state; nothing here
@@ -1866,13 +1897,15 @@ fn enqueue_operation(
             ))
         }
         RunAttemptResolution::Rejected(rejection) => {
-            return Err(EndpointFailure::detailed(
-                "operation_unavailable",
-                format!(
-                    "no collaboration attempt is available for this run: {}",
-                    admission_code(rejection)
-                ),
-            ))
+            return Err(attempt_rejection(rejection).unwrap_or_else(|| {
+                EndpointFailure::detailed(
+                    "operation_unavailable",
+                    format!(
+                        "no collaboration attempt is available for this run: {}",
+                        admission_code(rejection)
+                    ),
+                )
+            }))
         }
     };
 
@@ -1945,7 +1978,8 @@ fn enqueue_operation(
             "operation_limit_reached",
             "the retained GitHub operation limit for this run is reached",
         )),
-        GithubOperationAdmissionResult::Rejected(rejection) => Err(review_rejection(rejection)
+        GithubOperationAdmissionResult::Rejected(rejection) => Err(attempt_rejection(rejection)
+            .or_else(|| review_rejection(rejection))
             .unwrap_or_else(|| {
                 EndpointFailure::detailed(
                     "operation_rejected",
@@ -4751,6 +4785,44 @@ mod tests {
         assert_eq!(count(&fixture, "github_collaboration_attempts"), 1);
     }
 
+    /// A run whose bound attempt can no longer serve it gets a distinct code
+    /// per cause, never the generic `attempt_binding_mismatch`, and nothing
+    /// is admitted, issued, or logged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_bound_attempts_surface_distinct_codes() {
+        let fixture = live_run_fixture();
+        let read = || {
+            github(
+                ProtocolOperation::PullRequestRead,
+                json!({"method":"get","owner":"test","repo":"repo","pullNumber":77}),
+            )
+        };
+        answer(fixture.call("live-reviewer", read()).await.unwrap());
+
+        fixture.execute(
+            "UPDATE github_collaboration_attempts SET state='awaiting_resume'
+             WHERE active_run_id='live-reviewer';",
+        );
+        let error = fixture.call("live-reviewer", read()).await.unwrap_err();
+        assert_eq!(error.code, "attempt_not_active", "{}", error.message);
+
+        fixture.execute(
+            "UPDATE github_collaboration_attempts SET state='active'
+             WHERE active_run_id='live-reviewer';
+             UPDATE tasks SET rework_round=1 WHERE id=101;",
+        );
+        let error = fixture.call("live-reviewer", read()).await.unwrap_err();
+        assert_eq!(
+            error.code, "attempt_generation_superseded",
+            "{}",
+            error.message
+        );
+
+        assert_eq!(count(&fixture, "github_agent_operations"), 1);
+        assert_eq!(count(&fixture, "github_collaboration_attempts"), 1);
+        assert_eq!(count(&fixture, "errors"), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn outages_and_unknown_write_outcomes_are_typed_errors() {
         let fixture = live_run_fixture();
@@ -4886,7 +4958,7 @@ mod tests {
             (
                 "live-reviewer",
                 read(
-                    json!({"method":"get_check_runs","owner":"test","repo":"repo","pullNumber":77}),
+                    json!({"method":"get_check_runs","owner":"test","repo":"repo","pullNumber":77,"perPage":101}),
                 ),
                 "invalid_operation",
             ),
@@ -4941,6 +5013,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer(at_bound).state, GithubOperationState::Queued);
+    }
+
+    /// `get_check_runs` and `get_job_logs` reach the Repository Service only
+    /// for rework-worker and reviewer runs, only for the bound PR, and only
+    /// within the paging and argument bounds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_runs_and_job_logs_are_bound_to_rework_and_review_runs() {
+        let fixture = live_run_fixture();
+        let read =
+            |arguments: serde_json::Value| github(ProtocolOperation::PullRequestRead, arguments);
+        let checks = |pr: i64| {
+            json!({"method":"get_check_runs","owner":"test","repo":"repo",
+                   "pullNumber":pr,"page":2,"perPage":50})
+        };
+        let logs = |pr: i64| {
+            json!({"method":"get_job_logs","owner":"test","repo":"repo",
+                   "pullNumber":pr,"jobId":42})
+        };
+        // An initial worker (no PR yet) and a planner have no GitHub reads.
+        for (capability, arguments, code) in [
+            ("live-worker", checks(77), "forbidden_operation"),
+            ("live-worker", logs(77), "forbidden_operation"),
+            ("planner-cap", checks(77), "unauthorized"),
+            ("planner-cap", logs(77), "unauthorized"),
+        ] {
+            let error = fixture.call(capability, read(arguments)).await.unwrap_err();
+            assert_eq!(error.code, code, "{capability}: {}", error.message);
+        }
+        // The worker's task now has a durable PR: it is a rework worker.
+        fixture.execute(r#"UPDATE tasks SET refs='{"pr":77}' WHERE id=100"#);
+        for capability in ["live-worker", "live-reviewer"] {
+            for (arguments, code) in [
+                (checks(78), "forbidden_operation"),
+                (logs(78), "forbidden_operation"),
+                (
+                    json!({"method":"get_check_runs","owner":"evil","repo":"repo","pullNumber":77}),
+                    "forbidden_operation",
+                ),
+                (
+                    json!({"method":"get_job_logs","owner":"test","repo":"other","pullNumber":77,"jobId":42}),
+                    "forbidden_operation",
+                ),
+                (
+                    json!({"method":"get_check_runs","owner":"test","repo":"repo","pullNumber":77,"perPage":101}),
+                    "invalid_operation",
+                ),
+                (
+                    json!({"method":"get_check_runs","owner":"test","repo":"repo","pullNumber":77,"page":101}),
+                    "invalid_operation",
+                ),
+                (
+                    json!({"method":"get_check_runs","owner":"test","repo":"repo","pullNumber":77,"jobId":42}),
+                    "invalid_operation",
+                ),
+                (
+                    json!({"method":"get_job_logs","owner":"test","repo":"repo","pullNumber":77}),
+                    "invalid_operation",
+                ),
+                (
+                    json!({"method":"get_job_logs","owner":"test","repo":"repo","pullNumber":77,"jobId":0}),
+                    "invalid_operation",
+                ),
+                (
+                    json!({"method":"get_files","owner":"test","repo":"repo","pullNumber":77,"jobId":42}),
+                    "invalid_operation",
+                ),
+            ] {
+                let error = fixture.call(capability, read(arguments)).await.unwrap_err();
+                assert_eq!(error.code, code, "{capability}: {}", error.message);
+            }
+        }
+        assert_eq!(count(&fixture, "github_agent_operations"), 0);
+        assert_eq!(count(&fixture, "errors"), 0);
+
+        let mut admitted = Vec::new();
+        for capability in ["live-worker", "live-reviewer"] {
+            for arguments in [checks(77), logs(77)] {
+                let queued = answer(fixture.call(capability, read(arguments)).await.unwrap());
+                assert_eq!(queued.state, GithubOperationState::Queued);
+                admitted.push((capability, queued));
+            }
+        }
+        let service = Arc::new(KindService::default());
+        run_executor(&fixture, service.clone()).await;
+        let calls = service.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4);
+        for (target, pr, request) in &calls {
+            assert_eq!(target.gh_repo(), Some("test/repo"));
+            assert_eq!(pr.get(), 77);
+            assert!(
+                matches!(
+                    request,
+                    RepositoryRequest::GetCheckRuns {
+                        page: 2,
+                        per_page: 50
+                    } | RepositoryRequest::GetJobLogs { job_id: 42 }
+                ),
+                "{request:?}"
+            );
+        }
+        for (capability, queued) in admitted {
+            let settled = answer(
+                fixture
+                    .call(
+                        capability,
+                        read_operation_request(&queued.attempt_id, &queued.operation_id),
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                settled.state,
+                GithubOperationState::Succeeded,
+                "{capability}"
+            );
+        }
     }
 
     fn review_thread(id: &str, ids: &[u64], outdated: bool) -> ReviewThreadRecord {

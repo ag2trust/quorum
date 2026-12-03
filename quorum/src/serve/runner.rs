@@ -12,6 +12,7 @@
 
 use super::agent::AgentProc;
 use super::codex_agent::CodexProc;
+use super::external_agent::ExternalProc;
 use super::grok_agent::{GrokAdapterConfig, GrokProc};
 use quorum_core::runner_state::{self, PendingTurn};
 use std::collections::VecDeque;
@@ -27,7 +28,7 @@ const DIAGNOSTIC_CAPACITY: usize = 256;
 const DIAGNOSTIC_LINE_BYTES: usize = 16 * 1024;
 const EXIT_EVIDENCE_LINES: usize = 256;
 const EXIT_EVIDENCE_LINE_BYTES: usize = 16 * 1024;
-const EXIT_EVIDENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const EXIT_EVIDENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Closed, provider-neutral classification for runner failures observed before
 /// a managed agent has produced an authoritative task or review outcome.
@@ -201,7 +202,7 @@ impl FailureTracker {
             Some(AgentKind::Claude) => AgentProc::failure_observation(raw),
             Some(AgentKind::Codex) => CodexProc::failure_observation(raw),
             Some(AgentKind::Grok) => GrokProc::failure_observation(raw),
-            None => return,
+            Some(AgentKind::External) | None => return,
         };
         self.record(observation, true);
     }
@@ -212,7 +213,7 @@ impl FailureTracker {
             Some(AgentKind::Claude) => AgentProc::stderr_failure_observation(text),
             Some(AgentKind::Codex) => CodexProc::stderr_failure_observation(text),
             Some(AgentKind::Grok) => GrokProc::stderr_failure_observation(text),
-            None => return,
+            Some(AgentKind::External) | None => return,
         };
         self.record(observation, false);
     }
@@ -235,6 +236,21 @@ impl FailureTracker {
             kind,
             ..FailureTrackerState::default()
         };
+    }
+
+    /// Record a result the external adapter decided itself (a protocol
+    /// violation or its exit check). Same precedence as provider evidence:
+    /// the first disposition wins and a different one is conflicting.
+    pub(super) fn record_decided_failure(&self, failure: RunnerFailure) {
+        self.record(
+            FailureObservation::classified(failure.disposition, failure.detail),
+            false,
+        );
+    }
+
+    /// The external adapter's exit check released a successful terminal event.
+    pub(super) fn record_terminal_success(&self) {
+        self.record(FailureObservation::success(), false);
     }
 
     pub fn note_incomplete_evidence(&self, detail: impl Into<String>) {
@@ -396,10 +412,22 @@ fn observed_strict_failure_without_deferred_stderr(
 
 pub enum CapturedOutput {
     Stdout(String),
-    StdoutTruncated { dropped: usize },
+    StdoutTruncated {
+        dropped: usize,
+    },
     Stderr(String),
-    StderrTruncated { dropped: usize },
-    StderrBytesTruncated { dropped: usize },
+    StderrTruncated {
+        dropped: usize,
+    },
+    StderrBytesTruncated {
+        dropped: usize,
+    },
+    /// The external runner's stderr, as counts only: its text is never
+    /// classified or stored.
+    StderrWithheld {
+        lines: usize,
+        bytes: usize,
+    },
 }
 
 impl CapturedOutput {
@@ -422,6 +450,12 @@ impl CapturedOutput {
             Self::StderrBytesTruncated { dropped } => serde_json::json!({
                 "type":"provider.stderr_bytes_truncated",
                 "dropped_bytes":dropped
+            })
+            .to_string(),
+            Self::StderrWithheld { lines, bytes } => serde_json::json!({
+                "type":"provider.stderr_withheld",
+                "lines":lines,
+                "bytes":bytes
             })
             .to_string(),
         }
@@ -547,6 +581,10 @@ pub enum AgentKind {
     Claude,
     Codex,
     Grok,
+    /// Operator-declared external CLI runner. Selected only from a routed
+    /// profile's `runner = "external"`; [`AgentKind::for_model`] never
+    /// returns it.
+    External,
 }
 
 /// Unbound gate half returned by [`gated_command`]. Adapters bind it to the
@@ -789,11 +827,16 @@ pub enum TurnMode {
 /// Provider-neutral inputs for starting one runner turn.
 ///
 /// Provider adapters translate this request into their private command specs.
-/// The model is resolved through [`AgentKind::for_model`], so callers cannot
-/// pair an arbitrary runner with a model. Cross-provider fallback is installed
+/// `runner` comes from the profile the caller routed, never from the model
+/// string. For a built-in runner the entry points still require
+/// [`AgentKind::for_model`] to agree, so a run cannot spawn one runner and
+/// persist another; an external runner's model is passed through verbatim and
+/// `for_model` is never consulted. Cross-provider fallback is installed
 /// by the lifecycle orchestrator as a fresh request; adapters never migrate a
 /// provider continuation themselves.
 pub struct LaunchRequest<'a> {
+    /// Runner named by the routed profile.
+    pub runner: AgentKind,
     pub model: &'a str,
     pub effort: &'a str,
     pub worktree: &'a Path,
@@ -852,8 +895,8 @@ fn agent_mcp_launch_failure(detail: String) -> RunnerFailure {
 ///
 /// The endpoint locator, bearer, repository, and agent identity are needed by
 /// every transport (the stdio child reads all four; the HTTP listener resolves
-/// the bearer through the same endpoint). Claude attaches over HTTP and also
-/// needs the daemon listener URL.
+/// the bearer through the same endpoint). Claude and the external runner
+/// attach over HTTP and also need the daemon listener URL.
 pub(crate) fn check_agent_mcp_wiring(
     kind: AgentKind,
     role: AgentMcpRole,
@@ -861,7 +904,7 @@ pub(crate) fn check_agent_mcp_wiring(
     advertised: impl Fn(crate::agent_mcp::RunPhase) -> Vec<String>,
 ) -> Result<(), RunnerFailure> {
     let mut required_env: Vec<&str> = AGENT_MCP_ENV_VARS.to_vec();
-    if kind == AgentKind::Claude {
+    if matches!(kind, AgentKind::Claude | AgentKind::External) {
         required_env.push(AGENT_MCP_URL_ENV);
     }
     let missing_env: Vec<&str> = required_env
@@ -1053,6 +1096,9 @@ pub struct AdapterConfig<'a> {
     pub claude_allowed_tools: &'a str,
     pub codex_sandbox: &'a str,
     pub grok: GrokAdapterConfig<'a>,
+    /// The daemon's validated `[external_runner]` declaration. An external
+    /// launch without one is refused.
+    pub external: Option<&'a crate::external_runner_spec::ExternalSpec>,
 }
 
 /// One raw provider line plus its normalized lifecycle events.
@@ -1070,6 +1116,7 @@ pub enum RunnerProc {
     Claude(AgentProc),
     Codex(CodexProc),
     Grok(GrokProc),
+    External(ExternalProc),
 }
 
 impl RunnerProc {
@@ -1079,10 +1126,7 @@ impl RunnerProc {
         request: &RunnerRequest<'_>,
         config: &AdapterConfig<'_>,
     ) -> Result<Self, RunnerFailure> {
-        let kind = AgentKind::for_model(request.launch.model).map_err(|error| {
-            RunnerFailure::new(FailureDisposition::Unclassified, error)
-                .with_io_kind(std::io::ErrorKind::InvalidInput)
-        })?;
+        let kind = routed_runner(&request.launch)?;
         if kind != AgentKind::Grok
             || request.task_id <= 0
             || request.role_assignment_id <= 0
@@ -1126,20 +1170,26 @@ impl RunnerProc {
         }
     }
 
-    /// Resolve and launch the explicit built-in adapter for this model.
+    /// Launch the adapter for the request's routed runner.
     pub async fn launch(
         request: &LaunchRequest<'_>,
         config: &AdapterConfig<'_>,
     ) -> Result<Self, RunnerFailure> {
-        let kind = AgentKind::for_model(request.model).map_err(|error| {
-            RunnerFailure::new(FailureDisposition::Unclassified, error)
-                .with_io_kind(std::io::ErrorKind::InvalidInput)
-        })?;
+        let kind = routed_runner(request)?;
+        Self::launch_as(kind, request, config).await
+    }
+
+    async fn launch_as(
+        kind: AgentKind,
+        request: &LaunchRequest<'_>,
+        config: &AdapterConfig<'_>,
+    ) -> Result<Self, RunnerFailure> {
         require_managed_agent_mcp(kind, request)?;
         let result = match kind {
             AgentKind::Claude => AgentProc::launch(request, config).await.map(Self::Claude),
             AgentKind::Codex => CodexProc::launch(request, config).map(Self::Codex),
             AgentKind::Grok => GrokProc::launch(request, config).map(Self::Grok),
+            AgentKind::External => ExternalProc::launch(request, config).map(Self::External),
         };
         result.map_err(|error| classify_launch_error(kind, error))
     }
@@ -1157,10 +1207,16 @@ impl RunnerProc {
         request: &LaunchRequest<'_>,
         config: &AdapterConfig<'_>,
     ) -> Result<(Self, LaunchGate), RunnerFailure> {
-        let kind = AgentKind::for_model(request.model).map_err(|error| {
-            RunnerFailure::new(FailureDisposition::Unclassified, error)
-                .with_io_kind(std::io::ErrorKind::InvalidInput)
-        })?;
+        let kind = routed_runner(request)?;
+        Self::launch_gated_as(kind, request, config).await
+    }
+
+    #[allow(dead_code)] // dormant fallback boundary; no lifecycle caller yet
+    async fn launch_gated_as(
+        kind: AgentKind,
+        request: &LaunchRequest<'_>,
+        config: &AdapterConfig<'_>,
+    ) -> Result<(Self, LaunchGate), RunnerFailure> {
         require_managed_agent_mcp(kind, request)?;
         let result = match kind {
             AgentKind::Claude => AgentProc::launch_gated(request, config)
@@ -1171,6 +1227,8 @@ impl RunnerProc {
             AgentKind::Grok => {
                 GrokProc::launch_gated(request, config).map(|(proc, gate)| (Self::Grok(proc), gate))
             }
+            AgentKind::External => ExternalProc::launch_gated(request, config)
+                .map(|(proc, gate)| (Self::External(proc), gate)),
         };
         result.map_err(|error| classify_launch_error(kind, error))
     }
@@ -1197,10 +1255,16 @@ impl RunnerProc {
             )
             .with_io_kind(std::io::ErrorKind::TimedOut));
         }
-        let kind = AgentKind::for_model(request.model).map_err(|error| {
-            RunnerFailure::new(FailureDisposition::Unclassified, error)
-                .with_io_kind(std::io::ErrorKind::InvalidInput)
-        })?;
+        let kind = routed_runner(request)?;
+        Self::launch_restricted_until_as(kind, request, config, deadline).await
+    }
+
+    async fn launch_restricted_until_as(
+        kind: AgentKind,
+        request: &LaunchRequest<'_>,
+        config: &AdapterConfig<'_>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, RunnerFailure> {
         require_managed_agent_mcp(kind, request)?;
         let result = match kind {
             AgentKind::Claude => AgentProc::launch_restricted_until(request, config, deadline)
@@ -1208,6 +1272,7 @@ impl RunnerProc {
                 .map(Self::Claude),
             AgentKind::Codex => CodexProc::launch(request, config).map(Self::Codex),
             AgentKind::Grok => GrokProc::launch(request, config).map(Self::Grok),
+            AgentKind::External => ExternalProc::launch(request, config).map(Self::External),
         };
         result.map_err(|error| classify_launch_error(kind, error))
     }
@@ -1217,13 +1282,14 @@ impl RunnerProc {
             Self::Claude(_) => AgentKind::Claude,
             Self::Codex(_) => AgentKind::Codex,
             Self::Grok(_) => AgentKind::Grok,
+            Self::External(_) => AgentKind::External,
         }
     }
 
     pub fn worker_request(&self) -> Option<&WorkerTurnRequest> {
         match self {
             Self::Grok(proc) => proc.worker_request(),
-            Self::Claude(_) | Self::Codex(_) => None,
+            Self::Claude(_) | Self::Codex(_) | Self::External(_) => None,
         }
     }
 
@@ -1235,7 +1301,7 @@ impl RunnerProc {
             Self::Grok(proc) => proc
                 .max_turn_exhaustion()
                 .map(|exhaustion| exhaustion.session_id),
-            Self::Claude(_) | Self::Codex(_) => None,
+            Self::Claude(_) | Self::Codex(_) | Self::External(_) => None,
         }
     }
 
@@ -1244,6 +1310,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.kill_and_reap().await,
             Self::Codex(proc) => proc.kill_and_reap().await,
             Self::Grok(proc) => proc.kill_and_reap().await,
+            Self::External(proc) => proc.kill_and_reap().await,
         }
     }
 
@@ -1321,6 +1388,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.failure_tracker(),
             Self::Codex(proc) => proc.failure_tracker(),
             Self::Grok(proc) => proc.failure_tracker(),
+            Self::External(proc) => proc.failure_tracker(),
         }
     }
 
@@ -1329,6 +1397,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.finish_stderr_until(deadline).await,
             Self::Codex(proc) => proc.finish_stderr_until(deadline).await,
             Self::Grok(proc) => proc.finish_stderr_until(deadline).await,
+            Self::External(proc) => proc.finish_stderr_until(deadline).await,
         }
     }
 
@@ -1340,6 +1409,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.next_raw_line_bounded(max_bytes).await,
             Self::Codex(proc) => proc.next_raw_line_bounded(max_bytes).await,
             Self::Grok(proc) => proc.next_raw_line_bounded(max_bytes).await,
+            Self::External(proc) => proc.next_raw_line_bounded(max_bytes).await,
         }
     }
 
@@ -1348,6 +1418,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.pid(),
             Self::Codex(proc) => proc.pid(),
             Self::Grok(proc) => proc.pid(),
+            Self::External(proc) => proc.pid(),
         }
     }
 
@@ -1360,6 +1431,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.process_group_id(),
             Self::Codex(proc) => proc.process_group_id(),
             Self::Grok(proc) => proc.process_group_id(),
+            Self::External(proc) => proc.process_group_id(),
         }
     }
 
@@ -1368,6 +1440,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.try_wait(),
             Self::Codex(proc) => proc.try_wait(),
             Self::Grok(proc) => proc.try_wait(),
+            Self::External(proc) => proc.try_wait(),
         }
     }
 
@@ -1382,6 +1455,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.classify_pre_authoritative_exit(status),
             Self::Codex(proc) => proc.classify_pre_authoritative_exit(status),
             Self::Grok(proc) => proc.classify_pre_authoritative_exit(status),
+            Self::External(proc) => proc.classify_pre_authoritative_exit(status),
         }
     }
 
@@ -1390,6 +1464,25 @@ impl RunnerProc {
             Self::Claude(proc) => proc.observed_pre_authoritative_failure(),
             Self::Codex(proc) => proc.observed_pre_authoritative_failure(),
             Self::Grok(proc) => proc.observed_pre_authoritative_failure(),
+            Self::External(proc) => proc.observed_pre_authoritative_failure(),
+        }
+    }
+
+    /// Whether an external run wrote any protocol line. Built-in runners have
+    /// no external session, so `None`.
+    pub fn external_saw_protocol_line(&self) -> Option<bool> {
+        match self {
+            Self::Claude(_) | Self::Codex(_) | Self::Grok(_) => None,
+            Self::External(proc) => Some(proc.saw_protocol_line()),
+        }
+    }
+
+    /// The external runner's blocked outcome for this turn, once it passed
+    /// the exit check (spec "Blocked outcome"). Built-in runners have none.
+    pub fn runner_blocked(&self) -> Option<&quorum_core::tasks::RunnerBlocked> {
+        match self {
+            Self::Claude(_) | Self::Codex(_) | Self::Grok(_) => None,
+            Self::External(proc) => proc.runner_blocked(),
         }
     }
 
@@ -1428,6 +1521,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.next_raw_line().await,
             Self::Codex(proc) => proc.next_raw_line().await,
             Self::Grok(proc) => proc.next_raw_line().await,
+            Self::External(proc) => proc.next_raw_line().await,
         }
     }
 
@@ -1439,6 +1533,7 @@ impl RunnerProc {
             Self::Grok(_) => GrokProc::normalize_stream_line(raw),
             Self::Claude(proc) => proc.normalize_stream_line(raw),
             Self::Codex(_) => normalize_line(self.kind(), raw),
+            Self::External(_) => super::external_agent::normalize_line(raw).events,
         }
     }
 
@@ -1452,17 +1547,25 @@ impl RunnerProc {
         matches!(self, Self::Claude(proc) if proc.unfed_turn_open())
     }
 
+    /// Bounded description of the outstanding work, when the provider reports it.
+    pub fn outstanding_work_summary(&self) -> Option<String> {
+        match self {
+            Self::Claude(proc) => proc.outstanding_work_summary(),
+            Self::Codex(_) | Self::Grok(_) | Self::External(_) => None,
+        }
+    }
+
     pub fn unfed_turns_since_feed(&self) -> u32 {
         match self {
             Self::Claude(proc) => proc.unfed_turns_since_feed(),
-            Self::Codex(_) | Self::Grok(_) => 0,
+            Self::Codex(_) | Self::Grok(_) | Self::External(_) => 0,
         }
     }
 
     pub async fn authorized_grok_terminal(&mut self) -> Option<String> {
         match self {
             Self::Grok(proc) => proc.authorized_terminal().await,
-            Self::Claude(_) | Self::Codex(_) => None,
+            Self::Claude(_) | Self::Codex(_) | Self::External(_) => None,
         }
     }
 
@@ -1513,6 +1616,7 @@ impl RunnerProc {
         match self {
             Self::Claude(proc) => proc.next_raw_line_bounded(max_bytes).await,
             Self::Codex(proc) => proc.next_raw_line_bounded(max_bytes).await,
+            Self::External(proc) => proc.next_raw_line_bounded(max_bytes).await,
             Self::Grok(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "bounded role reads are unavailable for the Grok adapter",
@@ -1525,6 +1629,7 @@ impl RunnerProc {
             Self::Claude(_) => AgentProc::normalize_line(raw),
             Self::Codex(_) => CodexProc::normalize_line(raw),
             Self::Grok(_) => GrokProc::normalize_line(raw),
+            Self::External(_) => super::external_agent::normalize_line(raw),
         }
     }
 
@@ -1539,6 +1644,10 @@ impl RunnerProc {
                 std::io::ErrorKind::Unsupported,
                 "Grok is turn-oriented — respawn with its session ID",
             )),
+            Self::External(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the external runner is turn-oriented — respawn per turn",
+            )),
         }
     }
 
@@ -1547,6 +1656,7 @@ impl RunnerProc {
             Self::Claude(proc) => proc.drain_diagnostics(),
             Self::Codex(proc) => proc.drain_diagnostics(),
             Self::Grok(proc) => proc.drain_diagnostics(),
+            Self::External(proc) => proc.drain_diagnostics(),
         }
     }
 }
@@ -1557,6 +1667,30 @@ pub fn launch_failure(error: &std::io::Error) -> Option<RunnerFailure> {
         .get_ref()
         .and_then(|source| source.downcast_ref::<RunnerFailure>())
         .cloned()
+}
+
+/// The runner a launch dispatches on. A built-in runner must agree with
+/// [`AgentKind::for_model`]; an external runner never consults it (its model
+/// is passed through verbatim).
+fn routed_runner(request: &LaunchRequest<'_>) -> Result<AgentKind, RunnerFailure> {
+    if request.runner == AgentKind::External {
+        return Ok(AgentKind::External);
+    }
+    let model_kind = AgentKind::for_model(request.model).map_err(|error| {
+        RunnerFailure::new(FailureDisposition::Unclassified, error)
+            .with_io_kind(std::io::ErrorKind::InvalidInput)
+    })?;
+    if model_kind != request.runner {
+        return Err(RunnerFailure::new(
+            FailureDisposition::NonFailover,
+            format!(
+                "routed runner '{}' does not match model '{}' resolved as '{model_kind}'",
+                request.runner, request.model
+            ),
+        )
+        .with_io_kind(std::io::ErrorKind::InvalidInput));
+    }
+    Ok(request.runner)
 }
 
 fn classify_launch_error(kind: AgentKind, error: std::io::Error) -> RunnerFailure {
@@ -1594,6 +1728,20 @@ impl AgentKind {
             Self::Claude => TurnMode::PersistentChild,
             Self::Codex => TurnMode::RespawnPerTurn,
             Self::Grok => TurnMode::RespawnPerTurn,
+            Self::External => TurnMode::RespawnPerTurn,
+        }
+    }
+
+    /// Resolve the runner a routed profile's `runner` value names.
+    pub fn for_profile_runner(runner: &str) -> Result<Self, String> {
+        match runner {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "grok" => Ok(Self::Grok),
+            "external" => Ok(Self::External),
+            other => Err(format!(
+                "unknown profile runner '{other}' (expected claude, codex, grok, or external)"
+            )),
         }
     }
 
@@ -1637,6 +1785,7 @@ impl std::fmt::Display for AgentKind {
             Self::Claude => f.write_str("claude"),
             Self::Codex => f.write_str("codex"),
             Self::Grok => f.write_str("grok"),
+            Self::External => f.write_str("external"),
         }
     }
 }
@@ -1700,6 +1849,15 @@ pub enum AgentEvent {
         message: String,
         usage: Option<TokenUsage>,
         cost_usd: Option<f64>,
+    },
+    /// Terminal "blocked, here is my question" from the external runner,
+    /// released only after its exit check passed and only for a read-write
+    /// run. The lifecycle parks the task as needs-info from the process's
+    /// retained [`RunnerProc::runner_blocked`], not from this event.
+    TurnBlocked {
+        question: String,
+        context: Vec<String>,
+        usage: Option<TokenUsage>,
     },
     /// Mid-turn usage snapshot (Claude reports per-message usage on assistant
     /// events). Not terminal.
@@ -1809,6 +1967,9 @@ pub fn normalize_line(kind: AgentKind, raw: &str) -> Vec<AgentEvent> {
         AgentKind::Claude => normalize_claude_line(raw),
         AgentKind::Codex => normalize_codex_line(raw),
         AgentKind::Grok => normalize_grok_line(raw),
+        // External records are built by the external adapter from the
+        // operator-declared stream mapping; raw CLI lines decode to nothing.
+        AgentKind::External => super::external_agent::normalize_line(raw).events,
     }
 }
 
@@ -2006,6 +2167,7 @@ mod tests {
 
     fn mcp_request<'a>(mode: LaunchMode, environment: &'a [(String, String)]) -> LaunchRequest<'a> {
         LaunchRequest {
+            runner: AgentKind::Codex,
             model: "gpt-5.6-terra",
             effort: "high",
             worktree: std::path::Path::new("/tmp/worktree"),
@@ -2125,6 +2287,7 @@ mod tests {
             claude_allowed_tools: "Bash,Read",
             codex_sandbox: "danger-full-access",
             grok: Default::default(),
+            external: None,
         };
         let mut complete_claude = managed_environment();
         complete_claude.push((AGENT_MCP_URL_ENV.into(), "http://127.0.0.1:4100/mcp".into()));
@@ -2163,6 +2326,7 @@ mod tests {
         ];
         for (index, (model, role, environment, missing)) in cases.iter().enumerate() {
             let request = LaunchRequest {
+                runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
                 worktree: dir.path(),
@@ -2209,6 +2373,7 @@ mod tests {
             claude_allowed_tools: "",
             codex_sandbox: "read-only",
             grok: Default::default(),
+            external: None,
         };
         let environment = managed_environment();
         let undeclared = mcp_request(LaunchMode::Normal, &environment);
@@ -2479,6 +2644,7 @@ mod tests {
             claude_allowed_tools: "Bash,Read",
             codex_sandbox: "danger-full-access",
             grok: Default::default(),
+            external: None,
         }
     }
 
@@ -2492,6 +2658,7 @@ mod tests {
         let runner = recording_runner(dir.path());
         let environment = vec![("QUORUM_ADAPTER_TEST".into(), "gated-claude-env".into())];
         let request = LaunchRequest {
+            runner: AgentKind::Claude,
             model: "claude-sonnet-5",
             effort: "high",
             worktree: dir.path(),
@@ -2590,6 +2757,7 @@ mod tests {
             let runner = recording_runner(dir.path());
             let environment = vec![("QUORUM_ADAPTER_TEST".into(), "must-not-run".into())];
             let request = LaunchRequest {
+                runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
                 worktree: dir.path(),
@@ -2651,6 +2819,7 @@ mod tests {
             std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
             let environment = Vec::new();
             let request = LaunchRequest {
+                runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
                 worktree: dir.path(),
@@ -2708,6 +2877,7 @@ mod tests {
             let environment = Vec::new();
             let cfg = gate_config(runner.to_str().unwrap());
             let make_request = || LaunchRequest {
+                runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
                 worktree: dir.path(),
@@ -2789,6 +2959,7 @@ mod tests {
         let claude_environment = vec![("QUORUM_ADAPTER_TEST".into(), "claude-env".into())];
         let mut claude = launch_recording_runner(
             &LaunchRequest {
+                runner: AgentKind::Claude,
                 model: "claude-sonnet-5",
                 effort: "high",
                 worktree: claude_dir.path(),
@@ -2804,6 +2975,7 @@ mod tests {
                 claude_allowed_tools: "Bash,Read",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await;
@@ -2842,6 +3014,7 @@ mod tests {
         let codex_environment = vec![("QUORUM_ADAPTER_TEST".into(), "codex-env".into())];
         let mut codex = launch_recording_runner(
             &LaunchRequest {
+                runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "medium",
                 worktree: codex_dir.path(),
@@ -2857,6 +3030,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "workspace-write",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await;
@@ -2883,6 +3057,7 @@ mod tests {
             let grok_environment = vec![("QUORUM_ADAPTER_TEST".into(), "grok-env".into())];
             let mut grok = launch_recording_runner(
                 &LaunchRequest {
+                    runner: AgentKind::for_model(model).unwrap(),
                     model,
                     effort: "high",
                     worktree: grok_dir.path(),
@@ -2898,6 +3073,7 @@ mod tests {
                     claude_allowed_tools: "Bash,Read",
                     codex_sandbox: "danger-full-access",
                     grok: Default::default(),
+                    external: None,
                 },
             )
             .await;
@@ -2933,6 +3109,7 @@ mod tests {
         let claude_session = "00000000-0000-4000-8000-000000000042";
         let mut claude = launch_recording_runner(
             &LaunchRequest {
+                runner: AgentKind::Claude,
                 model: "claude-sonnet-5",
                 effort: "high",
                 worktree: claude_dir.path(),
@@ -2951,6 +3128,7 @@ mod tests {
                 claude_allowed_tools: "Bash,Read",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await;
@@ -3000,6 +3178,7 @@ mod tests {
         codex_environment.push(("QUORUM_ADAPTER_TEST".into(), "managed-codex".into()));
         let mut codex = launch_recording_runner(
             &LaunchRequest {
+                runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
                 worktree: codex_dir.path(),
@@ -3018,6 +3197,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await;
@@ -3062,6 +3242,7 @@ mod tests {
         grok_environment.push(("GROK_HOME".into(), original_grok_home.display().to_string()));
         let mut grok = launch_recording_runner(
             &LaunchRequest {
+                runner: AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",
                 worktree: grok_dir.path(),
@@ -3084,6 +3265,7 @@ mod tests {
                     permission_mode: crate::serve::grok_agent::DEFAULT_PERMISSION_MODE,
                     max_turns: crate::serve::grok_agent::DEFAULT_MAX_TURNS,
                 },
+                external: None,
             },
         )
         .await;
@@ -3189,6 +3371,7 @@ mod tests {
             let environment = vec![("GROK_HOME".into(), grok_home.display().to_string())];
             let mut proc = launch_recording_runner(
                 &LaunchRequest {
+                    runner: expected_kind,
                     model,
                     effort: "low",
                     worktree: dir.path(),
@@ -3204,6 +3387,7 @@ mod tests {
                     claude_allowed_tools: "",
                     codex_sandbox: "danger-full-access",
                     grok: Default::default(),
+                    external: None,
                 },
             )
             .await;
@@ -3246,6 +3430,7 @@ mod tests {
                         ""
                     );
                 }
+                AgentKind::External => unreachable!("for_model never resolves External"),
             }
         }
     }
@@ -3255,6 +3440,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let error = match RunnerProc::launch(
             &LaunchRequest {
+                runner: AgentKind::Claude,
                 model: "unknown-runner-model",
                 effort: "low",
                 worktree: dir.path(),
@@ -3270,6 +3456,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "read-only",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -3282,11 +3469,142 @@ mod tests {
         assert_eq!(error.disposition(), FailureDisposition::Unclassified);
     }
 
+    /// Launch through every public entry point with `runner` and `model`.
+    async fn launch_all_entry_points(
+        runner: AgentKind,
+        model: &str,
+    ) -> Vec<(&'static str, RunnerFailure)> {
+        let dir = tempfile::tempdir().unwrap();
+        let request = |mode| LaunchRequest {
+            runner,
+            model,
+            effort: "custom_effort",
+            worktree: dir.path(),
+            prompt: "prompt",
+            environment: &[],
+            mode,
+            continuation_id: None,
+            managed: None,
+        };
+        let config = AdapterConfig {
+            executable: Some("/definitely/not/a/runner"),
+            claude_bare: false,
+            claude_allowed_tools: "",
+            codex_sandbox: "read-only",
+            grok: Default::default(),
+            external: None,
+        };
+        let mut failures = Vec::new();
+        match RunnerProc::launch(&request(LaunchMode::Normal), &config).await {
+            Ok(_) => panic!("{runner} launch with model {model} unexpectedly started"),
+            Err(error) => failures.push(("launch", error)),
+        }
+        match RunnerProc::launch_gated(&request(LaunchMode::Normal), &config).await {
+            Ok(_) => panic!("{runner} gated launch with model {model} unexpectedly started"),
+            Err(error) => failures.push(("launch_gated", error)),
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        match RunnerProc::launch_restricted_until(
+            &request(LaunchMode::Restricted),
+            &config,
+            deadline,
+        )
+        .await
+        {
+            Ok(_) => panic!("{runner} restricted launch with model {model} unexpectedly started"),
+            Err(error) => failures.push(("launch_restricted_until", error)),
+        }
+        let internal = RunnerRequest {
+            launch: request(LaunchMode::Normal),
+            task_id: 1,
+            role_assignment_id: 1,
+            responsibility_key: "worker:task:1:1",
+            agent: "agent",
+            role: "worker",
+            pending_turn: PendingTurn {
+                provider: runner.to_string(),
+                model: model.to_string(),
+                effort: "custom_effort".into(),
+                prompt: "prompt".into(),
+                turn_kind: "initial".into(),
+                continuation_id: None,
+                requested: false,
+            },
+        };
+        match RunnerProc::launch_internal_worker(&internal, &config).await {
+            Ok(_) => panic!("{runner} internal worker with model {model} unexpectedly started"),
+            Err(error) => failures.push(("launch_internal_worker", error)),
+        }
+        failures
+    }
+
+    #[tokio::test]
+    async fn built_in_runner_with_mismatched_model_is_refused_at_every_entry_point() {
+        for (runner, model) in [
+            (AgentKind::Claude, "gpt-5.6-terra"),
+            (AgentKind::Codex, "claude-sonnet-5"),
+            (AgentKind::Grok, "gpt-5"),
+        ] {
+            for (entry, error) in launch_all_entry_points(runner, model).await {
+                assert_eq!(
+                    error.disposition(),
+                    FailureDisposition::NonFailover,
+                    "{entry}: {error}"
+                );
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{entry}");
+                assert!(
+                    error
+                        .detail()
+                        .contains(&format!("routed runner '{runner}' does not match model")),
+                    "{entry}: {error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_kind_launch_without_spec_is_non_failover() {
+        // A model the built-in mapping resolves to Codex must not launch
+        // Codex when the routed profile names the external runner.
+        let failures = launch_all_entry_points(AgentKind::External, "gpt-5").await;
+        assert_eq!(failures.len(), 4);
+        for (entry, error) in failures {
+            assert_eq!(
+                error.disposition(),
+                FailureDisposition::NonFailover,
+                "{entry}"
+            );
+            let want = if entry == "launch_internal_worker" {
+                "internal Grok worker request has incomplete or mismatched task, assignment, role, model, effort, or pending-turn identity"
+            } else {
+                super::super::external_agent::DETAIL_NO_SPEC
+            };
+            assert_eq!(error.detail(), want, "{entry}");
+        }
+        assert_eq!(
+            AgentKind::for_profile_runner("external").unwrap(),
+            AgentKind::External
+        );
+        assert_eq!(
+            AgentKind::for_profile_runner("codex").unwrap(),
+            AgentKind::Codex
+        );
+        assert!(AgentKind::for_profile_runner("gpt-5").is_err());
+        // The model string never selects the external runner.
+        assert_eq!(AgentKind::for_model("gpt-5").unwrap(), AgentKind::Codex);
+        assert_eq!(AgentKind::External.to_string(), "external");
+        assert_eq!(
+            AgentKind::External.turn_mode(),
+            super::TurnMode::RespawnPerTurn
+        );
+    }
+
     #[tokio::test]
     async fn missing_runner_binary_is_non_failover_startup_failure() {
         let dir = tempfile::tempdir().unwrap();
         let error = match RunnerProc::launch(
             &LaunchRequest {
+                runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "medium",
                 worktree: dir.path(),
@@ -3302,6 +3620,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "read-only",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await
@@ -3361,6 +3680,7 @@ mod tests {
         let executable = recording_runner(dir.path());
         let mut proc = launch_recording_runner(
             &LaunchRequest {
+                runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
                 worktree: dir.path(),
@@ -3376,6 +3696,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await;
@@ -3388,6 +3709,7 @@ mod tests {
 
         let error = match RunnerProc::launch(
             &LaunchRequest {
+                runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
                 worktree: dir.path(),
@@ -3403,6 +3725,7 @@ mod tests {
                 claude_allowed_tools: "",
                 codex_sandbox: "danger-full-access",
                 grok: Default::default(),
+                external: None,
             },
         )
         .await

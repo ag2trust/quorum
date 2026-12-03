@@ -14,6 +14,12 @@ repo_dir = "/home/user/dev/quorum"
 worktree_base = "/home/user/.quorum/serve/quorum/worktrees"
 # Includes per-agent session directories and serve.log (1 MiB rotation; 3 files kept).
 log_dir       = "/home/user/.quorum/serve/quorum/logs"
+# Root of per-task, per-slot session directories for the external runner (see
+# "external runner" below) — not to be confused with log_dir's per-run transcript
+# directories above. Absolute; must not equal, be inside, or contain worktree_base,
+# and must not contain the state directory that holds quorum.db. Default:
+# <state dir>/sessions. Restart-only: a reload that changes it is refused.
+# session_base = "/home/user/.quorum/serve/quorum/sessions"
 
 # ── agent spawn and model routing ─────────────────────────────────────
 cap = 4
@@ -88,6 +94,88 @@ opus = 100
 # permission_mode = "bypassPermissions"
 # max_turns = 256   # 1..=256
 
+# ── external runner (optional fourth runner) ──────────────────────────
+# A fourth runner that drives any headless CLI described here, instead of one of
+# the three built-in adapters above. At most one declaration per daemon; model
+# profiles opt in with runner = "external". Absent: the external runner is
+# unavailable. Restart-only — a reload that changes this table is refused and the
+# running declaration stays in force. Full contract:
+# docs/2026-11-20-external-cli-runner-technical-spec.md.
+# [external_runner]
+# executable = "/usr/local/bin/example-agent"   # absolute; agent_bin, when set, takes precedence
+# efforts = ["low", "medium", "high"]            # absent: any value matching [a-z0-9_-]{1,32}
+# The prompt is always written to stdin, then stdin is closed — no other mode exists.
+# Arguments are literal argv elements; a placeholder substitutes inside an element;
+# there is no shell and no splitting. "{{" and "}}" produce literal braces.
+# args            = ["exec", "--workspace", "{workspace}", "--model", "{model}", "--effort", "{effort}", "-"]
+# args_read_write = ["--tools", "read-write"]          # worker roles
+# args_read_only  = ["--tools", "read-only"]           # reviewer/planner roles
+# args_restricted = ["--tools", "none"]                # classifier/collector/arbiter
+# args_mcp        = ["--mcp-url", "{agent_mcp_url}"]   # only for runs wired to the agent MCP
+# args_session    = ["--session", "{session_file}"]    # only for slot runs; omit to disable sessions
+#
+# [external_runner.env]
+# EXAMPLE_MCP_TOKEN = "run_capability"   # one of: run_capability, agent_mcp_url, repo, agent
+#
+# [external_runner.stream]
+# type = "/type"                 # JSON Pointer (RFC 6901) to the event discriminator
+# max_line_bytes = 1048576       # a longer line is a protocol violation
+# terminal_exit_secs = 30        # seconds to wait for process exit after the terminal event
+# start = { type = "run.started", format = "/format", accept_formats = [2] }
+# text     = { type = "item.completed", when = { "/item/type" = "message" }, text = "/item/text", id = "/item/id" }
+# activity = { type = "item.started", when = { "/item/type" = "tool_call" }, summary = "/item/name" }
+#
+# [external_runner.stream.terminal]
+# type              = "run.completed"
+# status            = "/status"
+# final_text        = "/final_text"       # required when a profile routes to classifier/arbiter
+# error_kind        = "/error/kind"
+# question          = "/blocker/question" # required by any status with the blocked outcome
+# question_context  = ["/blocker/reason", "/blocker/summary", "/blocker/details"]
+# usage = { uncached_input = "/usage/input", cached_input = "/usage/cache_read", cache_write_input = "/usage/cache_write", output = "/usage/output" }
+#
+# # Every terminal status the CLI can emit, with the exit code it must accompany.
+# [external_runner.statuses]
+# completed      = { outcome = "success",   exit = 0 }
+# blocked        = { outcome = "blocked",   exit = 5 }   # needs-info park for workers only; a failure in planner/classifier/arbiter/collector roles
+# cancelled      = { outcome = "cancelled", exit = 143 }
+# limit_reached  = { outcome = "failure",   exit = 3, disposition = "non_failover" }
+# internal_error = { outcome = "failure",   exit = 1, disposition = "non_failover" }
+# mcp_error      = { outcome = "failure",   exit = 6, disposition = "retryable_same_route" }
+# provider_error = { outcome = "failure",   exit = 4, disposition = "by_error_kind" }
+#
+# # Used only by statuses whose disposition is "by_error_kind".
+# [external_runner.error_kinds]
+# auth              = "provider_unavailable"
+# billing           = "provider_unavailable"
+# rate_limited      = "provider_unavailable"
+# model_unavailable = "profile_unavailable"
+# overloaded        = "retryable_same_route"
+# network           = "retryable_same_route"
+# bad_request       = "non_failover"
+# refused           = "non_failover"
+#
+# # A non-zero exit the CLI uses without writing a terminal event (e.g. a usage
+# # error reported only on stderr).
+# [external_runner.exits_without_terminal]
+# 2 = "non_failover"
+#
+# [model_profiles.example-high]
+# runner = "external"
+# model  = "example-model-1"     # passed verbatim as {model}; never derives a runner
+# effort = "high"                # passed verbatim as {effort}
+#
+# A session-keeping CLI MUST save its session file after every step: teardown is
+# today's process-tree kill with no SIGTERM stage and no grace period, so a kill
+# loses at most the step in progress.
+#
+# Set max_idle_secs (below, under "cost ceilings") above the CLI's longest silent
+# step — a tool call that writes nothing to stdout for longer trips the idle
+# watchdog. Token usage is counted only when the terminal event arrives, so one
+# run can exceed a Quorum token budget before Quorum ever sees it; also cap turns
+# in the CLI's own arguments. No cost is reported, so a USD cost limit is refused
+# while routing can select an external profile.
+
 # ── cost ceilings ────────────────────────────────────────────────────
 max_idle_secs = 900              # 15 min without an event
 max_task_wall_secs = 14400      # 4h
@@ -99,6 +187,11 @@ max_task_cost_usd  = 100.0
 
 # ── merge ─────────────────────────────────────────────────────────────
 # merge_token_file         = "/home/user/.quorum/serve/merge-token"
+# Without merge_token_file, the daemon merges in one-identity mode: it shares its
+# publishing identity with the PRs it merges, so it cannot post a formal
+# APPROVE/REQUEST_CHANGES on its own PR and posts a COMMENT verdict instead. If branch
+# protection requires an approving review from someone other than the author, that
+# review still needs a person; the daemon parks the merge until one is given.
 merge_checks_timeout_secs  = 900
 # merge_checks_poll_secs   = 30
 # Required for every configured branch sync. Syncs fail closed once published

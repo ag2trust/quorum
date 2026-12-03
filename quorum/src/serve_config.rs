@@ -69,6 +69,8 @@ pub enum RunnerKind {
     Claude,
     Codex,
     Grok,
+    /// Operator-declared external CLI runner.
+    External,
 }
 
 impl std::fmt::Display for RunnerKind {
@@ -77,18 +79,30 @@ impl std::fmt::Display for RunnerKind {
             Self::Claude => write!(f, "claude"),
             Self::Codex => write!(f, "codex"),
             Self::Grok => write!(f, "grok"),
+            Self::External => write!(f, "external"),
         }
     }
 }
 
 impl RunnerKind {
+    /// The launch adapter kind for this configured runner.
+    pub fn agent_kind(self) -> crate::serve::runner::AgentKind {
+        match self {
+            Self::Claude => crate::serve::runner::AgentKind::Claude,
+            Self::Codex => crate::serve::runner::AgentKind::Codex,
+            Self::Grok => crate::serve::runner::AgentKind::Grok,
+            Self::External => crate::serve::runner::AgentKind::External,
+        }
+    }
+
     pub fn from_str_opt(s: Option<&str>) -> Result<Self> {
         match s {
             None | Some("claude") => Ok(Self::Claude),
             Some("codex") => Ok(Self::Codex),
             Some("grok") => Ok(Self::Grok),
+            Some("external") => Ok(Self::External),
             Some(other) => Err(QuorumError::Usage(format!(
-                "bad agent value: \"{other}\" (expected \"claude\", \"codex\", or \"grok\")"
+                "bad agent value: \"{other}\" (expected \"claude\", \"codex\", \"grok\", or \"external\")"
             ))),
         }
     }
@@ -169,6 +183,9 @@ declare_serve_file_config! {
     cap: Option<usize>,
     repo_dir: Option<String>,
     worktree_base: Option<String>,
+    /// Root of per-task session directories. Absolute. Default:
+    /// `<state dir>/sessions`. Restart-only: see spec "Sessions" > "Layout".
+    session_base: Option<String>,
     names_file: Option<String>,
     agent_bin: Option<String>,
     #[cfg(test)]
@@ -257,11 +274,16 @@ declare_serve_file_config! {
     /// Serve never runs it; the address only lets startup refuse an agent MCP
     /// listener on the same socket address.
     orchestrator_mcp_listen: Option<std::net::SocketAddr>,
+    /// The one external CLI declaration. Restart-only.
+    external_runner: Option<crate::external_runner_spec::ExternalRunnerFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigKeyDisposition {
     Runtime,
+    /// Consumed at startup only. A reload that changes it is refused and the
+    /// running configuration stays in force.
+    RestartOnly,
     Deprecated,
 }
 
@@ -278,6 +300,7 @@ const SERVE_FILE_CONFIG_KEY_REGISTRY: &[(&str, ConfigKeyDisposition)] = &[
     ("cap", ConfigKeyDisposition::Runtime),
     ("repo_dir", ConfigKeyDisposition::Runtime),
     ("worktree_base", ConfigKeyDisposition::Runtime),
+    ("session_base", ConfigKeyDisposition::RestartOnly),
     ("names_file", ConfigKeyDisposition::Runtime),
     ("agent_bin", ConfigKeyDisposition::Runtime),
     #[cfg(test)]
@@ -346,6 +369,7 @@ const SERVE_FILE_CONFIG_KEY_REGISTRY: &[(&str, ConfigKeyDisposition)] = &[
     ("agent_mcp_listen", ConfigKeyDisposition::Runtime),
     ("agent_mcp_allowed_hosts", ConfigKeyDisposition::Runtime),
     ("orchestrator_mcp_listen", ConfigKeyDisposition::Runtime),
+    ("external_runner", ConfigKeyDisposition::RestartOnly),
     #[cfg(test)]
     ("test_only_unconsumed", ConfigKeyDisposition::Deprecated),
 ];
@@ -513,14 +537,23 @@ pub fn resolve_roles(
         || file.review_model.is_some()
         || file.classifier_model.is_some()
         || file.collector_model.is_some();
+    // An external provider is its own runner authority: its role models are
+    // opaque strings passed to the CLI verbatim and never resolved through
+    // the built-in model mapping. Built-in providers keep deriving the kind
+    // from the model so their mismatch checks are unchanged.
+    let role_kind = |model: &str| -> std::result::Result<crate::serve::runner::AgentKind, String> {
+        if provider == RunnerKind::External {
+            Ok(crate::serve::runner::AgentKind::External)
+        } else {
+            crate::serve::runner::AgentKind::for_model(model)
+        }
+    };
     for (role, model) in [
         ("review", roles.review_model.as_str()),
         ("classifier", roles.classifier_model.as_str()),
         ("collector", roles.collector_model.as_str()),
     ] {
-        if crate::serve::runner::AgentKind::for_model(model)
-            .is_ok_and(|kind| kind == crate::serve::runner::AgentKind::Grok)
-        {
+        if role_kind(model).is_ok_and(|kind| kind == crate::serve::runner::AgentKind::Grok) {
             return Err(QuorumError::Usage(format!(
                 "{role}_model \"{model}\" selects Grok, but Grok is enabled only for managed workers"
             )));
@@ -535,18 +568,13 @@ pub fn resolve_roles(
             ("classifier", roles.classifier_model.as_str()),
             ("collector", roles.collector_model.as_str()),
         ] {
-            let actual =
-                crate::serve::runner::AgentKind::for_model(model).map_err(QuorumError::Usage)?;
+            let actual = role_kind(model).map_err(QuorumError::Usage)?;
             if (provider == RunnerKind::Grok && role != "worker")
                 || (role == "worker" && actual == crate::serve::runner::AgentKind::Grok)
             {
                 continue;
             }
-            let expected = match provider {
-                RunnerKind::Claude => crate::serve::runner::AgentKind::Claude,
-                RunnerKind::Codex => crate::serve::runner::AgentKind::Codex,
-                RunnerKind::Grok => crate::serve::runner::AgentKind::Grok,
-            };
+            let expected = provider.agent_kind();
             if actual != expected {
                 return Err(QuorumError::Usage(format!(
                     "{role}_model \"{model}\" does not match provider=\"{provider}\""
@@ -554,8 +582,7 @@ pub fn resolve_roles(
             }
         }
 
-        crate::serve::runner::AgentKind::for_model(&roles.review_model)
-            .map_err(QuorumError::Usage)?;
+        role_kind(&roles.review_model).map_err(QuorumError::Usage)?;
     }
     Ok(roles)
 }
@@ -717,6 +744,7 @@ pub fn load(path: &Path, explicit: bool) -> Result<ServeFileConfig> {
             validate_model_routing(&cfg)?;
             validate_sync_pairs(&cfg.sync_pairs)?;
             resolve_resource_monitor_config(&cfg)?;
+            resolve_external_runner(&cfg)?;
             warn_for_deprecated_keys(&s)?;
             Ok(cfg)
         }
@@ -734,6 +762,154 @@ pub fn load(path: &Path, explicit: bool) -> Result<ServeFileConfig> {
             "cannot read serve config {}: {e}",
             path.display()
         ))),
+    }
+}
+
+/// Default subdirectory name for `session_base` when resolved from the state
+/// directory (the per-repository directory holding `quorum.db`).
+const SESSION_BASE_DIR_NAME: &str = "sessions";
+
+/// Resolve and validate `session_base`: the root of per-task session
+/// directories (spec "Sessions" > "Layout"). Default: `<state_dir>/sessions`,
+/// which sits inside the state directory on purpose, so that a bare config
+/// keeps working unchanged. Refused (exit 2): not absolute; equal to or
+/// inside `worktree_base`; or containing `worktree_base` or `state_dir`.
+/// Creates the directory with mode 0700 when missing; refuses a symlink or a
+/// non-directory left at that path. `session_base` is restart-only — see
+/// `SERVE_FILE_CONFIG_KEY_REGISTRY`.
+pub fn resolve_session_base(
+    configured: Option<&str>,
+    state_dir: &Path,
+    worktree_base: &Path,
+) -> Result<std::path::PathBuf> {
+    let session_base = match configured {
+        Some(value) => std::path::PathBuf::from(value),
+        None => state_dir.join(SESSION_BASE_DIR_NAME),
+    };
+    if !session_base.is_absolute() {
+        return Err(QuorumError::Usage(format!(
+            "session_base must be an absolute path, got \"{}\"",
+            session_base.display()
+        )));
+    }
+    if path_contains(&session_base, worktree_base) || path_contains(worktree_base, &session_base) {
+        return Err(QuorumError::Usage(format!(
+            "session_base \"{}\" must not equal, be inside, or contain worktree_base \"{}\"",
+            session_base.display(),
+            worktree_base.display()
+        )));
+    }
+    if path_contains(&session_base, state_dir) {
+        return Err(QuorumError::Usage(format!(
+            "session_base \"{}\" must not contain the state directory \"{}\"",
+            session_base.display(),
+            state_dir.display()
+        )));
+    }
+    create_session_base_dir(&session_base)?;
+    Ok(session_base)
+}
+
+/// True when `ancestor` lexically equals or contains `path`, compared
+/// component-by-component without touching the filesystem.  `session_base`
+/// may not exist yet, so this cannot canonicalize either side.
+fn path_contains(ancestor: &Path, path: &Path) -> bool {
+    let ancestor: Vec<_> = ancestor.components().collect();
+    let path: Vec<_> = path.components().collect();
+    ancestor.len() <= path.len() && ancestor.iter().zip(path.iter()).all(|(a, b)| a == b)
+}
+
+/// Create `session_base` with mode 0700 if missing; refuse a symlink or a
+/// non-directory already at that path.
+fn create_session_base_dir(session_base: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::symlink_metadata(session_base) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(QuorumError::Usage(format!(
+                    "session_base \"{}\" must not be a symlink",
+                    session_base.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(QuorumError::Usage(format!(
+                    "session_base \"{}\" must be a directory",
+                    session_base.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(session_base).map_err(|error| {
+                QuorumError::Io(format!(
+                    "failed to create session_base \"{}\": {error}",
+                    session_base.display()
+                ))
+            })?;
+            std::fs::set_permissions(session_base, std::fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    QuorumError::Io(format!(
+                        "failed to set session_base \"{}\" permissions: {error}",
+                        session_base.display()
+                    ))
+                },
+            )
+        }
+        Err(error) => Err(QuorumError::Io(format!(
+            "failed to inspect session_base \"{}\": {error}",
+            session_base.display()
+        ))),
+    }
+}
+
+/// The validated `[external_runner]` declaration and its fingerprint, or
+/// `None` when the table is absent. Every table-local rule is a usage error.
+pub fn resolve_external_runner(
+    cfg: &ServeFileConfig,
+) -> Result<Option<crate::external_runner_spec::ExternalSpec>> {
+    cfg.external_runner
+        .as_ref()
+        .map(|file| {
+            crate::external_runner_spec::ExternalSpec::from_file(file, cfg.agent_bin.as_deref())
+        })
+        .transpose()
+}
+
+/// Replace `running` with the config at `path` only when the candidate passes
+/// every startup rule and leaves every restart-only key unchanged. On any
+/// refusal `running` is untouched. The daemon has no live reload trigger yet;
+/// this is the one gate any reload path must use.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn reload(running: &mut ServeFileConfig, path: &Path) -> Result<()> {
+    let candidate = load(path, true)?;
+    for (key, disposition) in SERVE_FILE_CONFIG_KEY_REGISTRY {
+        if *disposition == ConfigKeyDisposition::RestartOnly
+            && restart_only_key_changed(key, running, &candidate)
+        {
+            return Err(QuorumError::Usage(format!(
+                "serve config key \"{key}\" is restart-only; the running configuration stays in force until restart"
+            )));
+        }
+    }
+    *running = candidate;
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn restart_only_key_changed(
+    key: &str,
+    running: &ServeFileConfig,
+    candidate: &ServeFileConfig,
+) -> bool {
+    match key {
+        "session_base" => running.session_base != candidate.session_base,
+        "external_runner" => {
+            let filled =
+                |cfg: &ServeFileConfig| cfg.external_runner.as_ref().map(|f| f.with_defaults());
+            filled(running) != filled(candidate)
+        }
+        // A restart-only key without a comparison is treated as changed.
+        _ => true,
     }
 }
 
@@ -790,13 +966,14 @@ pub fn validate_model_routing(config: &ServeFileConfig) -> Result<()> {
         validate_durable_routing_text("model profile name", name)?;
         validate_durable_routing_text("model", &profile.model)?;
         validate_durable_routing_text("effort", &profile.effort)?;
-        let expected = RunnerKind::from_str_opt(Some(&profile.runner))?;
-        let actual = crate::serve::runner::AgentKind::for_model(&profile.model)
-            .map_err(|error| QuorumError::Usage(format!("model profile \"{name}\": {error}")))?;
-        let expected = match expected {
-            RunnerKind::Claude => crate::serve::runner::AgentKind::Claude,
-            RunnerKind::Codex => crate::serve::runner::AgentKind::Codex,
-            RunnerKind::Grok => crate::serve::runner::AgentKind::Grok,
+        let expected = RunnerKind::from_str_opt(Some(&profile.runner))?.agent_kind();
+        // External profiles take their runner from the profile alone; the
+        // model string is passed to the CLI verbatim and never resolved.
+        let actual = if expected == crate::serve::runner::AgentKind::External {
+            expected
+        } else {
+            crate::serve::runner::AgentKind::for_model(&profile.model)
+                .map_err(|error| QuorumError::Usage(format!("model profile \"{name}\": {error}")))?
         };
         if actual != expected {
             return Err(QuorumError::Usage(format!(
@@ -814,7 +991,14 @@ pub fn validate_model_routing(config: &ServeFileConfig) -> Result<()> {
             crate::serve::runner::AgentKind::Grok => {
                 matches!(profile.effort.as_str(), "low" | "medium" | "high")
             }
+            crate::serve::runner::AgentKind::External => external_effort_is_valid(&profile.effort),
         };
+        if !effort_supported && expected == crate::serve::runner::AgentKind::External {
+            return Err(QuorumError::Usage(format!(
+                "model_profiles.{name}.effort \"{}\" must match [a-z0-9_-]{{1,32}} for runner \"external\"",
+                profile.effort
+            )));
+        }
         if !effort_supported {
             return Err(QuorumError::Usage(format!(
                 "model profile \"{name}\" has unsupported effort \"{}\" for runner \"{}\"",
@@ -841,9 +1025,90 @@ pub fn validate_model_routing(config: &ServeFileConfig) -> Result<()> {
     for (complexity, pool) in &routing.reviewer {
         validate_grok_role_gate(&format!("reviewer.{complexity}"), pool, profiles)?;
     }
+    validate_external_routing(config, profiles, routing)?;
     resolve_token_limit_basis(config.token_limit_basis.as_deref())?;
     validate_token_ceilings(config.max_turn_tokens, config.max_task_tokens)?;
     validate_routed_cost_limits(config, config.max_turn_cost_usd, config.max_task_cost_usd)?;
+    Ok(())
+}
+
+/// Cross-config rules for `runner = "external"` profiles (spec
+/// `docs/2026-11-20-external-cli-runner-technical-spec.md`, "Validation",
+/// "Access levels", "agent_bin"). A config without external profiles passes
+/// untouched.
+fn validate_external_routing(
+    config: &ServeFileConfig,
+    profiles: &BTreeMap<String, ModelProfile>,
+    routing: &RoutingPolicy,
+) -> Result<()> {
+    use crate::external_runner_spec::{
+        check_external_profile, check_routed_role, AccessLevel, RoleLaunch,
+    };
+    let is_external = |id: &str| profiles.get(id).is_some_and(|p| p.runner == "external");
+    for (name, profile) in profiles.iter().filter(|(name, _)| is_external(name)) {
+        check_external_profile(
+            config.external_runner.as_ref(),
+            config.agent_bin.as_deref(),
+            name,
+            &profile.effort,
+        )?;
+    }
+    // Spec "Access levels": managed worker runs are read-write with the agent
+    // MCP; reviewer and planner runs are read-only with it; classifier,
+    // collector, and arbiter runs are restricted without it.
+    const WORKER: RoleLaunch = RoleLaunch {
+        access: AccessLevel::ReadWrite,
+        agent_mcp: true,
+        final_text: false,
+    };
+    const READ_ONLY_MCP: RoleLaunch = RoleLaunch {
+        access: AccessLevel::ReadOnly,
+        agent_mcp: true,
+        final_text: false,
+    };
+    const RESTRICTED: RoleLaunch = RoleLaunch {
+        access: AccessLevel::Restricted,
+        agent_mcp: false,
+        final_text: false,
+    };
+    const RESTRICTED_FINAL_TEXT: RoleLaunch = RoleLaunch {
+        final_text: true,
+        ..RESTRICTED
+    };
+    let mut pools: Vec<(String, &PercentagePool, RoleLaunch)> = vec![
+        (
+            "classifier".into(),
+            &routing.classifier,
+            RESTRICTED_FINAL_TEXT,
+        ),
+        ("planner".into(), &routing.planner, READ_ONLY_MCP),
+        (
+            "arbiter".into(),
+            routing.arbiter_pool(),
+            RESTRICTED_FINAL_TEXT,
+        ),
+        ("collector".into(), &routing.collector, RESTRICTED),
+    ];
+    pools.extend(
+        routing
+            .worker
+            .iter()
+            .map(|(level, pool)| (format!("worker.{level}"), pool, WORKER)),
+    );
+    pools.extend(
+        routing
+            .reviewer
+            .iter()
+            .map(|(level, pool)| (format!("reviewer.{level}"), pool, READ_ONLY_MCP)),
+    );
+    for (role, pool, launch) in pools {
+        for profile_id in pool.keys().filter(|id| is_external(id)) {
+            // check_external_profile already refused a missing declaration.
+            if let Some(decl) = config.external_runner.as_ref() {
+                check_routed_role(decl, &role, profile_id, launch)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -870,6 +1135,14 @@ fn validate_grok_role_gate(
 /// A custom executable belongs to one provider CLI. Validate it after every
 /// config source has been resolved, because `--agent-bin` is merged after the
 /// TOML file itself has been validated.
+/// External-profile effort syntax: `[a-z0-9_-]{1,32}`.
+fn external_effort_is_valid(effort: &str) -> bool {
+    (1..=32).contains(&effort.len())
+        && effort
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 pub fn validate_agent_bin_for_profiles(
     agent_bin: Option<&str>,
     profiles: &BTreeMap<String, ModelProfile>,
@@ -908,6 +1181,20 @@ pub fn validate_routed_cost_limits(
             "USD cost limits are unsupported when routing can select a Codex or Grok profile"
                 .into(),
         ));
+    }
+    // Spec "Validation": the external runner reports no cost.
+    let key = if max_turn_cost_usd.is_some() {
+        "max_turn_cost_usd"
+    } else {
+        "max_task_cost_usd"
+    };
+    if let Some(profile_id) = referenced_profile_ids(routing)
+        .find(|profile_id| profiles[*profile_id].runner == "external")
+        .filter(|_| max_turn_cost_usd.is_some() || max_task_cost_usd.is_some())
+    {
+        return Err(QuorumError::Usage(format!(
+            "serve config {key}: USD cost limits are unsupported when routing can select external profile \"{profile_id}\"; the external runner reports no cost"
+        )));
     }
     Ok(())
 }
@@ -1466,6 +1753,7 @@ pub struct BannerData<'a> {
     pub worktree_base: &'a Sourced<String>,
     pub base_branch: &'a Sourced<String>,
     pub self_update_branch: &'a Sourced<String>,
+    pub self_update_source_dir: &'a Sourced<String>,
     pub cap: &'a Sourced<usize>,
     pub reviewer_cap: &'a Sourced<usize>,
     pub model_profiles: &'a BTreeMap<String, ModelProfile>,
@@ -1524,6 +1812,10 @@ pub fn banner(d: &BannerData<'_>) -> String {
     lines.push(format!(
         "  self_update_branch:        {}",
         d.self_update_branch
+    ));
+    lines.push(format!(
+        "  self_update_source_dir:    {}",
+        d.self_update_source_dir
     ));
     lines.push(format!("  cap:                       {}", d.cap));
     lines.push(format!("  reviewer_cap:              {}", d.reviewer_cap));
@@ -2345,6 +2637,28 @@ log_dir = "/home/user/.quorum/serve/quorum/logs"
     }
 
     #[test]
+    fn external_provider_role_models_are_not_resolved_through_for_model() {
+        // "gpt-5" maps to Codex through the built-in mapping; under an
+        // external provider it is an opaque model and must not be rejected.
+        let cfg: ServeFileConfig = toml::from_str(
+            "provider = \"external\"\nworker_model = \"gpt-5\"\nreview_model = \"gpt-5\"\n\
+             classifier_model = \"gpt-5\"\ncollector_model = \"grok-4.5\"\n",
+        )
+        .unwrap();
+        let roles = resolve_roles(&cfg, None, "sonnet", "high").unwrap();
+        assert_eq!(roles.provider, RunnerKind::External);
+        assert_eq!(roles.worker_model, "gpt-5");
+        assert_eq!(roles.review_model, "gpt-5");
+        assert_eq!(roles.collector_model, "grok-4.5");
+
+        // A built-in provider keeps its model mismatch check.
+        let cfg: ServeFileConfig =
+            toml::from_str("provider = \"claude\"\nworker_model = \"gpt-5\"\n").unwrap();
+        let err = resolve_roles(&cfg, None, "sonnet", "high").unwrap_err();
+        assert!(err.to_string().contains("does not match provider"), "{err}");
+    }
+
+    #[test]
     fn explicit_classifier_model_overrides_codex_default() {
         let cfg: ServeFileConfig = toml::from_str(
             "provider = \"codex\"\nclassifier_model = \"gpt-5.6-sol\"\nclassifier_effort = \"high\"\n",
@@ -2673,6 +2987,80 @@ worktree_base = "/tmp/wt"
         profile.effort = "xhigh".into();
         let err = validate_model_routing(&claude).unwrap_err();
         assert!(err.to_string().contains("unsupported effort"), "{err}");
+    }
+
+    #[test]
+    fn routing_external_profile_skips_model_cross_check() {
+        let mut cfg: ServeFileConfig = toml::from_str(VALID_ROUTING).unwrap();
+        let profile = cfg
+            .model_profiles
+            .as_mut()
+            .unwrap()
+            .get_mut("primary")
+            .unwrap();
+        profile.runner = "external".into();
+        profile.model = "gpt-5".into();
+        profile.effort = "deep_think-2".into();
+        // Any [a-z0-9_-]{1,32} effort is accepted when `efforts` is absent.
+        cfg.external_runner = Some(external_decl(&["efforts"]));
+        validate_model_routing(&cfg).unwrap();
+        let runner = RunnerKind::from_str_opt(Some("external")).unwrap();
+        assert_eq!(runner, RunnerKind::External);
+        assert_eq!(
+            runner.agent_kind(),
+            crate::serve::runner::AgentKind::External
+        );
+        assert_ne!(
+            runner.agent_kind(),
+            crate::serve::runner::AgentKind::for_model("gpt-5").unwrap()
+        );
+        assert_eq!(RunnerKind::External.to_string(), "external");
+    }
+
+    #[test]
+    fn routing_builtin_profile_mismatch_still_refused_beside_external() {
+        let mut cfg: ServeFileConfig = toml::from_str(VALID_ROUTING).unwrap();
+        let profiles = cfg.model_profiles.as_mut().unwrap();
+        let mut external = profiles.get("primary").unwrap().clone();
+        external.runner = "external".into();
+        profiles.insert("ext".into(), external);
+        profiles.get_mut("primary").unwrap().runner = "claude".into();
+        let err = validate_model_routing(&cfg).unwrap_err();
+        assert!(err.to_string().contains("does not match runner"), "{err}");
+    }
+
+    #[test]
+    fn routing_rejects_external_effort_outside_pattern() {
+        for effort in ["", "High", "a b", "x.y", &"a".repeat(33)] {
+            let mut cfg: ServeFileConfig = toml::from_str(VALID_ROUTING).unwrap();
+            let profile = cfg
+                .model_profiles
+                .as_mut()
+                .unwrap()
+                .get_mut("primary")
+                .unwrap();
+            profile.runner = "external".into();
+            profile.effort = effort.to_string();
+            let err = validate_model_routing(&cfg).unwrap_err();
+            assert!(matches!(err, QuorumError::Usage(_)), "{err}");
+            if !effort.is_empty() {
+                assert!(
+                    err.to_string().contains("model_profiles.primary.effort"),
+                    "{effort:?}: {err}"
+                );
+            }
+        }
+        let mut cfg: ServeFileConfig = toml::from_str(VALID_ROUTING).unwrap();
+        let profile = cfg
+            .model_profiles
+            .as_mut()
+            .unwrap()
+            .get_mut("primary")
+            .unwrap();
+        profile.runner = "external".into();
+        profile.effort = "a".repeat(32);
+        cfg.external_runner = Some(external_decl(&["efforts"]));
+        validate_model_routing(&cfg).unwrap();
     }
 
     #[test]
@@ -3221,6 +3609,10 @@ worktree_base = "/tmp/wt"
                 value: "main".into(),
                 source: Source::Default,
             },
+            self_update_source_dir: &Sourced {
+                value: "/repo".into(),
+                source: Source::Default,
+            },
             cap: &Sourced {
                 value: 8,
                 source: Source::File,
@@ -3332,6 +3724,10 @@ worktree_base = "/tmp/wt"
             "self-update branch should be shown with its source: {b}"
         );
         assert!(
+            b.contains("self_update_source_dir:    /repo (default)"),
+            "self-update source dir should be shown with its source: {b}"
+        );
+        assert!(
             b.contains("token_limit_basis:         raw (default)"),
             "raw token basis should be shown: {b}"
         );
@@ -3357,5 +3753,522 @@ worktree_base = "/tmp/wt"
             b.contains("effective idle limit:      900 (default; max_idle_secs overrides"),
             "effective idle limit should be 900 by default: {b}"
         );
+    }
+
+    // ── session_base ─────────────────────────────────────────────────
+
+    fn session_base_dirs(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let state_dir = dir.join("state");
+        let worktree_base = dir.join("worktrees");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&worktree_base).unwrap();
+        (state_dir, worktree_base)
+    }
+
+    #[test]
+    fn session_base_default_resolves_under_the_state_dir_and_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let resolved = resolve_session_base(None, &state_dir, &worktree_base).unwrap();
+        assert_eq!(resolved, state_dir.join("sessions"));
+        let metadata = std::fs::symlink_metadata(&resolved).unwrap();
+        assert!(metadata.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn session_base_missing_directory_is_created_with_default_configured_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let configured = dir.path().join("elsewhere").join("sessions");
+        assert!(!configured.exists());
+        let resolved = resolve_session_base(
+            Some(configured.to_str().unwrap()),
+            &state_dir,
+            &worktree_base,
+        )
+        .unwrap();
+        assert_eq!(resolved, configured);
+        assert!(std::fs::symlink_metadata(&configured).unwrap().is_dir());
+    }
+
+    #[test]
+    fn session_base_refuses_a_relative_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let err = resolve_session_base(Some("relative/sessions"), &state_dir, &worktree_base)
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("session_base"), "{err}");
+        assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn session_base_refuses_equal_to_worktree_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let err = resolve_session_base(
+            Some(worktree_base.to_str().unwrap()),
+            &state_dir,
+            &worktree_base,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("session_base"), "{err}");
+        assert!(err.to_string().contains("worktree_base"), "{err}");
+    }
+
+    #[test]
+    fn session_base_refuses_inside_worktree_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let inside = worktree_base.join("sessions");
+        let err = resolve_session_base(Some(inside.to_str().unwrap()), &state_dir, &worktree_base)
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("worktree_base"), "{err}");
+    }
+
+    #[test]
+    fn session_base_refuses_containing_worktree_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let containing = worktree_base.parent().unwrap().to_path_buf();
+        let err = resolve_session_base(
+            Some(containing.to_str().unwrap()),
+            &state_dir,
+            &worktree_base,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("worktree_base"), "{err}");
+    }
+
+    #[test]
+    fn session_base_refuses_containing_the_state_dir() {
+        // state_dir nests one level deeper than worktree_base so that an
+        // ancestor of state_dir is not also an ancestor of worktree_base,
+        // isolating the "contains the state directory" rule from the
+        // worktree_base containment rule.
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("nested").join("state");
+        let worktree_base = dir.path().join("worktrees");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&worktree_base).unwrap();
+        let containing = state_dir.parent().unwrap().to_path_buf();
+        let err = resolve_session_base(
+            Some(containing.to_str().unwrap()),
+            &state_dir,
+            &worktree_base,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("state directory"), "{err}");
+    }
+
+    #[test]
+    fn session_base_allows_the_default_location_inside_the_state_dir() {
+        // The default (<state_dir>/sessions) is a descendant of state_dir,
+        // not an ancestor, so it must not trip the "contains the state
+        // directory" refusal.
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let inside_state_dir = state_dir.join("sessions");
+        resolve_session_base(
+            Some(inside_state_dir.to_str().unwrap()),
+            &state_dir,
+            &worktree_base,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn session_base_refuses_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let real_target = dir.path().join("real-sessions");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let link = dir.path().join("linked-sessions");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_target, &link).unwrap();
+        let err = resolve_session_base(Some(link.to_str().unwrap()), &state_dir, &worktree_base)
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn session_base_refuses_a_non_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, worktree_base) = session_base_dirs(dir.path());
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let err = resolve_session_base(Some(file.to_str().unwrap()), &state_dir, &worktree_base)
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("directory"), "{err}");
+    }
+
+    fn write_serve_config(dir: &Path, extra: &str) -> std::path::PathBuf {
+        let path = dir.join("serve.toml");
+        std::fs::write(&path, format!("{extra}\n{VALID_ROUTING}")).unwrap();
+        path
+    }
+
+    #[test]
+    fn reload_refuses_a_session_base_change_and_keeps_the_running_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_serve_config(dir.path(), "cap = 3\nsession_base = \"/srv/a\"\n");
+        let mut running = load(&path, true).unwrap();
+        assert_eq!(running.session_base.as_deref(), Some("/srv/a"));
+
+        let changed_path = write_serve_config(dir.path(), "cap = 4\nsession_base = \"/srv/b\"\n");
+        let err = reload(&mut running, &changed_path).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("session_base"), "{err}");
+        assert!(err.to_string().contains("restart-only"), "{err}");
+        assert_eq!(running.cap, Some(3), "running config must stay in force");
+        assert_eq!(running.session_base.as_deref(), Some("/srv/a"));
+    }
+
+    #[test]
+    fn reload_without_a_session_base_change_applies_runtime_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_serve_config(dir.path(), "cap = 3\nsession_base = \"/srv/a\"\n");
+        let mut running = load(&path, true).unwrap();
+
+        let same_path = write_serve_config(dir.path(), "cap = 5\nsession_base = \"/srv/a\"\n");
+        reload(&mut running, &same_path).unwrap();
+        assert_eq!(running.cap, Some(5));
+        assert_eq!(running.session_base.as_deref(), Some("/srv/a"));
+    }
+
+    fn external_fingerprint(cfg: &ServeFileConfig) -> Option<String> {
+        resolve_external_runner(cfg)
+            .unwrap()
+            .map(|spec| spec.fingerprint)
+    }
+
+    #[test]
+    fn external_runner_declaration_loads_into_a_validated_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let declaration = crate::external_runner_spec::tests::VALID;
+        let cfg = load(&write_serve_config(dir.path(), declaration), true).unwrap();
+        let spec = resolve_external_runner(&cfg).unwrap().expect("declared");
+        assert_eq!(spec.stream.terminal_exit_secs, 30);
+
+        // The config's agent_bin participates in the fingerprint. (The
+        // fixture routing spans runners, so agent_bin is set directly.)
+        let mut cfg_bin = load(&write_serve_config(dir.path(), declaration), true).unwrap();
+        cfg_bin.agent_bin = Some("/opt/wrapper".into());
+        assert_ne!(external_fingerprint(&cfg_bin), Some(spec.fingerprint));
+
+        // Absent: no spec, exactly as before.
+        let cfg = load(&write_serve_config(dir.path(), ""), true).unwrap();
+        assert!(cfg.external_runner.is_none());
+        assert!(resolve_external_runner(&cfg).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_external_runner_is_refused_at_load_naming_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let declaration = crate::external_runner_spec::tests::VALID.replacen(
+            "\"/usr/local/bin/fake-cli\"",
+            "\"fake-cli\"",
+            1,
+        );
+        let err = load(&write_serve_config(dir.path(), &declaration), true).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains("external_runner.executable"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn reload_refuses_any_external_runner_change_and_keeps_the_running_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let declaration = crate::external_runner_spec::tests::VALID;
+        let path = write_serve_config(dir.path(), &format!("cap = 3\n{declaration}"));
+        let mut running = load(&path, true).unwrap();
+        let before = external_fingerprint(&running);
+
+        let assert_refused = |running: &mut ServeFileConfig, extra: &str, needle: &str| {
+            let path = write_serve_config(dir.path(), extra);
+            let err = reload(running, &path).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains(needle), "{err}");
+            assert_eq!(running.cap, Some(3), "running config replaced");
+            assert_eq!(external_fingerprint(running), before);
+        };
+        // A changed declaration, alongside a runtime change.
+        let changed = declaration.replacen("max_line_bytes = 1048576", "max_line_bytes = 2048", 1);
+        assert_refused(
+            &mut running,
+            &format!("cap = 4\n{changed}"),
+            "\"external_runner\" is restart-only",
+        );
+        // Removing the table is a change.
+        assert_refused(
+            &mut running,
+            "cap = 4\n",
+            "\"external_runner\" is restart-only",
+        );
+        // A declaration that fails a rule is refused with the startup message.
+        let invalid = declaration.replacen("\"/usr/local/bin/fake-cli\"", "\"fake-cli\"", 1);
+        let startup = load(&write_serve_config(dir.path(), &invalid), true).unwrap_err();
+        assert_refused(&mut running, &invalid, &startup.to_string());
+
+        // Unchanged declaration (explicit default included): runtime keys apply.
+        let same = declaration.replacen(
+            "max_line_bytes = 1048576",
+            "max_line_bytes = 1048576\nterminal_exit_secs = 30",
+            1,
+        );
+        let path = write_serve_config(dir.path(), &format!("cap = 5\n{same}"));
+        reload(&mut running, &path).unwrap();
+        assert_eq!(running.cap, Some(5));
+        assert_eq!(external_fingerprint(&running), before);
+    }
+
+    #[test]
+    fn reload_without_external_runner_applies_runtime_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut running = load(&write_serve_config(dir.path(), "cap = 3\n"), true).unwrap();
+        reload(&mut running, &write_serve_config(dir.path(), "cap = 6\n")).unwrap();
+        assert_eq!(running.cap, Some(6));
+        assert!(running.external_runner.is_none());
+        // Adding the table is a restart-only change.
+        let err = reload(
+            &mut running,
+            &write_serve_config(dir.path(), crate::external_runner_spec::tests::VALID),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("restart-only"), "{err}");
+        assert!(running.external_runner.is_none());
+    }
+
+    /// The external declaration fixture without the lines starting with any
+    /// of `drop` (each prefix must match, so a stale fixture cannot pass).
+    fn external_decl_source(drop: &[&str]) -> String {
+        let src = crate::external_runner_spec::tests::VALID;
+        for prefix in drop {
+            assert!(
+                src.lines().any(|line| line.starts_with(prefix)),
+                "fixture lacks {prefix:?}"
+            );
+        }
+        src.lines()
+            .filter(|line| !drop.iter().any(|prefix| line.starts_with(prefix)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn external_decl(drop: &[&str]) -> crate::external_runner_spec::ExternalRunnerFile {
+        let cfg: ServeFileConfig = toml::from_str(&external_decl_source(drop)).unwrap();
+        cfg.external_runner.unwrap()
+    }
+
+    /// VALID_ROUTING with `primary` (classifier, collector, arbiter-free,
+    /// worker, reviewer) on the external runner beside the Claude planner.
+    fn external_routing() -> String {
+        let from = "runner = \"codex\"\nmodel = \"gpt-5.6-sol\"";
+        assert!(VALID_ROUTING.contains(from));
+        VALID_ROUTING.replacen(from, "runner = \"external\"\nmodel = \"fake-model-1\"", 1)
+    }
+
+    fn external_config(top: &str, routing: &str, drop: &[&str]) -> ServeFileConfig {
+        toml::from_str(&format!("{top}\n{routing}\n{}", external_decl_source(drop))).unwrap()
+    }
+
+    fn assert_refused_naming(cfg: &ServeFileConfig, key: &str) {
+        let err = validate_model_routing(cfg).expect_err("config should be refused");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains(key),
+            "error should name {key}: {err}"
+        );
+    }
+
+    #[test]
+    fn mixed_external_and_builtin_config_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        std::fs::write(
+            &path,
+            format!("{}\n{}", external_routing(), external_decl_source(&[])),
+        )
+        .unwrap();
+        let cfg = load(&path, true).unwrap();
+        assert_eq!(cfg.model_profiles.unwrap()["primary"].runner, "external");
+        assert!(cfg.external_runner.is_some());
+    }
+
+    #[test]
+    fn external_profile_requires_executable_or_agent_bin() {
+        // No declaration at all.
+        let mut cfg: ServeFileConfig = toml::from_str(&external_routing()).unwrap();
+        assert_refused_naming(&cfg, "external_runner.executable");
+        // A declaration without executable, and no agent_bin.
+        cfg.external_runner = Some(external_decl(&["executable"]));
+        assert_refused_naming(&cfg, "external_runner.executable");
+
+        // agent_bin replaces executable. The single-runner rule still holds,
+        // so every profile is external here.
+        let all_external = external_routing().replacen(
+            "runner = \"claude\"\nmodel = \"claude-opus-4-8\"",
+            "runner = \"external\"\nmodel = \"fake-model-2\"",
+            1,
+        );
+        let mut cfg = external_config("", &all_external, &["executable"]);
+        assert_refused_naming(&cfg, "external_runner.executable");
+        cfg.agent_bin = Some("/opt/fake-wrapper".into());
+        validate_model_routing(&cfg).unwrap();
+
+        // Mixed runners with agent_bin stay refused by the unchanged rule.
+        let mut cfg = external_config("", &external_routing(), &[]);
+        cfg.agent_bin = Some("/opt/fake-wrapper".into());
+        assert_refused_naming(&cfg, "agent_bin");
+    }
+
+    #[test]
+    fn external_effort_must_be_a_declared_effort() {
+        let routing = external_routing().replacen(
+            "model = \"fake-model-1\"",
+            "model = \"fake-model-1\"\neffort = \"xhigh\"",
+            1,
+        );
+        let cfg = external_config("", &routing, &[]);
+        assert_refused_naming(&cfg, "model_profiles.primary.effort");
+        // Without `efforts`, any [a-z0-9_-]{1,32} value is accepted.
+        let cfg = external_config("", &routing, &["efforts"]);
+        validate_model_routing(&cfg).unwrap();
+    }
+
+    #[test]
+    fn external_profile_routed_to_a_role_requires_its_access_args() {
+        // primary serves workers (read-write), reviewers (read-only), and the
+        // classifier and collector (restricted).
+        for key in ["args_read_write", "args_read_only", "args_restricted"] {
+            let cfg = external_config("", &external_routing(), &[key]);
+            assert_refused_naming(&cfg, &format!("external_runner.{key}"));
+        }
+        // An access level no routed role uses needs no list: route only the
+        // restricted roles to the external profile.
+        let mut only_restricted = String::from(
+            "[model_profiles.primary]\nrunner = \"external\"\nmodel = \"fake-model-1\"\n\
+             [model_profiles.planner]\nrunner = \"claude\"\nmodel = \"claude-opus-4-8\"\n\
+             [routing.classifier]\nprimary = 100\n[routing.collector]\nprimary = 100\n\
+             [routing.planner]\nplanner = 100\n",
+        );
+        for role in ["worker", "reviewer"] {
+            for level in 1..=5 {
+                only_restricted.push_str(&format!("[routing.{role}.{level}]\nplanner = 100\n"));
+            }
+        }
+        let cfg = external_config(
+            "",
+            &only_restricted,
+            &["args_read_write", "args_read_only", "args_mcp"],
+        );
+        validate_model_routing(&cfg).unwrap();
+    }
+
+    #[test]
+    fn external_profile_routed_to_an_agent_mcp_role_requires_args_mcp() {
+        let cfg = external_config("", &external_routing(), &["args_mcp"]);
+        assert_refused_naming(&cfg, "external_runner.args_mcp");
+    }
+
+    #[test]
+    fn external_profile_routed_to_classifier_or_arbiter_requires_final_text() {
+        let cfg = external_config("", &external_routing(), &["final_text"]);
+        assert_refused_naming(&cfg, "external_runner.stream.terminal.final_text");
+
+        // Arbiter: classifier on the Claude planner profile, arbiter external.
+        let arbiter = external_routing().replacen(
+            "[routing.classifier]\nprimary = 100",
+            "[routing.classifier]\nplanner = 100\n[routing.arbiter]\nprimary = 100",
+            1,
+        );
+        let cfg = external_config("", &arbiter, &["final_text"]);
+        assert_refused_naming(&cfg, "external_runner.stream.terminal.final_text");
+
+        // Neither classifier nor arbiter external: final_text is optional.
+        let neither = external_routing().replacen(
+            "[routing.classifier]\nprimary = 100",
+            "[routing.classifier]\nplanner = 100",
+            1,
+        );
+        let cfg = external_config("", &neither, &["final_text"]);
+        validate_model_routing(&cfg).unwrap();
+    }
+
+    #[test]
+    fn usd_cost_limit_refused_when_routing_can_select_an_external_profile() {
+        for key in ["max_turn_cost_usd", "max_task_cost_usd"] {
+            let cfg = external_config(&format!("{key} = 1.0"), &external_routing(), &[]);
+            assert_refused_naming(&cfg, key);
+            let err = validate_routed_cost_limits(&cfg, Some(1.0), None).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+        }
+        // A declared but unrouted external profile does not block USD limits.
+        let unrouted = VALID_ROUTING.replacen(
+            "[routing.classifier]",
+            "[model_profiles.ext]\nrunner = \"external\"\nmodel = \"fake-model-1\"\n\n[routing.classifier]",
+            1,
+        );
+        let cfg: ServeFileConfig = toml::from_str(&unrouted).unwrap();
+        validate_routed_cost_limits(&cfg, Some(1.0), None).unwrap_err(); // codex still routed
+        let unrouted_claude = unrouted.replacen(
+            "runner = \"codex\"\nmodel = \"gpt-5.6-sol\"",
+            "runner = \"claude\"\nmodel = \"claude-sonnet-4-6\"",
+            1,
+        );
+        let cfg: ServeFileConfig = toml::from_str(&unrouted_claude).unwrap();
+        validate_routed_cost_limits(&cfg, Some(1.0), Some(2.0)).unwrap();
+    }
+
+    #[test]
+    fn reload_failing_an_external_cross_rule_keeps_the_running_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        let write = |top: &str, routing: &str| {
+            std::fs::write(
+                &path,
+                format!("{top}\n{routing}\n{}", external_decl_source(&[])),
+            )
+            .unwrap();
+        };
+        write("cap = 3", &external_routing());
+        let mut running = load(&path, true).unwrap();
+        let before = format!("{running:?}");
+
+        write("cap = 7\nmax_turn_cost_usd = 1.0", &external_routing());
+        let err = reload(&mut running, &path).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("max_turn_cost_usd"), "{err}");
+        assert_eq!(format!("{running:?}"), before);
+
+        let bad_effort = external_routing().replacen(
+            "model = \"fake-model-1\"",
+            "model = \"fake-model-1\"\neffort = \"xhigh\"",
+            1,
+        );
+        write("cap = 7", &bad_effort);
+        let err = reload(&mut running, &path).unwrap_err();
+        assert!(
+            err.to_string().contains("model_profiles.primary.effort"),
+            "{err}"
+        );
+        assert_eq!(format!("{running:?}"), before);
+
+        write("cap = 7", &external_routing());
+        reload(&mut running, &path).unwrap();
+        assert_eq!(running.cap, Some(7));
     }
 }

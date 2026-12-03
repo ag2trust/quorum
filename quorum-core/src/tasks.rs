@@ -37,6 +37,26 @@ pub const MAX_RECOVERY_ATTEMPTS: i64 = 3;
 pub const PARKED_REF: &str = "daemon_parked";
 pub const PARKED_REASON_REF: &str = "daemon_parked_reason";
 pub const PARKED_RESUME_STATUS_REF: &str = "daemon_resume_status";
+/// The `daemon_parked_reason` of a park on a worker's `needs-info` reaction.
+pub const NEEDS_INFO_PARK_REASON: &str = "needs-info";
+/// How the next admitted worker of a restored needs-info park resumes:
+/// `{"kind":"unanswered"}` after a plain restore, or
+/// `{"kind":"answer","note_id":<id>}` after `task-answer`. Consumed in the
+/// worker admission transaction ([`consume_pending_resume_tx`]); removed by any
+/// later park and by every terminal status write.
+pub const PENDING_RESUME_REF: &str = "pending_resume";
+/// Who parked the task, when it was not a worker `react`: set to
+/// [`RUNNER_BLOCKED_PARKED_BY`] by the external runner's blocked outcome.
+/// Cleared wherever the other park refs are, so it never outlives its park.
+pub const PARKED_BY_REF: &str = "daemon_parked_by";
+pub const RUNNER_BLOCKED_PARKED_BY: &str = "runner-blocked";
+/// Byte bound of a runner-blocked park note: the per-note prompt cap, so a
+/// later fresh-start prompt shows the question in full.
+pub const RUNNER_BLOCKED_NOTE_MAX_BYTES: usize = 4096;
+/// The prefix that heads every answer note body.
+const ANSWER_NOTE_PREFIX: &str = "answer:\n";
+/// Answer text limit: the whole note must fit the 4 KiB per-note prompt cap.
+pub const ANSWER_MAX_BYTES: usize = 4096 - ANSWER_NOTE_PREFIX.len();
 /// Monotonic, daemon-owned generation incremented by each successful explicit
 /// `task-retry`. A live daemon consumes a newer generation to discard only
 /// the matching task's in-memory zero-output poison budget.
@@ -119,6 +139,14 @@ pub const MAX_DEPENDENCY_DECOMPOSITION_DEPTH: usize = 8;
 
 /// Prefix of the durable note recorded on every crash-recovery transition.
 pub const WORKER_FAILURE_NOTE_PREFIX: &str = "worker failure, recovery attempt ";
+/// Prefix of the durable note recorded when a worker reaped at the busy
+/// ceiling is requeued without spending a recovery attempt.
+pub const BUSY_CEILING_NOTE_PREFIX: &str =
+    "worker stopped at busy ceiling, no recovery attempt charged";
+/// Cumulative wall seconds of worker slots reaped at the busy ceiling without
+/// a recovery charge since the last delivery handoff. Bounded by
+/// `max_task_wall_secs`; cleared with the other round-scoped refs.
+pub const BUSY_CEILING_WALL_SECS_REF: &str = "busy_ceiling_wall_secs";
 const WORKER_FAILURE_CAUSE_LIMIT: usize = 1024;
 
 /// Upper bound on a worker's `react` reason (bytes), enforced at the CLI and
@@ -321,6 +349,64 @@ pub fn ci_remediation_intent(refs: Option<&str>) -> Result<Option<CiRemediationI
 /// The daemon's orphan-in-review handler detects this and retries merge when the PR
 /// becomes MERGEABLE again.
 pub const MERGE_BLOCKED_BODY: &str = "daemon:merge-blocked";
+
+/// Daemon-owned refs key marking a review-only task whose PR GitHub reported
+/// as conflicting (`DIRTY`) at its recorded head before review; the value is
+/// that head. Unlike [`MERGE_BLOCKED_BODY`] it lives in refs, not the body: the
+/// review-only contract body must survive for R1/R2, and refs writes do not
+/// invalidate classification. There is no approval to re-fire: once the PR is
+/// mergeable the daemon clears the key and the normal pre-review CI gate and
+/// reviewer path resume.
+pub const PRE_REVIEW_MERGE_BLOCKED_REF: &str = "pre_review_merge_blocked";
+
+/// Whether `refs` carry the [`PRE_REVIEW_MERGE_BLOCKED_REF`] marker.
+pub fn pre_review_merge_blocked(refs: Option<&str>) -> bool {
+    refs.and_then(|refs| serde_json::from_str::<serde_json::Value>(refs).ok())
+        .is_some_and(|value| {
+            value
+                .get(PRE_REVIEW_MERGE_BLOCKED_REF)
+                .is_some_and(|head| !head.is_null())
+        })
+}
+
+/// Park an in-review task as pre-review merge-blocked at `head_sha`. Returns
+/// whether a row changed; re-marking the same head is a no-op.
+pub fn set_pre_review_merge_block(
+    conn: &Connection,
+    id: i64,
+    head_sha: &str,
+    now: i64,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE tasks
+         SET refs=json_set(COALESCE(refs, '{}'), '$.pre_review_merge_blocked', ?2),
+             updated_at=?3
+         WHERE id=?1 AND status='in-review'
+           AND json_extract(COALESCE(refs, '{}'), '$.pre_review_merge_blocked') IS NOT ?2",
+        params![id, head_sha, now],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Clear the [`PRE_REVIEW_MERGE_BLOCKED_REF`] marker. Reads first so the
+/// common unblocked case takes no write lock; never touches the body.
+pub fn clear_pre_review_merge_block(conn: &Connection, id: i64, now: i64) -> Result<bool> {
+    let blocked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1
+             AND json_extract(refs, '$.pre_review_merge_blocked') IS NOT NULL)",
+        params![id],
+        |row| row.get(0),
+    )?;
+    if !blocked {
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "UPDATE tasks SET refs=json_remove(refs, '$.pre_review_merge_blocked'), updated_at=?2
+         WHERE id=?1 AND json_extract(refs, '$.pre_review_merge_blocked') IS NOT NULL",
+        params![id, now],
+    )?;
+    Ok(changed == 1)
+}
 
 const KNOWN_EFFORTS: &[&str] = &["medium", "high"];
 const KNOWN_COMPLEXITIES: &[&str] = &["1", "2", "3", "4", "5"];
@@ -931,6 +1017,11 @@ pub fn validate_creator_refs(refs_json: Option<&str>) -> Result<()> {
     if object.contains_key(MERGE_CHECKS_REF) {
         return Err(QuorumError::Usage(format!(
             "refs key '{MERGE_CHECKS_REF}' is daemon-owned merge-gate state"
+        )));
+    }
+    if object.contains_key(PRE_REVIEW_MERGE_BLOCKED_REF) {
+        return Err(QuorumError::Usage(format!(
+            "refs key '{PRE_REVIEW_MERGE_BLOCKED_REF}' is daemon-owned pre-review merge-block state"
         )));
     }
     Ok(())
@@ -2157,6 +2248,9 @@ pub fn claim_with_graph_limit(
                 params![target, agent, now, now + ttl],
             )?;
             crate::events::emit(&tx, "task_claimed", &target, &format!("by {agent}"), now)?;
+            // Worker admission consumes a restored park's resume intent; the
+            // returned task is the admission snapshot that still carries it.
+            clear_pending_resume_tx(&tx, t.id)?;
         } else {
             crate::events::emit(
                 &tx,
@@ -2232,6 +2326,9 @@ pub fn claim_provider_retry_rework(
             params![target, agent, now, now + ttl],
         )?;
         crate::events::emit(&tx, "task_claimed", &target, &format!("by {agent}"), now)?;
+        // Worker admission consumes a restored park's resume intent; the
+        // returned task is the admission snapshot that still carries it.
+        clear_pending_resume_tx(&tx, task.id)?;
     }
 
     // Sweep only after the replacement lease exists. Sweeping first would
@@ -2516,6 +2613,9 @@ pub fn claim_remediation_rework_with_feedback(
         row_to_task,
     )?;
     task.ready = compute_ready(&tx, &task.depends_on)?;
+    // Worker admission consumes a restored park's resume intent; the returned
+    // task is the admission snapshot that still carries it.
+    clear_pending_resume_tx(&tx, id)?;
 
     // Sweep only after the replacement lease exists.
     crate::sweep::sweep_on_write(&tx, now, SWEEP_LIMIT)?;
@@ -3433,6 +3533,60 @@ pub fn apply_checks_failed_with_remediation(
     feedback: &str,
     now: i64,
 ) -> Result<TransitionResult> {
+    apply_pre_review_remediation(
+        conn,
+        id,
+        pr,
+        head_sha,
+        &Event::ChecksFailed {
+            checks: checks.to_vec(),
+        },
+        checks,
+        feedback,
+        now,
+    )
+}
+
+/// Remediation-intent label persisted for a pre-review merge conflict. It
+/// occupies the durable `ci_remediation_checks` slot so restart recovery
+/// replays the conflict through the same CI remediation provisioning.
+pub const PRE_REVIEW_CONFLICT_REMEDIATION_CHECK: &str = "merge-conflict";
+
+/// Atomically enter rework because GitHub reports the recorded PR head as
+/// conflicting (`DIRTY`) before review, and persist the same durable
+/// remediation intent as a pre-review CI failure. `MergeConflict` applies the
+/// rework-cap and `no_rework` semantics of the merge-time conflict.
+pub fn apply_pre_review_conflict_with_remediation(
+    conn: &mut Connection,
+    id: i64,
+    pr: i64,
+    head_sha: &str,
+    feedback: &str,
+    now: i64,
+) -> Result<TransitionResult> {
+    apply_pre_review_remediation(
+        conn,
+        id,
+        pr,
+        head_sha,
+        &Event::MergeConflict,
+        &[PRE_REVIEW_CONFLICT_REMEDIATION_CHECK.to_string()],
+        feedback,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pre_review_remediation(
+    conn: &mut Connection,
+    id: i64,
+    pr: i64,
+    head_sha: &str,
+    event: &Event,
+    checks: &[String],
+    feedback: &str,
+    now: i64,
+) -> Result<TransitionResult> {
     if pr <= 0 || head_sha.is_empty() || checks.is_empty() || feedback.is_empty() {
         return Err(QuorumError::BadInput(
             "CI remediation requires PR, head SHA, checks, and feedback".into(),
@@ -3441,20 +3595,11 @@ pub fn apply_checks_failed_with_remediation(
     let tx = begin_immediate(conn)?;
     let checks_json = serde_json::to_string(checks)
         .map_err(|error| QuorumError::Io(format!("serialize failing checks: {error}")))?;
-    apply_event_tx_with_findings(
-        tx,
-        "system",
-        id,
-        &Event::ChecksFailed {
-            checks: checks.to_vec(),
-        },
-        now,
-        Some(feedback),
-        |tx| {
-            // The lifecycle update has already selected the destination. Only
-            // rework receives retry intent; a rework-cap failure remains terminal.
-            tx.execute(
-                "UPDATE tasks SET refs=json_set(
+    apply_event_tx_with_findings(tx, "system", id, event, now, Some(feedback), |tx| {
+        // The lifecycle update has already selected the destination. Only
+        // rework receives retry intent; a rework-cap failure remains terminal.
+        tx.execute(
+            "UPDATE tasks SET refs=json_set(
                      COALESCE(refs, '{}'),
                      '$.ci_remediation_requested', json('true'),
                      '$.ci_remediation_pr', ?2,
@@ -3464,15 +3609,14 @@ pub fn apply_checks_failed_with_remediation(
                      '$.ci_remediation_attempts', 0
                  )
                  WHERE id=?1 AND status='rework'",
-                params![id, pr, head_sha, feedback, checks_json],
-            )?;
-            tx.execute(
-                "DELETE FROM approvals WHERE pr_number=?1 AND task_id=?2",
-                params![pr, id],
-            )?;
-            Ok(())
-        },
-    )
+            params![id, pr, head_sha, feedback, checks_json],
+        )?;
+        tx.execute(
+            "DELETE FROM approvals WHERE pr_number=?1 AND task_id=?2",
+            params![pr, id],
+        )?;
+        Ok(())
+    })
 }
 
 /// Persist one failed attempt to provision a CI remediation worker.
@@ -4096,6 +4240,18 @@ where
 /// the transition. Only a review-only/no-rework close consumes it (durable
 /// `refs.review_outcome_findings` and the findings note); every other
 /// transition ignores it.
+/// Whether a crash-recovery transition spends the task's recovery budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryCharge {
+    Charge,
+    /// A busy-ceiling reap within the task wall ceiling: requeue without
+    /// incrementing `recovery_attempts` or applying its exhaustion guard.
+    Waive {
+        wall_used_secs: u64,
+        wall_max_secs: u64,
+    },
+}
+
 fn apply_event_tx_with_findings<F>(
     tx: Transaction<'_>,
     agent: &str,
@@ -4108,7 +4264,17 @@ fn apply_event_tx_with_findings<F>(
 where
     F: FnOnce(&Transaction<'_>) -> Result<()>,
 {
-    apply_event_tx_inner(tx, agent, id, event, now, false, findings, before_commit)
+    apply_event_tx_inner(
+        tx,
+        agent,
+        id,
+        event,
+        now,
+        false,
+        findings,
+        RecoveryCharge::Charge,
+        before_commit,
+    )
 }
 
 fn apply_event_tx_with_deferred_sweep<F>(
@@ -4123,7 +4289,17 @@ fn apply_event_tx_with_deferred_sweep<F>(
 where
     F: FnOnce(&Transaction<'_>) -> Result<()>,
 {
-    apply_event_tx_inner(tx, agent, id, event, now, defer_sweep, None, before_commit)
+    apply_event_tx_inner(
+        tx,
+        agent,
+        id,
+        event,
+        now,
+        defer_sweep,
+        None,
+        RecoveryCharge::Charge,
+        before_commit,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4135,6 +4311,7 @@ fn apply_event_tx_inner<F>(
     now: i64,
     defer_sweep: bool,
     findings: Option<&str>,
+    recovery_charge: RecoveryCharge,
     before_commit: F,
 ) -> Result<TransitionResult>
 where
@@ -4231,6 +4408,7 @@ where
     let is_crash_recovery = matches!(new_status, Status::Open | Status::Rework)
         && matches!(status, Status::Working | Status::Rework)
         && matches!(event, Event::AgentFailed { .. } | Event::LeaseExpired);
+    let charges_recovery = is_crash_recovery && recovery_charge == RecoveryCharge::Charge;
 
     let failure_cause = match event {
         Event::AgentFailed { reason } => reason.as_str(),
@@ -4251,7 +4429,7 @@ where
         let reason = format!("branch sync judgment worker failed without retry: {failure_cause}");
         crate::branch_sync::fail_for_task_tx(&tx, id, &format!("task #{id}: {reason}"), now)?;
         effects.push(Effect::NotifyOwner { reason });
-    } else if is_crash_recovery && task.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
+    } else if charges_recovery && task.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
         new_status = Status::Failed;
         // A terminal recovery exhaustion must not retain the rework respawn
         // effect selected before this storage-level budget guard.
@@ -4298,7 +4476,7 @@ where
     );
     let recovery_attempts = if reset_recovery {
         0
-    } else if is_crash_recovery && matches!(new_status, Status::Open | Status::Rework) {
+    } else if charges_recovery && matches!(new_status, Status::Open | Status::Rework) {
         task.recovery_attempts + 1
     } else {
         task.recovery_attempts
@@ -4357,16 +4535,23 @@ where
         // Durable, bounded record of why the worker died so the replacement
         // worker's prompt can carry it (owner alerts are ephemeral).
         let cause = crate::classify::truncate_for_prompt(failure_cause, WORKER_FAILURE_CAUSE_LIMIT);
+        let body = match recovery_charge {
+            RecoveryCharge::Charge => format!(
+                "{WORKER_FAILURE_NOTE_PREFIX}{}\n{cause}",
+                task.recovery_attempts + 1
+            ),
+            RecoveryCharge::Waive {
+                wall_used_secs,
+                wall_max_secs,
+            } => format!(
+                "{BUSY_CEILING_NOTE_PREFIX} ({}/{MAX_RECOVERY_ATTEMPTS} attempts used; \
+                 busy-ceiling wall {wall_used_secs}s of {wall_max_secs}s)\n{cause}",
+                task.recovery_attempts
+            ),
+        };
         tx.execute(
             "INSERT INTO task_notes(task_id, ts, agent, body) VALUES (?1, ?2, 'daemon', ?3)",
-            params![
-                id,
-                now,
-                format!(
-                    "{WORKER_FAILURE_NOTE_PREFIX}{}\n{cause}",
-                    task.recovery_attempts + 1
-                )
-            ],
+            params![id, now, body],
         )?;
     }
 
@@ -4475,10 +4660,25 @@ where
             completion_provenance,
         ],
     )?;
+    // A new lifecycle generation is a new turn: release every collaboration
+    // attempt still bound to the earlier generation in this same transaction,
+    // so a run that stays live into the new turn is rebound to a fresh attempt
+    // on its next call instead of being left with no usable GitHub tools.
+    if rework_round != task.rework_round {
+        crate::collaboration_admission::revoke_superseded_generation_attempts(
+            &tx,
+            id,
+            rework_round,
+            now,
+        )?;
+    }
     // The merge-gate observation is only meaningful while merging; every
     // lifecycle exit (done, rework, in-review, failed, cancelled) drops it in
-    // this same transaction.
-    if status == Status::Merging && new_status != Status::Merging {
+    // this same transaction. Terminal writes go through the shared terminal
+    // helper, which also clears `pending_resume`.
+    if new_status.is_terminal() {
+        finish_terminal_status_write_tx(&tx, id)?;
+    } else if status == Status::Merging && new_status != Status::Merging {
         clear_merge_checks_tx(&tx, id)?;
     }
 
@@ -4575,6 +4775,9 @@ fn clear_runner_retry_refs(refs: Option<&str>) -> Result<Option<String>> {
             CI_REMEDIATION_FEEDBACK_REF,
             CI_REMEDIATION_CHECKS_REF,
             CI_REMEDIATION_ATTEMPTS_REF,
+            // The busy-ceiling wall budget is per delivery round, like the
+            // recovery budget this handoff also resets.
+            BUSY_CEILING_WALL_SECS_REF,
         ] {
             object.remove(key);
         }
@@ -4806,7 +5009,7 @@ pub fn update(
             )?;
             cancel_applied = rows > 0;
             if cancel_applied {
-                clear_merge_checks_tx(&tx, id)?;
+                finish_terminal_status_write_tx(&tx, id)?;
             }
             rows
         }
@@ -5023,7 +5226,47 @@ pub enum DeadTurnRunnerDisposition {
     OwnershipTransferred,
     AgentFailed(Box<TransitionResult>),
     ReactionParked,
+    /// No outcome or reaction outranked the external runner's blocked
+    /// outcome: the task was parked as needs-info with its question.
+    RunnerBlockedParked,
     ProviderBlocked,
+}
+
+/// An external runner's blocked outcome from a read-write run (spec "Blocked
+/// outcome"). Untrusted text: the stream accepts only non-empty strings
+/// without NUL, and [`dispose_dead_turn_runner`] re-checks before parking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerBlocked {
+    pub question: String,
+    /// Each non-empty declared `question_context` value, in declared order.
+    pub context: Vec<String>,
+}
+
+impl RunnerBlocked {
+    fn validate(&self) -> Result<()> {
+        let valid = |text: &str| !text.is_empty() && !text.contains('\0');
+        if !valid(&self.question) || !self.context.iter().all(|c| valid(c)) {
+            return Err(QuorumError::Usage(
+                "runner blocked question and context must be non-empty text without NUL".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `parked: needs-info\n\nworker <agent> question:\n<question>`, then each
+    /// context value on its own line; cut at the note cap on a character
+    /// boundary.
+    fn note_body(&self, agent: &str) -> String {
+        let mut body = format!(
+            "parked: {NEEDS_INFO_PARK_REASON}\n\nworker {agent} question:\n{}",
+            self.question
+        );
+        for context in &self.context {
+            body.push('\n');
+            body.push_str(context);
+        }
+        truncate_utf8(&body, RUNNER_BLOCKED_NOTE_MAX_BYTES)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5244,6 +5487,43 @@ pub fn fail_worker_assignment(
     reason: &str,
     now: i64,
 ) -> Result<WorkerFailureOutcome> {
+    fail_worker_assignment_inner(conn, agent, id, reason, None, now)
+}
+
+/// Busy-ceiling variant of [`fail_worker_assignment`]: the worker was reaped
+/// while its tool/background work was still outstanding, not because it was
+/// dead. In the same immediate transaction, the slot's wall seconds are added
+/// to the durable [`BUSY_CEILING_WALL_SECS_REF`]. While that total stays within
+/// `max_task_wall_secs`, the requeue spends no recovery attempt; past it (or
+/// with no wall ceiling configured) the reap is an ordinary charged failure,
+/// so the recovery budget still fails the task.
+pub fn fail_worker_assignment_at_busy_ceiling(
+    conn: &mut Connection,
+    agent: &str,
+    id: i64,
+    reason: &str,
+    slot_wall_secs: u64,
+    max_task_wall_secs: Option<u64>,
+    now: i64,
+) -> Result<WorkerFailureOutcome> {
+    fail_worker_assignment_inner(
+        conn,
+        agent,
+        id,
+        reason,
+        Some((slot_wall_secs, max_task_wall_secs)),
+        now,
+    )
+}
+
+fn fail_worker_assignment_inner(
+    conn: &mut Connection,
+    agent: &str,
+    id: i64,
+    reason: &str,
+    busy_ceiling: Option<(u64, Option<u64>)>,
+    now: i64,
+) -> Result<WorkerFailureOutcome> {
     let tx = begin_immediate(conn)?;
     let read_assignment = |tx: &Transaction<'_>| -> Result<Option<(String, Option<String>)>> {
         Ok(tx
@@ -5265,7 +5545,13 @@ pub fn fail_worker_assignment(
         tx.commit()?;
         return Ok(WorkerFailureOutcome::AlreadyRecoveredBySweep);
     }
-    apply_event_tx_with_deferred_sweep(
+    let recovery_charge = match busy_ceiling {
+        None => RecoveryCharge::Charge,
+        Some((slot_wall_secs, max_task_wall_secs)) => {
+            busy_ceiling_recovery_charge(&tx, id, slot_wall_secs, max_task_wall_secs)?
+        }
+    };
+    apply_event_tx_inner(
         tx,
         agent,
         id,
@@ -5274,6 +5560,8 @@ pub fn fail_worker_assignment(
         },
         now,
         true,
+        None,
+        recovery_charge,
         |tx| {
             // `Merging + AgentFailed` returns to `in-review`, where an
             // unconsumed replay request is unclaimable and also blocks the
@@ -5286,10 +5574,58 @@ pub fn fail_worker_assignment(
                    AND json_extract(refs, '$.daemon_merge_retry')='requested'",
                 params![id],
             )?;
+            if let RecoveryCharge::Waive { wall_used_secs, .. } = recovery_charge {
+                // Only a requeue keeps the wall budget; a terminal row needs none.
+                tx.execute(
+                    "UPDATE tasks SET refs=json_set(COALESCE(refs, '{}'), ?2, ?3)
+                     WHERE id=?1 AND status IN ('open','rework')",
+                    params![
+                        id,
+                        format!("$.{BUSY_CEILING_WALL_SECS_REF}"),
+                        i64::try_from(wall_used_secs).unwrap_or(i64::MAX)
+                    ],
+                )?;
+            }
             Ok(())
         },
     )
     .map(|transition| WorkerFailureOutcome::Applied(Box::new(transition)))
+}
+
+/// Charge decision for a busy-ceiling reap, read in the caller's transaction.
+/// A non-numeric or negative stored total charges, so corrupt state can
+/// never extend the bound.
+fn busy_ceiling_recovery_charge(
+    tx: &Transaction<'_>,
+    id: i64,
+    slot_wall_secs: u64,
+    max_task_wall_secs: Option<u64>,
+) -> Result<RecoveryCharge> {
+    let Some(wall_max_secs) = max_task_wall_secs else {
+        return Ok(RecoveryCharge::Charge);
+    };
+    let stored: Option<rusqlite::types::Value> = tx
+        .query_row(
+            "SELECT CASE WHEN json_valid(refs) THEN json_extract(refs, ?2) END
+             FROM tasks WHERE id=?1",
+            params![id, format!("$.{BUSY_CEILING_WALL_SECS_REF}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let prior = match stored {
+        None | Some(rusqlite::types::Value::Null) => 0,
+        Some(rusqlite::types::Value::Integer(secs)) if secs >= 0 => secs as u64,
+        Some(_) => return Ok(RecoveryCharge::Charge),
+    };
+    let wall_used_secs = prior.saturating_add(slot_wall_secs);
+    Ok(if wall_used_secs <= wall_max_secs {
+        RecoveryCharge::Waive {
+            wall_used_secs,
+            wall_max_secs,
+        }
+    } else {
+        RecoveryCharge::Charge
+    })
 }
 
 fn dispose_managed_exit_inner(
@@ -5367,14 +5703,24 @@ fn dispose_managed_exit_inner(
 /// represented in the journal; a reaction committed after the daemon's
 /// mailbox snapshot remains unconsumed, so it must be read directly here
 /// before classifying the exited turn.
+///
+/// `runner_blocked` is an external runner's blocked outcome. Precedence
+/// (spec "Blocked outcome"): a pending or recorded `submit_work` outcome
+/// wins, then any `react` state (`failed`, `blocked`, `needs-info`); only
+/// then does the blocked outcome park the task as needs-info, in place of the
+/// provider block.
 pub fn dispose_dead_turn_runner(
     conn: &mut Connection,
     id: i64,
     agent: &str,
     block: &ProviderBlock,
     pending_turn: &PendingTurn,
+    runner_blocked: Option<&RunnerBlocked>,
     now: i64,
 ) -> Result<DeadTurnRunnerDisposition> {
+    if let Some(blocked) = runner_blocked {
+        blocked.validate()?;
+    }
     let tx = begin_immediate(conn)?;
     match classify_managed_exit_tx(&tx, ManagedRunRole::Worker, agent, id, None)? {
         ManagedExitClassification::OutcomePending => {
@@ -5453,6 +5799,20 @@ pub fn dispose_dead_turn_runner(
         }
         Some("note") | None => {}
         Some(_) => {}
+    }
+
+    if let Some(blocked) = runner_blocked {
+        park_worker_on_runner_blocked_tx(
+            &tx,
+            id,
+            agent,
+            blocked,
+            &status,
+            refs_raw.as_deref(),
+            now,
+        )?;
+        tx.commit()?;
+        return Ok(DeadTurnRunnerDisposition::RunnerBlockedParked);
     }
 
     let mut refs: serde_json::Value = refs_raw
@@ -5576,6 +5936,48 @@ fn park_worker_on_reaction_tx(
          SET status='failed', assignee=NULL, refs=?2, updated_at=?3
          WHERE id=?1",
         params![id, refs, now],
+    )?;
+    deactivate_lease(tx, id, now)?;
+    tx.execute(
+        "INSERT INTO task_notes(task_id, ts, agent, body)
+         VALUES (?1, ?2, 'daemon', ?3)",
+        params![id, now, note_body],
+    )?;
+    crate::events::emit(tx, "task_parked", &lease_target(id), &excerpt, now)?;
+    alert_owner_of_park(tx, id, &excerpt, now)?;
+    crate::decomposition::block_graph_if_child_failed(tx, id, reason, now)?;
+    consume_pending_worker_reactions_tx(tx, agent, id, now)?;
+    Ok(())
+}
+
+/// Park a worker-owned task as needs-info on an external runner's blocked
+/// outcome. Same transaction shape as [`park_worker_on_reaction_tx`], plus
+/// `daemon_parked_by = "runner-blocked"` and the question note. The caller
+/// commits.
+fn park_worker_on_runner_blocked_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    agent: &str,
+    blocked: &RunnerBlocked,
+    status: &str,
+    refs_raw: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let reason = NEEDS_INFO_PARK_REASON;
+    let note_body = blocked.note_body(agent);
+    let excerpt = format!(
+        "{reason}: {}",
+        crate::classify::truncate_for_prompt(&blocked.question, PARK_REASON_EXCERPT_CHARS)
+    );
+    let refs = set_parked_refs(refs_raw, reason, status, None)?;
+    let mut refs: serde_json::Value = serde_json::from_str(&refs)
+        .map_err(|e| QuorumError::Io(format!("invalid task refs JSON: {e}")))?;
+    refs[PARKED_BY_REF] = serde_json::Value::String(RUNNER_BLOCKED_PARKED_BY.into());
+    tx.execute(
+        "UPDATE tasks
+         SET status='failed', assignee=NULL, refs=?2, updated_at=?3
+         WHERE id=?1",
+        params![id, refs.to_string(), now],
     )?;
     deactivate_lease(tx, id, now)?;
     tx.execute(
@@ -5717,6 +6119,11 @@ pub(crate) fn set_parked_refs(
     object.remove(PARKED_UNSATISFIABLE_REF);
     // A terminal task cannot retain an automatic replacement-worker intent.
     object.remove(RECOVERED_REMEDIATION_RETRY_REF);
+    // A restored park's resume intent never outlives a later park.
+    object.remove(PENDING_RESUME_REF);
+    // Only the runner-blocked park names its parker; it sets the ref after
+    // this call, so every other park leaves none behind.
+    object.remove(PARKED_BY_REF);
     // Every park leaves `merging` (if it was there); the merge-gate
     // observation belongs only to a live merging task.
     object.remove(MERGE_CHECKS_REF);
@@ -5986,6 +6393,7 @@ pub(crate) fn restore_classified_task_tx(
     obj.remove(PARKED_REF);
     obj.remove(PARKED_REASON_REF);
     obj.remove(PARKED_RESUME_STATUS_REF);
+    obj.remove(PARKED_BY_REF);
     obj.remove(CLASSIFIER_POLICY_PARKED_REF);
     tx.execute(
         "UPDATE tasks SET status=?2, refs=?3, updated_at=?4 WHERE id=?1",
@@ -6483,7 +6891,7 @@ fn process_cancelled_dependency_reconciliation(
         tx.execute(
             "UPDATE tasks
              SET refs = json_set(
-                     refs,
+                     json_remove(refs, '$.pending_resume', '$.daemon_parked_by'),
                      '$.daemon_parked_unsatisfiable', json('true'),
                      '$.daemon_parked_reason', ?1
                  ),
@@ -6574,7 +6982,8 @@ pub(crate) fn resume_dependents_parked_on(
                      '$.daemon_parked',
                      '$.daemon_parked_reason',
                      '$.daemon_parked_unsatisfiable',
-                     '$.daemon_resume_status'
+                     '$.daemon_resume_status',
+                     '$.daemon_parked_by'
                  ),
                  updated_at=?2
              WHERE id=?1 AND status='failed'",
@@ -6683,6 +7092,25 @@ pub fn retry_parked(
     let tx = begin_immediate(conn)?;
     crate::agents::touch(&tx, by, now)?;
     crate::sweep::sweep_on_write(&tx, now, SWEEP_LIMIT)?;
+    let task = retry_parked_tx(&tx, id, by, reset_recovery_budget, now)?;
+    tx.commit()?;
+    Ok(task)
+}
+
+/// [`retry_parked`] inside the caller's write transaction. Every refusal
+/// (`Ok(None)`) and error keeps the order and meaning documented on
+/// [`retry_parked`]; the caller decides whether to commit or roll back.
+///
+/// Restoring a park whose `daemon_parked_reason` is `needs-info` sets
+/// `pending_resume = {"kind":"unanswered"}` in the restoring statement; any
+/// other restore removes a stale `pending_resume`.
+pub fn retry_parked_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    by: &str,
+    reset_recovery_budget: bool,
+    now: i64,
+) -> Result<Option<Task>> {
     let resume_status: Option<String> = tx
         .query_row(
             "SELECT json_extract(refs, '$.daemon_resume_status')
@@ -6695,15 +7123,13 @@ pub fn retry_parked(
         )
         .optional()?;
     let Some(resume_status) = resume_status else {
-        tx.commit()?;
         return Ok(None);
     };
     // A parked task whose depends_on contains a cancelled id is unsatisfiable:
     // cancelled is terminal, so the sweep will just re-park immediately. Refuse
     // the restore so the operator has a clear disposition prompt via the CLI
     // exit-1 path instead of a false "restored" outcome.
-    if !cancelled_dep_ids(&tx, id)?.is_empty() {
-        tx.commit()?;
+    if !cancelled_dep_ids(tx, id)?.is_empty() {
         return Ok(None);
     }
     // A publication parked because the pinned PR was observed MERGED (#186)
@@ -6721,7 +7147,6 @@ pub fn retry_parked(
         |row| row.get(0),
     )?;
     if pr_merged_parked {
-        tx.commit()?;
         return Ok(None);
     }
     let policy_parked: bool = tx.query_row(
@@ -6800,7 +7225,7 @@ pub fn retry_parked(
             params![id, now, reset_recovery_budget, poison_retry_generation],
         )?;
         crate::events::emit(
-            &tx,
+            tx,
             "task_retry",
             &lease_target(id),
             &format!("policy-parked task reclassification requested by {by}"),
@@ -6811,14 +7236,12 @@ pub fn retry_parked(
             params![id],
             row_to_task,
         )?;
-        task.ready = compute_ready(&tx, &task.depends_on)?;
-        tx.commit()?;
+        task.ready = compute_ready(tx, &task.depends_on)?;
         return Ok(Some(task));
     }
     // Checked under the write lock: the cap is not an owner-renewable budget,
     // so a restore here would only be re-parked by the next provision pass.
-    if reviewer_cap_retry_refusal(&tx, id)?.is_some() {
-        tx.commit()?;
+    if reviewer_cap_retry_refusal(tx, id)?.is_some() {
         return Ok(None);
     }
     if !matches!(
@@ -6921,7 +7344,7 @@ pub fn retry_parked(
              author=CASE WHEN ?6 THEN NULL ELSE author END,
              continue_pr=CASE WHEN ?7 THEN NULL ELSE continue_pr END,
              recovery_attempts=CASE WHEN ?5 THEN 0 ELSE recovery_attempts END,
-             refs=json_set(
+             refs=json_patch(json_remove(json_set(
                  CASE
                      WHEN ?6
                      THEN json_remove(
@@ -6979,7 +7402,13 @@ pub fn retry_parked(
                      )
                  END,
                  '$.poison_retry_generation', ?8
-             ),
+             ), '$.pending_resume', '$.daemon_parked_by'),
+             -- Restoring a needs-info park records that the task's next
+             -- worker admission still owes the question an answer
+             -- (`task-answer` overwrites this in its own transaction). Any
+             -- other restore leaves no pending_resume behind.
+             CASE WHEN json_extract(refs, '$.daemon_parked_reason')=?9
+                  THEN ?10 ELSE '{}' END),
              updated_at=?3
          WHERE id=?1 AND status='failed'
            AND json_valid(refs)
@@ -6994,10 +7423,12 @@ pub fn retry_parked(
             reset_publication,
             retire_closed_continuation,
             poison_retry_generation,
+            NEEDS_INFO_PARK_REASON,
+            serde_json::json!({ PENDING_RESUME_REF: PendingResume::Unanswered.to_json() })
+                .to_string(),
         ],
     )?;
     if updated == 0 {
-        tx.commit()?;
         return Ok(None);
     }
     // Provider-failure strikes say nothing about this PR head, so an owner
@@ -7013,7 +7444,7 @@ pub fn retry_parked(
         // pending-review publication slot on this task's PR: one fresh
         // bounded generation, rebound to this task. Daemon auto-retries never
         // reset it, so there is no automatic unbounded retry path.
-        crate::review_publication_slots::reset_blocked_for_retry_in_tx(&tx, id, now)?;
+        crate::review_publication_slots::reset_blocked_for_retry_in_tx(tx, id, now)?;
     }
     if reset_publication {
         tx.execute("DELETE FROM task_branches WHERE task_id=?1", params![id])?;
@@ -7031,7 +7462,7 @@ pub fn retry_parked(
             params![id, ABANDONED_PUBLICATION_REF, audit.to_string(), now],
         )?;
         crate::events::emit(
-            &tx,
+            tx,
             "task_publication_abandoned",
             &lease_target(id),
             &format!(
@@ -7044,7 +7475,7 @@ pub fn retry_parked(
             now,
         )?;
     }
-    deactivate_lease(&tx, id, now)?;
+    deactivate_lease(tx, id, now)?;
     // Pre-structured generated-child holds from before this recovery path have
     // string summaries. They intentionally do not match: no migration or
     // backfill can safely infer which child those legacy rows name.
@@ -7064,7 +7495,7 @@ pub fn retry_parked(
         params![id, now],
     )?;
     crate::events::emit(
-        &tx,
+        tx,
         "task_retry",
         &lease_target(id),
         &format!("parked task resumed by {by}"),
@@ -7072,7 +7503,7 @@ pub fn retry_parked(
     )?;
     if graph_reactivated == 1 {
         crate::events::emit(
-            &tx,
+            tx,
             "task_graph_unblocked",
             &lease_target(id),
             "generated child retry restored graph authority",
@@ -7084,9 +7515,193 @@ pub fn retry_parked(
         params![id],
         row_to_task,
     )?;
+    task.ready = compute_ready(tx, &task.depends_on)?;
+    Ok(Some(task))
+}
+
+/// The durable `pending_resume` ref of a restored needs-info park.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingResume {
+    /// Restored by `task-retry` without an answer.
+    Unanswered,
+    /// Restored by `task-answer`; `note_id` names the `answer:\n` task note.
+    Answer { note_id: i64 },
+}
+
+impl PendingResume {
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            PendingResume::Unanswered => serde_json::json!({ "kind": "unanswered" }),
+            PendingResume::Answer { note_id } => {
+                serde_json::json!({ "kind": "answer", "note_id": note_id })
+            }
+        }
+    }
+
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        match value.get("kind")?.as_str()? {
+            "unanswered" => Some(PendingResume::Unanswered),
+            "answer" => Some(PendingResume::Answer {
+                note_id: value.get("note_id")?.as_i64()?,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Remove `pending_resume` from a task's refs inside the caller's write
+/// transaction and return the removed value. Worker admission paths call this
+/// in the transaction that admits the task's next worker process, so the ref
+/// is consumed exactly once. The core worker claims ([`claim_with_graph_limit`]
+/// for `open → working`, [`claim_provider_retry_rework`], and
+/// [`claim_remediation_rework_with_feedback`]) already remove it in their own
+/// transaction and return the pre-removal admission snapshot in `Task::refs`. A malformed persisted value surfaces as an `Io`
+/// error, so the caller's transaction rolls back instead of silently choosing
+/// a prompt; a later park or terminal status write still clears it.
+pub fn consume_pending_resume_tx(
+    tx: &Transaction<'_>,
+    task_id: i64,
+) -> Result<Option<PendingResume>> {
+    // The caller's write transaction holds the lock, so this read and the
+    // removal below observe the same value.
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(refs, '$.pending_resume')
+             FROM tasks
+             WHERE id=?1 AND json_valid(refs)
+               AND json_type(refs, '$.pending_resume') IS NOT NULL",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let pending = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .as_ref()
+        .and_then(PendingResume::from_json)
+        .ok_or_else(|| {
+            QuorumError::Io(format!(
+                "invalid persisted pending_resume for task #{task_id}"
+            ))
+        })?;
+    clear_pending_resume_tx(tx, task_id)?;
+    Ok(Some(pending))
+}
+
+/// Remove `pending_resume` from one task's refs. No-op when absent.
+fn clear_pending_resume_tx(conn: &Connection, task_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE tasks SET refs=json_remove(refs, '$.pending_resume')
+         WHERE id=?1 AND json_valid(refs)
+           AND json_type(refs, '$.pending_resume') IS NOT NULL",
+        params![task_id],
+    )?;
+    Ok(())
+}
+
+/// Shared tail of every core write of a terminal status (`done`, `failed`,
+/// `cancelled`), run in the same transaction as the status write: the
+/// merge-gate observation and a restored park's `pending_resume` belong only
+/// to a live task. Route any new terminal status write through this helper.
+fn finish_terminal_status_write_tx(conn: &Connection, task_id: i64) -> Result<()> {
+    clear_merge_checks_tx(conn, task_id)?;
+    clear_pending_resume_tx(conn, task_id)
+}
+
+/// Outcome of [`answer_parked`].
+#[derive(Debug)]
+pub enum AnswerOutcome {
+    /// The answer note was written and the task restored.
+    Answered { note_id: i64, task: Box<Task> },
+    /// No task with this id exists.
+    NotFound,
+    /// The task is not daemon-parked with `daemon_parked_reason=needs-info`.
+    NotWaiting,
+    /// [`retry_parked_tx`] refused the restore (cancelled dependency, merged
+    /// PR, or reviewer cap). Nothing was written.
+    RetryRefused,
+}
+
+/// Answer a needs-info park and resume the task, all in one `BEGIN IMMEDIATE`
+/// transaction: insert the `answer:\n<text>` note from `by`, restore the task
+/// as an owner `task-retry` does (`reset_recovery_budget = true`), and set
+/// `pending_resume = {"kind":"answer","note_id":<id>}`. Any refusal or error
+/// (including the decomposition-freeze usage error from [`retry_parked_tx`])
+/// rolls back the note and every ref change.
+pub fn answer_parked(
+    conn: &mut Connection,
+    task_id: i64,
+    by: &str,
+    answer: &str,
+    now: i64,
+) -> Result<AnswerOutcome> {
+    if answer.trim().is_empty() {
+        return Err(QuorumError::BadInput("answer must not be empty".into()));
+    }
+    if answer.contains('\0') {
+        return Err(QuorumError::BadInput("embedded NUL byte in answer".into()));
+    }
+    if answer.len() > ANSWER_MAX_BYTES {
+        return Err(QuorumError::BadInput(format!(
+            "answer exceeds {ANSWER_MAX_BYTES} bytes"
+        )));
+    }
+    let tx = begin_immediate(conn)?;
+    crate::agents::touch(&tx, by, now)?;
+    crate::sweep::sweep_on_write(&tx, now, SWEEP_LIMIT)?;
+    let waiting: Option<bool> = tx
+        .query_row(
+            "SELECT COALESCE(
+                 status='failed'
+                 AND json_valid(refs)
+                 AND json_extract(refs, '$.daemon_parked')=1
+                 AND json_extract(refs, '$.daemon_parked_reason')=?2
+                 AND COALESCE(json_extract(refs, '$.classifier_policy_parked'), 0)<>1,
+                 0
+             )
+             FROM tasks WHERE id=?1",
+            params![task_id, NEEDS_INFO_PARK_REASON],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match waiting {
+        None => return Ok(AnswerOutcome::NotFound),
+        Some(false) => return Ok(AnswerOutcome::NotWaiting),
+        Some(true) => {}
+    }
+    let note_id: i64 = tx.query_row(
+        "INSERT INTO task_notes(task_id, ts, agent, body)
+         VALUES (?1, ?2, ?3, ?4)
+         RETURNING id",
+        params![task_id, now, by, format!("{ANSWER_NOTE_PREFIX}{answer}")],
+        |row| row.get(0),
+    )?;
+    if retry_parked_tx(&tx, task_id, by, true, now)?.is_none() {
+        // Dropping the transaction rolls back the note.
+        return Ok(AnswerOutcome::RetryRefused);
+    }
+    tx.execute(
+        "UPDATE tasks
+         SET refs=json_set(refs, '$.pending_resume', json(?2))
+         WHERE id=?1",
+        params![
+            task_id,
+            PendingResume::Answer { note_id }.to_json().to_string()
+        ],
+    )?;
+    let mut task = tx.query_row(
+        &format!("SELECT {COLS} FROM tasks WHERE id=?1"),
+        params![task_id],
+        row_to_task,
+    )?;
     task.ready = compute_ready(&tx, &task.depends_on)?;
     tx.commit()?;
-    Ok(Some(task))
+    Ok(AnswerOutcome::Answered {
+        note_id,
+        task: Box::new(task),
+    })
 }
 
 /// Atomically consume at most one durable merge replay intent.
@@ -7526,7 +8141,7 @@ fn close_after_merge_inner(
         tx.commit()?;
         return Ok(false);
     }
-    clear_merge_checks_tx(&tx, id)?;
+    finish_terminal_status_write_tx(&tx, id)?;
     deactivate_lease(&tx, id, now)?;
     tx.execute(
         "INSERT INTO task_notes(task_id, ts, agent, body) VALUES (?1, ?2, 'daemon', ?3)",
@@ -7610,7 +8225,7 @@ pub fn close_manual(
         tx.commit()?;
         return Ok(None);
     }
-    clear_merge_checks_tx(&tx, id)?;
+    finish_terminal_status_write_tx(&tx, id)?;
     // Mark this dependency done before the opportunistic failed-dependency
     // sweep. A recovered failed task can otherwise cause the same write to
     // park all of its dependents just before this manual resolution unblocks
@@ -9284,6 +9899,7 @@ mod tests {
                 reason: "process exited".into(),
             },
             &dead_turn_retry(),
+            None,
             1001,
         )
         .unwrap();
@@ -9529,6 +10145,7 @@ mod tests {
                     reason: "process exited".into(),
                 },
                 &dead_turn_retry(),
+                None,
                 1001,
             )
             .unwrap();
@@ -9615,6 +10232,7 @@ mod tests {
                 reason: "process exited".into(),
             },
             &dead_turn_retry(),
+            None,
             1001,
         )
         .unwrap();
@@ -9627,6 +10245,330 @@ mod tests {
             )
             .unwrap();
         assert_eq!(note, "parked: blocked");
+    }
+
+    fn runner_blocked_task(c: &mut Connection) -> i64 {
+        let id = create(
+            c,
+            "boss",
+            "t",
+            None,
+            0,
+            None,
+            Some(r#"{"branch":"daemon/worker-t1"}"#),
+            None,
+            None,
+            1000,
+        )
+        .unwrap();
+        claim(c, "worker", Some(id), &[], TTL, 1000).unwrap();
+        id
+    }
+
+    fn runner_blocked(question: &str) -> RunnerBlocked {
+        RunnerBlocked {
+            question: question.into(),
+            context: vec!["CTX-reason".into(), "CTX-summary".into()],
+        }
+    }
+
+    fn dispose_with_blocked(
+        c: &mut Connection,
+        id: i64,
+        blocked: Option<&RunnerBlocked>,
+        now: i64,
+    ) -> Result<DeadTurnRunnerDisposition> {
+        dispose_dead_turn_runner(
+            c,
+            id,
+            "worker",
+            &ProviderBlock {
+                provider: "external".into(),
+                reason: "turn-oriented runner exited before task submission".into(),
+            },
+            &PendingTurn {
+                provider: "external".into(),
+                continuation_id: None,
+                ..dead_turn_retry()
+            },
+            blocked,
+            now,
+        )
+    }
+
+    fn blocked_task_refs(c: &Connection, id: i64) -> serde_json::Value {
+        serde_json::from_str(get(c, id).unwrap().unwrap().refs.as_deref().unwrap()).unwrap()
+    }
+
+    fn park_notes(c: &Connection, id: i64) -> Vec<String> {
+        let mut stmt = c
+            .prepare(
+                "SELECT body FROM task_notes WHERE task_id=?1 AND body LIKE 'parked:%' ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn runner_blocked_parks_needs_info_with_the_question_note() {
+        let (_d, mut c) = open_tmp();
+        let id = runner_blocked_task(&mut c);
+        let blocked = runner_blocked("Which schema version?");
+        let disposition = dispose_with_blocked(&mut c, id, Some(&blocked), 1001).unwrap();
+        assert_eq!(disposition, DeadTurnRunnerDisposition::RunnerBlockedParked);
+
+        let task = get(&c, id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        assert!(task.assignee.is_none());
+        let refs = blocked_task_refs(&c, id);
+        assert_eq!(refs[PARKED_REF], true);
+        assert_eq!(refs[PARKED_REASON_REF], NEEDS_INFO_PARK_REASON);
+        assert_eq!(refs[PARKED_RESUME_STATUS_REF], "working");
+        assert_eq!(refs[PARKED_BY_REF], RUNNER_BLOCKED_PARKED_BY);
+        assert!(refs.get(runner_state::PROVIDER_BLOCK_REF).is_none());
+        let active_leases: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM claims WHERE target=?1 AND active=1",
+                [lease_target(id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_leases, 0);
+        assert_eq!(
+            park_notes(&c, id),
+            vec!["parked: needs-info\n\nworker worker question:\nWhich schema version?\nCTX-reason\nCTX-summary"
+                .to_string()]
+        );
+        let note_author: String = c
+            .query_row(
+                "SELECT agent FROM task_notes WHERE task_id=?1 AND body LIKE 'parked:%'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note_author, "daemon");
+        let event: String = c
+            .query_row(
+                "SELECT body FROM events WHERE kind='task_parked' AND subject=?1",
+                [lease_target(id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(event, "needs-info: Which schema version?");
+        let alert: String = c
+            .query_row(
+                "SELECT body FROM messages WHERE kind='alert' AND refs=?1",
+                [format!("task:{id}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            alert.contains("needs-info: Which schema version?"),
+            "{alert}"
+        );
+    }
+
+    #[test]
+    fn runner_blocked_park_keeps_the_rework_phase() {
+        let (_d, mut c) = open_tmp();
+        let id = runner_blocked_task(&mut c);
+        c.execute("UPDATE tasks SET status='rework' WHERE id=?1", [id])
+            .unwrap();
+        let disposition =
+            dispose_with_blocked(&mut c, id, Some(&runner_blocked("Q?")), 1001).unwrap();
+        assert_eq!(disposition, DeadTurnRunnerDisposition::RunnerBlockedParked);
+        assert_eq!(
+            blocked_task_refs(&c, id)[PARKED_RESUME_STATUS_REF],
+            "rework"
+        );
+    }
+
+    #[test]
+    fn runner_blocked_note_is_cut_at_the_note_cap_on_a_char_boundary() {
+        let (_d, mut c) = open_tmp();
+        let id = runner_blocked_task(&mut c);
+        // Three-byte characters make an exact byte cut land mid-character.
+        let question = format!("Q-HEAD {}", "€".repeat(3000));
+        let disposition =
+            dispose_with_blocked(&mut c, id, Some(&runner_blocked(&question)), 1001).unwrap();
+        assert_eq!(disposition, DeadTurnRunnerDisposition::RunnerBlockedParked);
+        let notes = park_notes(&c, id);
+        assert_eq!(notes.len(), 1);
+        let note = &notes[0];
+        assert!(
+            note.len() <= RUNNER_BLOCKED_NOTE_MAX_BYTES,
+            "{}",
+            note.len()
+        );
+        assert!(
+            note.len() > RUNNER_BLOCKED_NOTE_MAX_BYTES - 8,
+            "{}",
+            note.len()
+        );
+        assert!(note.starts_with("parked: needs-info\n\nworker worker question:\nQ-HEAD €"));
+        // The context lines fall beyond the cap.
+        assert!(!note.contains("CTX-reason"));
+    }
+
+    #[test]
+    fn runner_blocked_without_text_or_with_nul_is_refused_without_writes() {
+        for blocked in [
+            RunnerBlocked {
+                question: String::new(),
+                context: Vec::new(),
+            },
+            RunnerBlocked {
+                question: "a\0b".into(),
+                context: Vec::new(),
+            },
+            RunnerBlocked {
+                question: "Q".into(),
+                context: vec![String::new()],
+            },
+        ] {
+            let (_d, mut c) = open_tmp();
+            let id = runner_blocked_task(&mut c);
+            let error = dispose_with_blocked(&mut c, id, Some(&blocked), 1001).unwrap_err();
+            assert!(matches!(error, QuorumError::Usage(_)), "{error}");
+            assert_eq!(get(&c, id).unwrap().unwrap().status, "working");
+            assert!(park_notes(&c, id).is_empty());
+        }
+    }
+
+    #[test]
+    fn runner_blocked_yields_to_a_pending_or_recorded_delivery() {
+        for consumed in [false, true] {
+            let (_d, mut c) = open_tmp();
+            let id = runner_blocked_task(&mut c);
+            let done = crate::mailbox::append(
+                &mut c,
+                &crate::mailbox::MailboxRow {
+                    agent: "worker".into(),
+                    kind: crate::mailbox::MailboxKind::Done,
+                    task_id: Some(id),
+                    pr: None,
+                    verdict: None,
+                    feedback: None,
+                    note: None,
+                    to_agent: None,
+                    payload: None,
+                },
+            )
+            .unwrap();
+            if consumed {
+                // A recorded delivery: the row was consumed and the task left
+                // the worker phase.
+                c.execute("UPDATE mailbox SET consumed_at=1000 WHERE id=?1", [done])
+                    .unwrap();
+                c.execute(
+                    "UPDATE tasks SET status='in-review',
+                         refs=json_set(refs,'$.pr','https://github.com/o/r/pull/7')
+                     WHERE id=?1",
+                    [id],
+                )
+                .unwrap();
+            }
+            let disposition =
+                dispose_with_blocked(&mut c, id, Some(&runner_blocked("Q?")), 1001).unwrap();
+            let expected = if consumed {
+                DeadTurnRunnerDisposition::DeliveryRecorded
+            } else {
+                DeadTurnRunnerDisposition::DonePending
+            };
+            assert_eq!(disposition, expected);
+            assert!(blocked_task_refs(&c, id).get(PARKED_BY_REF).is_none());
+            assert!(park_notes(&c, id).is_empty());
+        }
+    }
+
+    #[test]
+    fn runner_blocked_yields_to_every_react_state_but_not_to_a_note() {
+        for state in ["failed", "blocked", "needs-info", "note"] {
+            let (_d, mut c) = open_tmp();
+            let id = runner_blocked_task(&mut c);
+            append_worker_reaction(&mut c, id, state);
+            let disposition =
+                dispose_with_blocked(&mut c, id, Some(&runner_blocked("RUNNER-Q?")), 1001).unwrap();
+            let refs = blocked_task_refs(&c, id);
+            match state {
+                "failed" => {
+                    assert!(
+                        matches!(disposition, DeadTurnRunnerDisposition::AgentFailed(_)),
+                        "{state}: {disposition:?}"
+                    );
+                    assert!(refs.get(PARKED_BY_REF).is_none(), "{state}");
+                }
+                "blocked" | "needs-info" => {
+                    assert_eq!(disposition, DeadTurnRunnerDisposition::ReactionParked);
+                    assert_eq!(refs[PARKED_REASON_REF], state);
+                    assert!(refs.get(PARKED_BY_REF).is_none(), "{state}");
+                    assert_eq!(park_notes(&c, id), vec![format!("parked: {state}")]);
+                }
+                _ => {
+                    assert_eq!(disposition, DeadTurnRunnerDisposition::RunnerBlockedParked);
+                    assert_eq!(refs[PARKED_BY_REF], RUNNER_BLOCKED_PARKED_BY);
+                }
+            }
+            let question_stored: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_notes WHERE task_id=?1 AND body LIKE '%RUNNER-Q?%')",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(question_stored, state == "note", "{state}");
+            // The reaction rows are consumed with the disposition.
+            let pending: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM mailbox WHERE task_id=?1 AND consumed_at IS NULL",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending, 0, "{state}");
+        }
+    }
+
+    #[test]
+    fn daemon_parked_by_is_cleared_on_retry_and_on_a_later_park() {
+        let (_d, mut c) = open_tmp();
+        let id = runner_blocked_task(&mut c);
+        dispose_with_blocked(&mut c, id, Some(&runner_blocked("Q?")), 1001).unwrap();
+        assert_eq!(
+            blocked_task_refs(&c, id)[PARKED_BY_REF],
+            RUNNER_BLOCKED_PARKED_BY
+        );
+
+        let restored = retry_parked(&mut c, id, "boss", true, 1002)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.status, "open");
+        let refs = blocked_task_refs(&c, id);
+        assert!(refs.get(PARKED_BY_REF).is_none(), "{refs}");
+        assert!(refs.get(PARKED_REF).is_none());
+        assert_eq!(refs[PENDING_RESUME_REF]["kind"], "unanswered");
+
+        // A later react park of the restored task names no parker.
+        claim(&mut c, "worker", Some(id), &[], TTL, 1003).unwrap();
+        append_worker_reaction(&mut c, id, "needs-info");
+        let disposition = dispose_with_blocked(&mut c, id, None, 1004).unwrap();
+        assert_eq!(disposition, DeadTurnRunnerDisposition::ReactionParked);
+        assert!(blocked_task_refs(&c, id).get(PARKED_BY_REF).is_none());
+
+        // set_parked_refs drops a stale parker for every park path.
+        let refs = set_parked_refs(
+            Some(r#"{"daemon_parked_by":"runner-blocked","x":1}"#),
+            "blocked",
+            "working",
+            None,
+        )
+        .unwrap();
+        let refs: serde_json::Value = serde_json::from_str(&refs).unwrap();
+        assert!(refs.get(PARKED_BY_REF).is_none());
+        assert_eq!(refs["x"], 1);
     }
 
     #[test]
@@ -9654,6 +10596,132 @@ mod tests {
         assert!(note.starts_with("worker failure, recovery attempt 1\nworker idle 900s"));
         assert!(!note.contains("TAIL_HIDDEN"));
         assert!(note.chars().count() < 1200);
+    }
+
+    fn busy_ceiling_fixture() -> (tempfile::TempDir, Connection, i64) {
+        let (d, mut c) = open_tmp();
+        let id = create(
+            &mut c,
+            "boss",
+            "t",
+            None,
+            0,
+            None,
+            Some(r#"{"branch":"daemon/worker-t1"}"#),
+            None,
+            None,
+            1000,
+        )
+        .unwrap();
+        (d, c, id)
+    }
+
+    fn busy_reap(c: &mut Connection, id: i64, slot_secs: u64, wall: Option<u64>) -> Task {
+        claim(c, "worker", Some(id), &[], TTL, 1000).unwrap();
+        match fail_worker_assignment_at_busy_ceiling(
+            c,
+            "worker",
+            id,
+            "worker exceeded busy ceiling 3600s",
+            slot_secs,
+            wall,
+            1001,
+        )
+        .unwrap()
+        {
+            WorkerFailureOutcome::Applied(transition) => transition.task,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn latest_daemon_note(c: &Connection, id: i64) -> String {
+        c.query_row(
+            "SELECT body FROM task_notes WHERE task_id=?1 AND agent='daemon' ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn busy_ceiling_reap_within_task_wall_spends_no_recovery_attempt() {
+        let (_d, mut c, id) = busy_ceiling_fixture();
+        let task = busy_reap(&mut c, id, 3700, Some(10_000));
+        assert_eq!(task.status, "open");
+        assert_eq!(task.recovery_attempts, 0);
+        let refs: serde_json::Value = serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
+        assert_eq!(refs[BUSY_CEILING_WALL_SECS_REF], 3700);
+        assert_eq!(refs["branch"], "daemon/worker-t1", "other refs survive");
+        let note = latest_daemon_note(&c, id);
+        assert!(note.starts_with(BUSY_CEILING_NOTE_PREFIX), "{note}");
+        assert!(note.contains("busy-ceiling wall 3700s of 10000s"), "{note}");
+        assert!(
+            note.contains("worker exceeded busy ceiling 3600s"),
+            "{note}"
+        );
+
+        // Exhausted by earlier dead workers: a waived reap neither fails the
+        // task nor increments past the budget.
+        c.execute(
+            "UPDATE tasks SET recovery_attempts=?2 WHERE id=?1",
+            params![id, MAX_RECOVERY_ATTEMPTS],
+        )
+        .unwrap();
+        let task = busy_reap(&mut c, id, 3700, Some(10_000));
+        assert_eq!(task.status, "open");
+        assert_eq!(task.recovery_attempts, MAX_RECOVERY_ATTEMPTS);
+        let refs: serde_json::Value = serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            refs[BUSY_CEILING_WALL_SECS_REF], 7400,
+            "the wall accumulates"
+        );
+    }
+
+    #[test]
+    fn busy_ceiling_reap_past_task_wall_is_charged_and_exhaustion_fails_the_task() {
+        let (_d, mut c, id) = busy_ceiling_fixture();
+        let first = busy_reap(&mut c, id, 3700, Some(5000));
+        assert_eq!(first.recovery_attempts, 0);
+        // 3700 + 3700 > 5000: the wall bound is exhausted, so every further
+        // busy-ceiling reap spends the recovery budget like any failure.
+        for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+            let task = busy_reap(&mut c, id, 3700, Some(5000));
+            assert_eq!(task.status, "open");
+            assert_eq!(task.recovery_attempts, attempt);
+            let note = latest_daemon_note(&c, id);
+            assert!(
+                note.starts_with(&format!("{WORKER_FAILURE_NOTE_PREFIX}{attempt}")),
+                "{note}"
+            );
+        }
+        let task = busy_reap(&mut c, id, 3700, Some(5000));
+        assert_eq!(
+            task.status, "failed",
+            "wall exhaustion still fails the task"
+        );
+    }
+
+    #[test]
+    fn busy_ceiling_reap_without_task_wall_or_with_corrupt_total_is_charged() {
+        let (_d, mut c, id) = busy_ceiling_fixture();
+        let task = busy_reap(&mut c, id, 3700, None);
+        assert_eq!(task.recovery_attempts, 1, "no wall ceiling, no waiver");
+
+        c.execute(
+            "UPDATE tasks SET refs=json_set(refs, ?2, 'garbage') WHERE id=?1",
+            params![id, format!("$.{BUSY_CEILING_WALL_SECS_REF}")],
+        )
+        .unwrap();
+        let task = busy_reap(&mut c, id, 1, Some(u64::MAX));
+        assert_eq!(task.recovery_attempts, 2, "a corrupt total can only charge");
+    }
+
+    #[test]
+    fn delivery_handoff_clears_the_busy_ceiling_wall() {
+        let refs = format!(r#"{{"branch":"b","{BUSY_CEILING_WALL_SECS_REF}":3700}}"#);
+        let cleared = clear_runner_retry_refs(Some(&refs)).unwrap().unwrap();
+        assert!(!cleared.contains(BUSY_CEILING_WALL_SECS_REF), "{cleared}");
+        assert!(cleared.contains("\"branch\""));
     }
 
     #[test]
@@ -9685,6 +10753,7 @@ mod tests {
                     reason: "process exited".into(),
                 },
                 &dead_turn_retry(),
+                None,
                 1001,
             )
             .unwrap();
@@ -9764,6 +10833,7 @@ mod tests {
                     reason: "process exited".into(),
                 },
                 &dead_turn_retry(),
+                None,
                 1001,
             )
             .unwrap();
@@ -9868,6 +10938,7 @@ mod tests {
                     reason: "process exited".into(),
                 },
                 &dead_turn_retry(),
+                None,
                 1005,
             )
             .unwrap();
@@ -9912,6 +10983,7 @@ mod tests {
                 reason: "process exited".into(),
             },
             &dead_turn_retry(),
+            None,
             1001,
         )
         .unwrap();
@@ -9940,6 +11012,7 @@ mod tests {
                     reason: "process exited".into(),
                 },
                 &dead_turn_retry(),
+                None,
                 1002,
             )
             .unwrap(),
@@ -12521,6 +13594,92 @@ mod tests {
     }
 
     #[test]
+    fn no_rework_pre_review_conflict_closes_done_with_merge_conflict_outcome() {
+        let (_d, mut c) = open_tmp();
+        let id = create_no_rework(&mut c, 63);
+        let r = apply_pre_review_conflict_with_remediation(
+            &mut c,
+            id,
+            63,
+            "abc123",
+            "PR #63 has conflicts with main",
+            1002,
+        )
+        .unwrap();
+        assert_no_rework_closed(&mut c, id, &r, "merge_conflict");
+        assert_eq!(ci_remediation_intent(r.task.refs.as_deref()).unwrap(), None);
+    }
+
+    #[test]
+    fn pre_review_conflict_persists_durable_remediation_and_respects_cap() {
+        let (_d, mut c) = open_tmp();
+        let id = create(
+            &mut c, "boss", "conflict", None, 0, None, None, None, None, 1000,
+        )
+        .unwrap();
+        claim(&mut c, "W1", Some(id), &[], TTL, 1000).unwrap();
+        apply_event(
+            &mut c,
+            "W1",
+            id,
+            &Event::SignaledDone { pr: "1007".into() },
+            1100,
+        )
+        .unwrap();
+
+        let r = apply_pre_review_conflict_with_remediation(
+            &mut c,
+            id,
+            1007,
+            "8aadb5bc",
+            "merge develop",
+            1200,
+        )
+        .unwrap();
+        assert_eq!(r.task.status, "rework");
+        assert_eq!(r.task.rework_round, 1);
+        assert_eq!(
+            ci_remediation_intent(r.task.refs.as_deref())
+                .unwrap()
+                .unwrap(),
+            CiRemediationIntent {
+                pr: 1007,
+                head_sha: "8aadb5bc".into(),
+                feedback: "merge develop".into(),
+                checks: vec![PRE_REVIEW_CONFLICT_REMEDIATION_CHECK.to_string()],
+                attempts: 0,
+            }
+        );
+
+        // At the cap the same event fails the task with no retry intent.
+        c.execute(
+            "UPDATE tasks SET status='in-review', rework_round=5, rework_cap=5,
+                 refs=json_remove(refs, '$.ci_remediation_requested')
+             WHERE id=?1",
+            params![id],
+        )
+        .unwrap();
+        let capped = apply_pre_review_conflict_with_remediation(
+            &mut c,
+            id,
+            1007,
+            "8aadb5bc",
+            "merge develop",
+            1300,
+        )
+        .unwrap();
+        assert_eq!(capped.task.status, "failed");
+        assert_eq!(
+            ci_remediation_intent(capped.task.refs.as_deref()).unwrap(),
+            None
+        );
+        assert!(capped.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::NotifyOwner { reason } if reason.contains("rework cap")
+        )));
+    }
+
+    #[test]
     fn no_rework_merge_conflict_closes_done() {
         let (_d, mut c) = open_tmp();
         let id = create_no_rework(&mut c, 62);
@@ -13736,6 +14895,56 @@ mod tests {
             })
             .unwrap();
         assert_eq!(task, "daemon:parked:provision-exhausted");
+    }
+
+    #[test]
+    fn pre_review_merge_block_preserves_body_and_refs() {
+        let (_d, mut c) = open_tmp();
+        let id = create(
+            &mut c,
+            "boss",
+            "review PR",
+            Some("Review contract: check X and Y"),
+            0,
+            None,
+            None,
+            None,
+            None,
+            1000,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='in-review',
+                 refs=json_object('pr', 1007, 'cx_est', 2, 'cx_size', 'S',
+                     'cx_ready', json('true'), 'cx_not_ready_reason', json('null'))
+             WHERE id=?1",
+            params![id],
+        )
+        .unwrap();
+        let read = |c: &Connection| -> (Option<String>, Option<String>) {
+            c.query_row(
+                "SELECT body, refs FROM tasks WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        assert!(set_pre_review_merge_block(&c, id, "8aadb5bc", 1001).unwrap());
+        assert!(!set_pre_review_merge_block(&c, id, "8aadb5bc", 1002).unwrap());
+        let (body, refs) = read(&c);
+        assert_eq!(body.as_deref(), Some("Review contract: check X and Y"));
+        assert!(pre_review_merge_blocked(refs.as_deref()));
+        assert!(classification_is_complete(&refs));
+
+        assert!(clear_pre_review_merge_block(&c, id, 1003).unwrap());
+        assert!(!clear_pre_review_merge_block(&c, id, 1004).unwrap());
+        let (body, refs) = read(&c);
+        assert_eq!(body.as_deref(), Some("Review contract: check X and Y"));
+        assert!(!pre_review_merge_blocked(refs.as_deref()));
+        assert!(classification_is_complete(&refs));
+        assert_eq!(extract_pr_number(&refs), Some(1007));
+        assert!(validate_creator_refs(Some(r#"{"pre_review_merge_blocked":"x"}"#)).is_err());
     }
 
     #[test]
@@ -19137,6 +20346,354 @@ mod tests {
         )
         .unwrap();
         id
+    }
+
+    fn park_needs_info(c: &mut Connection, resume_status: &str) -> i64 {
+        let id = park_for_retry(c, resume_status);
+        c.execute(
+            "UPDATE tasks SET refs=json_set(refs,'$.daemon_parked_reason',?2) WHERE id=?1",
+            params![id, NEEDS_INFO_PARK_REASON],
+        )
+        .unwrap();
+        id
+    }
+
+    fn answer_task_refs(c: &Connection, id: i64) -> serde_json::Value {
+        let task = get(c, id).unwrap().unwrap();
+        serde_json::from_str(task.refs.as_deref().unwrap_or("{}")).unwrap()
+    }
+
+    fn answer_notes(c: &Connection, id: i64) -> Vec<(i64, String, String)> {
+        let mut stmt = c
+            .prepare(
+                "SELECT id, agent, body FROM task_notes
+                 WHERE task_id=?1 AND body LIKE 'answer:%' ORDER BY id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
+    }
+
+    /// A real `needs-info` reaction park restored by `task-retry` records the
+    /// unanswered resume; a later park through `set_parked_refs` drops it.
+    #[test]
+    fn retry_of_needs_info_park_sets_unanswered_and_later_park_clears_it() {
+        let (_d, mut c) = open_tmp();
+        let id = persistent_worker_task(&mut c);
+        worker_reacts(&mut c, id, "needs-info");
+        assert_eq!(
+            park_persistent_worker_reaction(&mut c, id, "worker", 1001).unwrap(),
+            PersistentReactionDisposition::Parked
+        );
+        assert_eq!(
+            answer_task_refs(&c, id)[PARKED_REASON_REF],
+            NEEDS_INFO_PARK_REASON
+        );
+
+        let restored = retry_parked(&mut c, id, "operator", true, 1002)
+            .unwrap()
+            .expect("needs-info park restores");
+        assert_eq!(restored.status, "open");
+        let refs = answer_task_refs(&c, id);
+        assert_eq!(
+            refs[PENDING_RESUME_REF],
+            serde_json::json!({ "kind": "unanswered" })
+        );
+        assert!(refs.get(PARKED_REF).is_none(), "{refs}");
+
+        let reparked = set_parked_refs(Some(&refs.to_string()), "blocked", "open", None).unwrap();
+        let reparked: serde_json::Value = serde_json::from_str(&reparked).unwrap();
+        assert!(reparked.get(PENDING_RESUME_REF).is_none(), "{reparked}");
+        assert_eq!(reparked[PARKED_REASON_REF], "blocked");
+    }
+
+    #[test]
+    fn retry_of_other_park_reason_sets_no_pending_resume_and_drops_stale_one() {
+        let (_d, mut c) = open_tmp();
+        let plain = park_for_retry(&mut c, "open");
+        retry_parked(&mut c, plain, "operator", true, 1001)
+            .unwrap()
+            .expect("restored");
+        assert!(answer_task_refs(&c, plain)
+            .get(PENDING_RESUME_REF)
+            .is_none());
+
+        // A park path that left a stale value behind cannot leak it into the
+        // restored task.
+        let stale = park_for_retry(&mut c, "rework");
+        c.execute(
+            "UPDATE tasks SET refs=json_set(refs,'$.pending_resume',
+                 json('{\"kind\":\"answer\",\"note_id\":7}')) WHERE id=?1",
+            params![stale],
+        )
+        .unwrap();
+        let restored = retry_parked(&mut c, stale, "operator", true, 1001)
+            .unwrap()
+            .expect("restored");
+        assert_eq!(restored.status, "rework");
+        let refs = answer_task_refs(&c, stale);
+        assert!(refs.get(PENDING_RESUME_REF).is_none(), "{refs}");
+        assert_eq!(refs[PARKED_REWORK_RETRY_REF], serde_json::json!(true));
+    }
+
+    #[test]
+    fn answer_parked_writes_note_restores_rework_and_records_answer_resume() {
+        let (_d, mut c) = open_tmp();
+        let id = park_needs_info(&mut c, "rework");
+        c.execute(
+            "UPDATE tasks SET recovery_attempts=2 WHERE id=?1",
+            params![id],
+        )
+        .unwrap();
+
+        let outcome = answer_parked(&mut c, id, "operator", "use schema v2", 1001).unwrap();
+        let AnswerOutcome::Answered { note_id, task } = outcome else {
+            panic!("expected Answered, got {outcome:?}");
+        };
+        assert_eq!(task.status, "rework");
+        assert_eq!(task.recovery_attempts, 0);
+        assert_eq!(
+            answer_notes(&c, id),
+            vec![(
+                note_id,
+                "operator".to_string(),
+                "answer:\nuse schema v2".to_string()
+            )]
+        );
+        let refs = answer_task_refs(&c, id);
+        assert_eq!(
+            refs[PENDING_RESUME_REF],
+            serde_json::json!({ "kind": "answer", "note_id": note_id })
+        );
+        assert_eq!(refs[PARKED_REWORK_RETRY_REF], serde_json::json!(true));
+        assert!(refs.get(PARKED_REF).is_none(), "{refs}");
+        assert_eq!(refs[POISON_RETRY_GENERATION_REF], serde_json::json!(1));
+        assert_eq!(task_retry_events(&c, id), 1);
+        // The returned task reflects the committed refs.
+        let returned: serde_json::Value =
+            serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
+        assert_eq!(returned, refs);
+    }
+
+    #[test]
+    fn answer_parked_refuses_tasks_not_waiting_for_an_answer_without_writes() {
+        let (_d, mut c) = open_tmp();
+        let open = create(&mut c, "boss", "t", None, 0, None, None, None, None, 1000).unwrap();
+        let other_reason = park_for_retry(&mut c, "open");
+        for (id, expected) in [
+            (open, AnswerOutcome::NotWaiting),
+            (other_reason, AnswerOutcome::NotWaiting),
+            (9999, AnswerOutcome::NotFound),
+        ] {
+            let before = get(&c, id).unwrap();
+            let outcome = answer_parked(&mut c, id, "operator", "x", 1001).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&outcome),
+                std::mem::discriminant(&expected),
+                "task {id}: {outcome:?}"
+            );
+            assert!(answer_notes(&c, id).is_empty());
+            assert_eq!(
+                get(&c, id).unwrap().map(|t| (t.status, t.refs)),
+                before.map(|t| (t.status, t.refs))
+            );
+        }
+
+        // A cancelled dependency is refused by the restore itself; the note
+        // inserted before it rolls back.
+        let dep = create(&mut c, "boss", "dep", None, 0, None, None, None, None, 1000).unwrap();
+        c.execute(
+            "UPDATE tasks SET status='cancelled' WHERE id=?1",
+            params![dep],
+        )
+        .unwrap();
+        let blocked = park_needs_info(&mut c, "open");
+        c.execute(
+            "UPDATE tasks SET depends_on=?2 WHERE id=?1",
+            params![blocked, format!("[{dep}]")],
+        )
+        .unwrap();
+        let refs_before = answer_task_refs(&c, blocked);
+        let outcome = answer_parked(&mut c, blocked, "operator", "x", 1001).unwrap();
+        assert!(
+            matches!(outcome, AnswerOutcome::RetryRefused),
+            "{outcome:?}"
+        );
+        assert!(answer_notes(&c, blocked).is_empty());
+        assert_eq!(answer_task_refs(&c, blocked), refs_before);
+        assert_eq!(get(&c, blocked).unwrap().unwrap().status, "failed");
+
+        let waiting = park_needs_info(&mut c, "open");
+        for bad in ["", "  \n", "a\0b"] {
+            let err = answer_parked(&mut c, waiting, "operator", bad, 1001).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+        let too_big = "x".repeat(ANSWER_MAX_BYTES + 1);
+        assert_eq!(
+            answer_parked(&mut c, waiting, "operator", &too_big, 1001)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert!(answer_notes(&c, waiting).is_empty());
+    }
+
+    #[test]
+    fn answer_parked_rolls_back_note_and_refs_under_decomposition_freeze() {
+        let (_d, mut c) = open_tmp();
+        let source = park_needs_info(&mut c, "open");
+        c.execute(
+            "INSERT INTO task_decompositions(source_task_id,state,active,freeze_active,
+                 planned_source_revision,created_at,updated_at)
+             VALUES (?1,'planning',0,1,1,1000,1000)",
+            params![source],
+        )
+        .unwrap();
+        let refs_before = answer_task_refs(&c, source);
+        let err = answer_parked(&mut c, source, "operator", "answer", 1001).unwrap_err();
+        assert!(matches!(err, QuorumError::Usage(_)), "{err:?}");
+        assert!(answer_notes(&c, source).is_empty());
+        assert_eq!(answer_task_refs(&c, source), refs_before);
+        assert_eq!(get(&c, source).unwrap().unwrap().status, "failed");
+    }
+
+    /// Restore a needs-info park so the task is `open` with an unanswered
+    /// `pending_resume`.
+    fn open_with_pending_resume(c: &mut Connection) -> i64 {
+        let id = park_needs_info(c, "open");
+        retry_parked(c, id, "operator", true, 1001)
+            .unwrap()
+            .expect("restored");
+        assert!(answer_task_refs(c, id).get(PENDING_RESUME_REF).is_some());
+        id
+    }
+
+    #[test]
+    fn terminal_status_writes_clear_pending_resume() {
+        let (_d, mut c) = open_tmp();
+
+        let cancelled = open_with_pending_resume(&mut c);
+        apply_event(
+            &mut c,
+            "boss",
+            cancelled,
+            &Event::Cancelled { by: "boss".into() },
+            1002,
+        )
+        .unwrap();
+        assert_eq!(get(&c, cancelled).unwrap().unwrap().status, "cancelled");
+        assert!(answer_task_refs(&c, cancelled)
+            .get(PENDING_RESUME_REF)
+            .is_none());
+
+        let closed = open_with_pending_resume(&mut c);
+        close_manual(&mut c, "boss", closed, "landed by hand", None, 1002)
+            .unwrap()
+            .expect("closed");
+        assert_eq!(get(&c, closed).unwrap().unwrap().status, "done");
+        assert!(answer_task_refs(&c, closed)
+            .get(PENDING_RESUME_REF)
+            .is_none());
+
+        let merged = open_with_pending_resume(&mut c);
+        assert!(close_after_merge(&mut c, merged, "merged", 1002).unwrap());
+        assert_eq!(get(&c, merged).unwrap().unwrap().status, "done");
+        assert!(answer_task_refs(&c, merged)
+            .get(PENDING_RESUME_REF)
+            .is_none());
+    }
+
+    #[test]
+    fn cancelled_dependency_convergence_clears_pending_resume() {
+        let (_d, mut c) = open_tmp();
+        let dep = create(&mut c, "boss", "dep", None, 0, None, None, None, None, 1000).unwrap();
+        let id = park_for_retry(&mut c, "open");
+        c.execute(
+            "UPDATE tasks SET depends_on=?2,
+                 refs=json_set(refs,'$.pending_resume',json('{\"kind\":\"unanswered\"}'))
+             WHERE id=?1",
+            params![id, format!("[{dep}]")],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='cancelled' WHERE id=?1",
+            params![dep],
+        )
+        .unwrap();
+        assert_eq!(
+            converge_parked_dependents_of_cancelled(&c, dep, 1002).unwrap(),
+            1
+        );
+        let refs = answer_task_refs(&c, id);
+        assert_eq!(refs[PARKED_UNSATISFIABLE_REF], serde_json::json!(true));
+        assert!(refs.get(PENDING_RESUME_REF).is_none(), "{refs}");
+    }
+
+    #[test]
+    fn worker_admission_claims_consume_pending_resume_and_return_the_snapshot() {
+        let (_d, mut c) = open_tmp();
+        let classified = |c: &mut Connection, id: i64| {
+            c.execute(
+                "UPDATE tasks SET refs=json_set(refs,'$.cx_est',2,'$.cx_size','S',
+                     '$.cx_ready',json('true'),'$.cx_not_ready_reason',json('null'),
+                     '$.cx_by','test:v2')
+                 WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        };
+        for resume in ["open", "rework"] {
+            let id = park_needs_info(&mut c, resume);
+            classified(&mut c, id);
+            answer_parked(&mut c, id, "operator", "go", 1001).unwrap();
+            let claimed = if resume == "open" {
+                claim(&mut c, "worker", Some(id), &[], TTL, 1002)
+            } else {
+                claim_provider_retry_rework(&mut c, "worker", id, TTL, 1002)
+            }
+            .unwrap()
+            .unwrap_or_else(|| panic!("{resume} admission claims the task"));
+            let snapshot: serde_json::Value =
+                serde_json::from_str(claimed.refs.as_deref().unwrap()).unwrap();
+            assert_eq!(snapshot[PENDING_RESUME_REF]["kind"], "answer", "{resume}");
+            let refs = answer_task_refs(&c, id);
+            assert!(refs.get(PENDING_RESUME_REF).is_none(), "{resume}: {refs}");
+        }
+    }
+
+    #[test]
+    fn consume_pending_resume_tx_returns_and_removes_the_value_once() {
+        let (_d, mut c) = open_tmp();
+        let id = park_needs_info(&mut c, "open");
+        let AnswerOutcome::Answered { note_id, .. } =
+            answer_parked(&mut c, id, "operator", "go", 1001).unwrap()
+        else {
+            panic!("answered");
+        };
+        let tx = begin_immediate(&mut c).unwrap();
+        assert_eq!(
+            consume_pending_resume_tx(&tx, id).unwrap(),
+            Some(PendingResume::Answer { note_id })
+        );
+        assert_eq!(consume_pending_resume_tx(&tx, id).unwrap(), None);
+        tx.commit().unwrap();
+        assert!(answer_task_refs(&c, id).get(PENDING_RESUME_REF).is_none());
+
+        c.execute(
+            "UPDATE tasks SET refs=json_set(refs,'$.pending_resume',json('{\"kind\":\"bogus\"}'))
+             WHERE id=?1",
+            params![id],
+        )
+        .unwrap();
+        let tx = begin_immediate(&mut c).unwrap();
+        assert!(matches!(
+            consume_pending_resume_tx(&tx, id),
+            Err(QuorumError::Io(_))
+        ));
     }
 
     fn add_reviewer_runs(c: &Connection, task_id: i64, count: i64) {
