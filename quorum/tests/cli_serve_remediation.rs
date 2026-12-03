@@ -764,6 +764,12 @@ fn remediation_provisions_when_pr_branch_held_by_external_worktree() {
             "10",
             "--merge-checks-poll-secs",
             "30",
+            // The private global config carries no identity, so the daemon
+            // commit identity must be configured explicitly.
+            "--commit-identity-name",
+            "Quorum Test Daemon",
+            "--commit-identity-email",
+            "quorum-test-daemon@example.invalid",
         ],
         &[(
             "GIT_CONFIG_GLOBAL".to_string(),

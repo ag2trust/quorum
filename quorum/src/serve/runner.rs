@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -745,23 +745,54 @@ pub(crate) const MANAGED_RUN_REMOVED_ENV: &[&str] = &[
 
 /// The one managed-run environment policy shared by every provider spawn
 /// path. It owns a freshly created, empty, run-private `GH_CONFIG_DIR`, so an
-/// ambient `gh` login or config is unusable from the agent's shell. The
-/// directory is removed when this value drops; provider process wrappers
-/// hold it for the child's lifetime.
+/// ambient `gh` login or config is unusable from the agent's shell, and a
+/// run-private `GIT_CONFIG_GLOBAL` file seeded from the daemon's effective
+/// global git config, so `git config --global` writes from the agent never
+/// reach the host file. Both are removed when this value drops; provider
+/// process wrappers hold it for the child's lifetime.
 #[derive(Debug)]
 pub(crate) struct ManagedRunEnv {
     gh_config: tempfile::TempDir,
+    git_config: tempfile::TempDir,
 }
+
+/// File name of the run-private global git config inside its tempdir.
+const RUN_GIT_CONFIG_FILE: &str = "config";
 
 impl ManagedRunEnv {
     pub(crate) fn create() -> std::io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
+        Self::create_seeded_from(|name| std::env::var_os(name))
+    }
+
+    /// `env` is the daemon environment the host global git config is
+    /// resolved from; tests pass a fixed map instead of mutating process env.
+    fn create_seeded_from(
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Read the seed first: an unreadable host config fails the spawn
+        // before anything run-private exists.
+        let seed = host_global_git_config(&env)?;
         // Owner-only at creation: no other local user may read or seed it.
         let gh_config = tempfile::Builder::new()
             .prefix("quorum-run-gh-config-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        Ok(Self { gh_config })
+        let git_config = tempfile::Builder::new()
+            .prefix("quorum-run-git-config-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(git_config.path().join(RUN_GIT_CONFIG_FILE))?;
+        file.write_all(&seed)?;
+        file.sync_all()?;
+        Ok(Self {
+            gh_config,
+            git_config,
+        })
     }
 
     #[cfg(test)]
@@ -769,16 +800,335 @@ impl ManagedRunEnv {
         self.gh_config.path()
     }
 
+    fn git_config_file(&self) -> PathBuf {
+        self.git_config.path().join(RUN_GIT_CONFIG_FILE)
+    }
+
     /// Apply the policy. Call this after the spec's environment and every
     /// provider-specific environment edit so nothing re-adds a removed value
-    /// or overrides the private `GH_CONFIG_DIR`. The run bearer and endpoint
-    /// variables the agent MCP needs are left untouched.
+    /// or overrides the private `GH_CONFIG_DIR` / `GIT_CONFIG_GLOBAL`. The run
+    /// bearer and endpoint variables the agent MCP needs are left untouched.
     pub(crate) fn apply(&self, command: &mut Command) {
         for name in MANAGED_RUN_REMOVED_ENV {
             command.env_remove(name);
         }
         command.env("GH_CONFIG_DIR", self.gh_config.path());
+        // Wins over any provider `HOME`/`XDG_CONFIG_HOME` remap (Grok): git
+        // reads and writes only this file as its global config when set.
+        command.env("GIT_CONFIG_GLOBAL", self.git_config_file());
     }
+}
+
+/// The daemon's effective global git config, as git itself resolves it:
+/// `GIT_CONFIG_GLOBAL` alone when set; otherwise `$XDG_CONFIG_HOME/git/config`
+/// (or `$HOME/.config/git/config`) followed by `$HOME/.gitconfig`, both read
+/// when both exist (git loads both, the latter winning). Missing files
+/// contribute nothing; any other read failure is returned rather than
+/// letting the run fall back to the host file. Location-dependent include
+/// directives are rewritten so the copy resolves them as the original did.
+fn host_global_git_config(
+    env: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::io::Result<Vec<u8>> {
+    let non_empty = |name: &str| env(name).filter(|value| !value.is_empty());
+    let home = non_empty("HOME").map(PathBuf::from);
+    let sources: Vec<PathBuf> = match env("GIT_CONFIG_GLOBAL") {
+        Some(path) => vec![PathBuf::from(path)],
+        None => non_empty("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".config")))
+            .map(|config| config.join("git").join("config"))
+            .into_iter()
+            .chain(home.as_ref().map(|home| home.join(".gitconfig")))
+            .collect(),
+    };
+    let mut seed = Vec::new();
+    for source in sources {
+        let context = |error: std::io::Error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot seed run-private git config from {}: {error}",
+                    source.display()
+                ),
+            )
+        };
+        let bytes = match std::fs::read(&source) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(context(error)),
+        };
+        // Relative include paths resolve against the directory of the path
+        // git opened; `gitdir:./` patterns against its realpath directory.
+        let absolute = std::path::absolute(&source).map_err(context)?;
+        let real = std::fs::canonicalize(&source).map_err(context)?;
+        let dirs = IncludeDirs {
+            file_dir: absolute.parent().unwrap_or(Path::new("/")),
+            real_dir: real.parent().unwrap_or(Path::new("/")),
+            home: home.as_deref(),
+        };
+        let rewritten = rewrite_git_config_includes(&bytes, &dirs)
+            .map_err(|why| context(std::io::Error::new(std::io::ErrorKind::InvalidData, why)))?;
+        seed.extend_from_slice(&rewritten);
+        if !seed.is_empty() && !seed.ends_with(b"\n") {
+            seed.push(b'\n');
+        }
+    }
+    Ok(seed)
+}
+
+struct IncludeDirs<'a> {
+    file_dir: &'a Path,
+    real_dir: &'a Path,
+    home: Option<&'a Path>,
+}
+
+/// Rewrite the location-dependent parts of one git config file so a copy
+/// elsewhere (and under a remapped `HOME`) resolves them exactly as the
+/// original: relative and `~/` `include.path` / `includeIf.*.path` values,
+/// and `./` / `~/` `includeIf "gitdir[/i]:…"` patterns. Every other byte is
+/// copied verbatim. The tokenizer follows git's `config.c` parser; input git
+/// would itself reject is an error.
+fn rewrite_git_config_includes(src: &[u8], dirs: &IncludeDirs<'_>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut copied = 0;
+    let mut i = if src.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let mut include_section = false;
+    while i < src.len() {
+        let c = src[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'#' || c == b';' {
+            while i < src.len() && src[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'[' {
+            let start = i;
+            let (name, subsection) = parse_git_section_header(src, &mut i)?;
+            include_section = name == b"include" || name == b"includeif";
+            if name != b"includeif" {
+                continue;
+            }
+            let Some(condition) = subsection.and_then(|sub| rewrite_gitdir_condition(&sub, dirs))
+            else {
+                continue;
+            };
+            out.extend_from_slice(&src[copied..start]);
+            out.extend_from_slice(b"[includeIf \"");
+            for &byte in &condition {
+                if byte == b'\n' {
+                    return Err("includeIf condition contains a newline".into());
+                }
+                if byte == b'"' || byte == b'\\' {
+                    out.push(b'\\');
+                }
+                out.push(byte);
+            }
+            out.extend_from_slice(b"\"]");
+            copied = i;
+        } else if c.is_ascii_alphabetic() {
+            let name_start = i;
+            while i < src.len() && (src[i].is_ascii_alphanumeric() || src[i] == b'-') {
+                i += 1;
+            }
+            let name = &src[name_start..i];
+            while i < src.len() && (src[i] == b' ' || src[i] == b'\t') {
+                i += 1;
+            }
+            if src[i..].starts_with(b"\r\n") || i == src.len() || src[i] == b'\n' {
+                continue; // valueless boolean key
+            }
+            if src[i] != b'=' {
+                return Err(format!("bad config line at byte {i}"));
+            }
+            i += 1;
+            let value_start = i;
+            let value = parse_git_config_value(src, &mut i)?;
+            if !include_section || !name.eq_ignore_ascii_case(b"path") {
+                continue;
+            }
+            let Some(path) = absolute_include_path(&value, dirs) else {
+                continue;
+            };
+            out.extend_from_slice(&src[copied..value_start]);
+            out.extend_from_slice(b" \"");
+            for &byte in &path {
+                match byte {
+                    b'"' | b'\\' => out.extend_from_slice(&[b'\\', byte]),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    _ => out.push(byte),
+                }
+            }
+            out.push(b'"');
+            copied = i;
+        } else {
+            return Err(format!("bad config line at byte {i}"));
+        }
+    }
+    out.extend_from_slice(&src[copied..]);
+    Ok(out)
+}
+
+/// Parse `[name]`, `[name.sub]` or `[name "sub"]` starting at `src[*i] ==
+/// '['`; returns the lowercased name and the extended subsection, if any.
+fn parse_git_section_header(
+    src: &[u8],
+    i: &mut usize,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let bad = |at: usize| format!("bad config section header at byte {at}");
+    let start = *i;
+    *i += 1;
+    let mut name = Vec::new();
+    loop {
+        let &c = src.get(*i).ok_or_else(|| bad(start))?;
+        *i += 1;
+        if c == b']' {
+            return Ok((name, None));
+        }
+        if c.is_ascii_whitespace() {
+            break;
+        }
+        if !c.is_ascii_alphanumeric() && c != b'-' && c != b'.' {
+            return Err(bad(start));
+        }
+        name.push(c.to_ascii_lowercase());
+    }
+    while src
+        .get(*i)
+        .is_some_and(|&c| c.is_ascii_whitespace() && c != b'\n')
+    {
+        *i += 1;
+    }
+    if src.get(*i) != Some(&b'"') {
+        return Err(bad(start));
+    }
+    *i += 1;
+    let mut subsection = Vec::new();
+    loop {
+        let mut c = *src.get(*i).ok_or_else(|| bad(start))?;
+        *i += 1;
+        if c == b'"' {
+            break;
+        }
+        if c == b'\\' {
+            c = *src.get(*i).ok_or_else(|| bad(start))?;
+            *i += 1;
+        }
+        if c == b'\n' {
+            return Err(bad(start));
+        }
+        subsection.push(c);
+    }
+    if src.get(*i) != Some(&b']') {
+        return Err(bad(start));
+    }
+    *i += 1;
+    Ok((name, Some(subsection)))
+}
+
+/// Decode a config value starting just after `=`, leaving `*i` at its
+/// terminating newline (or end of input) so the newline is copied verbatim.
+fn parse_git_config_value(src: &[u8], i: &mut usize) -> Result<Vec<u8>, String> {
+    let start = *i;
+    let (mut quote, mut comment, mut space) = (false, false, 0usize);
+    let mut value = Vec::new();
+    while *i < src.len() {
+        let mut c = src[*i];
+        if c == b'\n' || src[*i..].starts_with(b"\r\n") {
+            break;
+        }
+        *i += 1;
+        if comment {
+            continue;
+        }
+        if c.is_ascii_whitespace() && !quote {
+            if !value.is_empty() {
+                space += 1;
+            }
+            continue;
+        }
+        if !quote && (c == b';' || c == b'#') {
+            comment = true;
+            continue;
+        }
+        value.extend(std::iter::repeat_n(b' ', std::mem::take(&mut space)));
+        if c == b'\\' {
+            c = *src.get(*i).ok_or("config value ends in a backslash")?;
+            *i += 1;
+            c = match c {
+                b'\n' => continue,
+                b'\r' if src.get(*i) == Some(&b'\n') => {
+                    *i += 1;
+                    continue;
+                }
+                b't' => b'\t',
+                b'b' => 0x08,
+                b'n' => b'\n',
+                b'\\' | b'"' => c,
+                _ => return Err(format!("bad escape in config value at byte {start}")),
+            };
+            value.push(c);
+        } else if c == b'"' {
+            quote = !quote;
+        } else {
+            value.push(c);
+        }
+    }
+    if quote {
+        return Err(format!(
+            "unterminated quote in config value at byte {start}"
+        ));
+    }
+    Ok(value)
+}
+
+/// The absolute form of a relative or `~`-based include path, or `None` when
+/// the value already resolves the same from anywhere.
+fn absolute_include_path(value: &[u8], dirs: &IncludeDirs<'_>) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let rest = match value {
+        [] | [b'/', ..] => return None,
+        [b'~'] => b"" as &[u8],
+        [b'~', b'/', rest @ ..] => rest,
+        // `~user/` and `%(prefix)/` do not depend on the file or `HOME`.
+        [b'~', ..] => return None,
+        _ if value.starts_with(b"%(prefix)/") => return None,
+        relative => {
+            let path = dirs.file_dir.join(std::ffi::OsStr::from_bytes(relative));
+            return Some(path.into_os_string().into_vec());
+        }
+    };
+    let home = dirs.home?;
+    Some(
+        home.join(std::ffi::OsStr::from_bytes(rest))
+            .into_os_string()
+            .into_vec(),
+    )
+}
+
+/// `gitdir:` / `gitdir/i:` conditions whose `./` or `~/` pattern prefix
+/// depends on the config file's location or `HOME`, made absolute.
+fn rewrite_gitdir_condition(condition: &[u8], dirs: &IncludeDirs<'_>) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let prefix_len = [b"gitdir:" as &[u8], b"gitdir/i:"]
+        .into_iter()
+        .find(|prefix| condition.starts_with(prefix))?
+        .len();
+    let (prefix, pattern) = condition.split_at(prefix_len);
+    let base = match pattern {
+        [b'.', b'/', ..] => dirs.real_dir,
+        [b'~', b'/', ..] => dirs.home?,
+        _ => return None,
+    };
+    let mut rewritten = prefix.to_vec();
+    rewritten.extend_from_slice(base.as_os_str().as_bytes());
+    // Keep the pattern's own leading `/` after the base directory.
+    rewritten.extend_from_slice(&pattern[1..]);
+    Some(rewritten)
 }
 
 /// Start a process-group leader that waits on a close-on-exec pipe before it
@@ -2060,8 +2410,248 @@ mod tests {
             ("GITHUB_ENTERPRISE_TOKEN", "ghp_ambient"),
             ("QUORUM_HOME", "/ambient/quorum-home"),
             ("GH_CONFIG_DIR", "/ambient/gh-config"),
+            ("GIT_CONFIG_GLOBAL", "/ambient/gitconfig"),
             (crate::orchestrator_mcp::TOKEN_ENV, "operator-token"),
         ]
+    }
+
+    fn env_map(pairs: &[(&str, &Path)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + use<> {
+        let map: std::collections::HashMap<String, std::ffi::OsString> = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.as_os_str().to_owned()))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    /// Run real `git` with the managed run environment applied over an
+    /// ambient one that points at `ambient_home`'s config.
+    async fn run_git(
+        run_env: &ManagedRunEnv,
+        ambient_home: &Path,
+        args: &[&str],
+    ) -> std::process::Output {
+        let mut command = Command::new("git");
+        command
+            .args(args)
+            .current_dir(ambient_home)
+            .env("HOME", ambient_home)
+            .env("XDG_CONFIG_HOME", ambient_home.join("xdg"))
+            .env("GIT_CONFIG_GLOBAL", ambient_home.join(".gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", ambient_home);
+        run_env.apply(&mut command);
+        command.output().await.unwrap()
+    }
+
+    async fn git_get(run_env: &ManagedRunEnv, ambient_home: &Path, key: &str) -> String {
+        let output = run_git(run_env, ambient_home, &["config", "--global", "--get", key]).await;
+        assert!(output.status.success(), "{key}: {output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn managed_run_git_config_is_a_private_seeded_copy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = tempfile::tempdir().unwrap();
+        let host_config = host.path().join("host-gitconfig");
+        let original = b"[user]\n\tname = Host User\n\temail = host@example.com\n\
+                         [credential]\n\thelper = store --file /tmp/host-creds\n";
+        std::fs::write(&host_config, original).unwrap();
+        let run_env = ManagedRunEnv::create_seeded_from(env_map(&[
+            ("GIT_CONFIG_GLOBAL", &host_config),
+            ("HOME", host.path()),
+        ]))
+        .unwrap();
+        let run_file = run_env.git_config_file();
+
+        // The ambient GIT_CONFIG_GLOBAL on the command (the host file) loses
+        // to the run copy, which carries the host identity and helper.
+        let ambient = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ambient.path().join(".gitconfig"),
+            b"[user]\n\tname = Ambient\n",
+        )
+        .unwrap();
+        assert_eq!(
+            git_get(&run_env, ambient.path(), "user.name").await,
+            "Host User"
+        );
+        assert_eq!(
+            git_get(&run_env, ambient.path(), "user.email").await,
+            "host@example.com"
+        );
+        assert_eq!(
+            git_get(&run_env, ambient.path(), "credential.helper").await,
+            "store --file /tmp/host-creds"
+        );
+
+        let output = run_git(
+            &run_env,
+            ambient.path(),
+            &["config", "--global", "user.name", "X"],
+        )
+        .await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(git_get(&run_env, ambient.path(), "user.name").await, "X");
+        assert_eq!(std::fs::read(&host_config).unwrap(), original);
+        assert_eq!(
+            std::fs::read(ambient.path().join(".gitconfig")).unwrap(),
+            b"[user]\n\tname = Ambient\n"
+        );
+        let copy = std::fs::read_to_string(&run_file).unwrap();
+        assert!(copy.contains("name = X"), "{copy}");
+
+        let file_mode = std::fs::metadata(&run_file).unwrap().permissions().mode();
+        assert_eq!(file_mode & 0o777, 0o600, "run git config is not 0600");
+        let dir_mode = std::fs::metadata(run_file.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "run git config dir is not 0700");
+        drop(run_env);
+        assert!(!run_file.exists(), "run git config outlived its run");
+        assert!(!run_file.parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn managed_run_git_config_reads_home_sources_and_keeps_includes_resolving() {
+        let host = tempfile::tempdir().unwrap();
+        let home = host.path();
+        std::fs::create_dir_all(home.join("xdg/git")).unwrap();
+        std::fs::create_dir_all(home.join("inc")).unwrap();
+        std::fs::write(
+            home.join("xdg/git/config"),
+            b"[user]\n\temail = xdg@example.com\n\tname = Xdg Name\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            b"[user]\n\tname = Home Name\n\
+              [include]\n\tpath = \"inc/creds\" ; relative to ~\n\
+              [include] path = ~/inc/signing\n\
+              [includeIf \"gitdir:./work/\"]\n\tpath = inc/work\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("inc/creds"), b"[credential]\n\thelper = cache\n").unwrap();
+        std::fs::write(home.join("inc/signing"), b"[gpg]\n\tformat = ssh\n").unwrap();
+        let run_env = ManagedRunEnv::create_seeded_from(env_map(&[
+            ("HOME", home),
+            ("XDG_CONFIG_HOME", &home.join("xdg")),
+        ]))
+        .unwrap();
+        let copy = std::fs::read_to_string(run_env.git_config_file()).unwrap();
+        let real_home = std::fs::canonicalize(home).unwrap();
+        assert!(
+            copy.contains(&format!("path = \"{}\"", home.join("inc/creds").display())),
+            "{copy}"
+        );
+        assert!(
+            copy.contains(&format!(
+                "[includeIf \"gitdir:{}/work/\"]",
+                real_home.display()
+            )),
+            "{copy}"
+        );
+
+        // A provider HOME/XDG remap (Grok's managed home) neither hides the
+        // seeded identity nor breaks include resolution.
+        let managed_home = tempfile::tempdir().unwrap();
+        // Both XDG and ~/.gitconfig are loaded, ~/.gitconfig last.
+        assert_eq!(
+            git_get(&run_env, managed_home.path(), "user.email").await,
+            "xdg@example.com"
+        );
+        assert_eq!(
+            git_get(&run_env, managed_home.path(), "user.name").await,
+            "Home Name"
+        );
+        let includes = |key: &'static str| {
+            let run_env = &run_env;
+            let cwd = managed_home.path().to_path_buf();
+            async move {
+                let output = run_git(
+                    run_env,
+                    &cwd,
+                    &["config", "--global", "--includes", "--get", key],
+                )
+                .await;
+                assert!(output.status.success(), "{key}: {output:?}");
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .trim_end()
+                    .to_string()
+            }
+        };
+        assert_eq!(includes("credential.helper").await, "cache");
+        assert_eq!(includes("gpg.format").await, "ssh");
+    }
+
+    #[test]
+    fn managed_run_git_config_missing_is_empty_and_unreadable_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let run_env = ManagedRunEnv::create_seeded_from(env_map(&[("HOME", home.path())])).unwrap();
+        assert_eq!(std::fs::read(run_env.git_config_file()).unwrap(), b"");
+
+        // An unreadable source (here a directory) fails the spawn loudly.
+        std::fs::create_dir(home.path().join(".gitconfig")).unwrap();
+        let error = ManagedRunEnv::create_seeded_from(env_map(&[("HOME", home.path())]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot seed run-private git config"),
+            "{error}"
+        );
+        let explicit = home.path().join(".gitconfig");
+        assert!(
+            ManagedRunEnv::create_seeded_from(env_map(&[("GIT_CONFIG_GLOBAL", &explicit)]))
+                .is_err()
+        );
+        // Malformed config git itself would reject is refused too.
+        let bad = home.path().join("bad");
+        std::fs::write(&bad, b"[include \"unterminated\n").unwrap();
+        assert!(
+            ManagedRunEnv::create_seeded_from(env_map(&[("GIT_CONFIG_GLOBAL", &bad)])).is_err()
+        );
+    }
+
+    #[test]
+    fn git_config_include_rewrite_touches_only_location_dependent_paths() {
+        let dirs = IncludeDirs {
+            file_dir: Path::new("/h"),
+            real_dir: Path::new("/real"),
+            home: Some(Path::new("/home/u")),
+        };
+        let rewrite = |src: &str| {
+            String::from_utf8(rewrite_git_config_includes(src.as_bytes(), &dirs).unwrap()).unwrap()
+        };
+        let untouched = "# c\n[user]\n\tname = a b ; c\n\tpath = rel\n[core]\n\tbare\n\
+                         [include]\n\tpath = /abs\n\tpath = %(prefix)/x\n\tpath = ~other/x\n\
+                         [includeIf \"onbranch:main\"]\n\tpath = /abs2\n\
+                         [includeIf \"gitdir:/abs/\"]\n[includeIf \"gitdir:work/\"]\n\
+                         [include.sub]\n\tpath = rel\n";
+        assert_eq!(rewrite(untouched), untouched);
+        assert_eq!(
+            rewrite("[Include]\r\n\tPATH=a\\\"b # c\r\n[x]\n"),
+            "[Include]\r\n\tPATH= \"/h/a\\\"b\"\r\n[x]\n"
+        );
+        assert_eq!(
+            rewrite("[include]\n\tpath = ~/x\n\tpath = \"sp ace\"\n"),
+            "[include]\n\tpath = \"/home/u/x\"\n\tpath = \"/h/sp ace\"\n"
+        );
+        assert_eq!(
+            rewrite("[includeIf \"gitdir/i:~/w/\"] path = w\n[includeIf \"gitdir:./p\"]\n"),
+            "[includeIf \"gitdir/i:/home/u/w/\"] path = \"/h/w\"\n[includeIf \"gitdir:/real/p\"]\n"
+        );
+        assert_eq!(
+            rewrite("[include]\n\tpath = a\\\n b\n"),
+            "[include]\n\tpath = \"/h/a b\"\n"
+        );
+        assert!(rewrite_git_config_includes(b"[include]\n\tpath = \"open\n", &dirs).is_err());
+        assert!(rewrite_git_config_includes(b"[include]\n\t9 = x\n", &dirs).is_err());
     }
 
     #[tokio::test]
@@ -2095,6 +2685,11 @@ mod tests {
             "{stdout}"
         );
         assert_eq!(env.get("gh_config_entries").copied(), Some("0"), "{stdout}");
+        assert_eq!(
+            env.get("GIT_CONFIG_GLOBAL").copied(),
+            run_env.git_config_file().to_str(),
+            "{stdout}"
+        );
         // The run envelope the HTTP/stdio agent MCP needs survives.
         assert_eq!(env.get("QUORUM_RUN_ID").copied(), Some("run-capability"));
         assert_eq!(

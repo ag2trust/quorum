@@ -164,8 +164,10 @@ and any `agent_bin` substituted for it — supersedes the earlier split of stdio
 in-container agents and a separately started `--listen` HTTP server for agents outside the
 container. The transport is stateless: every `tools/list` and tool call is authorized and resolved
 against the daemon endpoint from the bearer alone, so a live phase change (e.g., worker to rework)
-needs no push notification or control-frame handoff, and the adapter itself keeps no session
-state and is neither durable authority nor a second source of coordination state. It forwards
+needs no push notification or control-frame handoff for authority, and the adapter itself keeps
+no session state and is neither durable authority nor a second source of coordination state.
+Statelessness does not refresh a client's cached tool list, which is why a worker's advertised
+inventory is the same in both of its phases (see *Worker inventory across phases* below). It forwards
 closed typed requests to a narrow local daemon endpoint, SQLite holds every durable operation
 request and binding, and `quorum serve` executes remote GitHub work outside transactions. If the
 listener cannot bind, managed launches are refused loudly; there is no stdio fallback, and the
@@ -174,6 +176,86 @@ unaffected by this decision: they still declare `quorum agent-mcp` as their own 
 the GitHub collaboration MCP technical spec). Restricted internal model roles receive no MCP. The
 separate orchestrator MCP below has its own listener and authentication and is not implied by
 this agent interface.
+
+**CI check and job-log reads.** `pull_request_read` carries two closed methods for the gated
+pre-review and post-approval CI failure paths: `get_check_runs` pages the daemon-read check
+rollup of the bound PR's current head, and `get_job_logs` (`jobId`, as listed by a prior
+`get_check_runs` call) proves the named job is a failed Actions job on that same head before
+streaming a bounded excerpt of its log. Both reuse the method's existing target binding
+(`owner`/`repo`/`pullNumber` are checked against the run's own daemon-derived PR, never
+agent-chosen). `get_check_runs` takes the same `page`/`perPage` paging bounds as the other
+`pull_request_read` methods, but is fail-closed rather than truncating: if the rollup exceeds
+`MAX_LISTED_CHECKS` (1000) entries on any page, the whole call errors instead of returning a
+partial page. `get_job_logs` takes no paging arguments at all — it is instead bounded by
+`MAX_JOB_LOG_EXCERPT_LINES` (80) lines and `MAX_JOB_LOG_EXCERPT_BYTES` (8 KiB) rather than
+buffering a job's log whole. These caps are held independently of the
+pre-review CI gate's own failure-digest bound (`quorum_core::ci_digest::DIGEST_MAX_BYTES`,
+4096 bytes); the two are separate constants. Per-phase
+authority is the same table as every other `pull_request_read` method: available to a reviewer
+and to a rework worker (a worker run with a durable bound PR), refused to an initial worker with
+`forbidden_operation`. The agent never receives a GitHub token or calls `gh` directly; the
+daemon alone holds Repository Service credentials and performs the read. Pre-review and
+post-approval CI-failure rework feedback (`quorum/src/serve/mod.rs`) and the branch-sync
+CI-failure remediation task body (`ci_failure_task_body`, `quorum-core/src/branch_sync.rs`) tell
+the worker to use these two methods instead of falling back to `gh`.
+
+### Worker inventory across phases
+
+Decision (task #527): a worker run is advertised the **union** of the initial-worker and
+rework-worker inventories from its first `tools/list`, on both transports, and per-phase authority
+is enforced only at call time by the daemon endpoint. Reviewer and planner advertisements are
+unchanged and still equal their phase authority exactly.
+
+Root cause (**Verified**). Session Hinge-khh5 (#522) kept the initial-worker inventory through
+pre-review CI rework because the client never re-listed, not because the phase was derived
+wrongly:
+
+- Phase derivation is correct. `resolve_live_run_context`
+  (`quorum-core/src/capabilities.rs`) yields `ReworkWorker` for a `working`/`rework` worker task
+  whose durable PR exists, and the endpoint inventory answers that phase
+  (`capabilities.rs` unit test `resolve_live_worker_derives_initial_and_rework_context`; the HTTP test
+  `pull_request_read_and_comment_run_through_the_daemon_executor` lists and calls after the
+  task enters rework).
+- Claude is a `TurnMode::PersistentChild` (`quorum/src/serve/runner.rs`, `turn_mode`), and
+  pre-review CI remediation feeds the rework prompt into that same live process
+  (`deliver_pre_review_remediation` → `feed_worker_turn`, `quorum/src/serve/mod.rs`). No new
+  MCP session starts.
+- The HTTP transport cannot carry `notifications/tools/list_changed` and so does not advertise
+  `listChanged` (`get_info`, `quorum/src/agent_mcp.rs`); the stdio watcher
+  (`notify_phase_changes`) exists only on stdio, which Claude does not use.
+- Observed with the real Claude CLI 2.1.326 against the real daemon endpoint and HTTP listener,
+  with phase-exact advertisement temporarily restored: every Messages request across the initial
+  turn, the DB transition into rework, and the following rework turn offered exactly
+  `delivery_report_write`, `submit_work`, `react`, `task_note`. The client never re-fetched the
+  inventory, so `pull_request_read` was unavailable in rework.
+
+Why union with call-time enforcement rather than the alternatives. A phase-derivation fix has
+nothing to fix. Relying on client refresh is not possible over stateless HTTP and would leave
+correctness to provider behavior that Quorum cannot observe. A worker continued into rework can use
+only the tools it was offered at launch, so those tools have to be offered from the start.
+Advertising grants nothing: `ProtocolOperation::authorize`
+(`quorum/src/serve/agent_endpoint.rs`) re-derives the live phase on every protocol call and
+refuses an out-of-phase operation with `forbidden_operation` before anything is queued. A
+rework-only operation called by an initial worker gets the message "operation is available to a
+worker only in rework, once its pull request exists". Any other out-of-phase call (for example a
+worker calling a pending-review tool) gets "operation is not available to this run". The
+endpoint's own `inventory` answer stays phase-exact. The adapter still checks it against
+`expected_inventory`, and `advertised_operations` derives the union from it. The launch-time
+role-tool check (`AgentMcpRole::required_tools`) now requires the rework operations
+(`pull_request_read`, `add_issue_comment`, `add_reply_to_pull_request_comment`,
+`github_operation_read`, `delivery_report_write`) in both worker phases. A launch whose wiring
+could not offer them is refused before the worker spawns. The stdio `tools/list_changed` hint
+remains, but nothing depends on it.
+
+Provider-boundary evidence. The env-gated real-binary test
+`real_claude_worker_continued_into_rework_reads_check_runs_over_http_agent_mcp`
+(`quorum/tests/claude_agent_mcp_http.rs`, skipped without `claude` on PATH, no token spend via a
+local fake Messages API) runs the real CLI as one persistent stream-json worker over the HTTP
+agent MCP. While the run is an initial worker, `pull_request_read method=get_check_runs` is
+refused with the rework reason and nothing is queued. The test then moves the task into rework
+with PR 77. On the next turn, fed to the same process, the same call is executed by the daemon
+and returns the check rollup. Exactly one `github_agent_operations` row is written. The test
+passed with Claude Code 2.1.326.
 
 ## Orchestrator MCP
 
@@ -643,13 +725,29 @@ flag (see Text safety). **Output is JSON by default** (only `status` renders a h
   exponential delay, and exhausting that allowance fails the row loudly with
   `branch_sync_failed`. Restart preserves the attempt and schedule, and reconstructs an
   interrupted in-flight wait without granting another allowance. Green checks cross
-  the durable `checks` → `merging` admission before one daemon-owned `gh pr merge` call, with
-  the prepared merge SHA and target branch revalidated but no formal approval review. After a
+  the durable `checks` → `merging` admission before one daemon-owned `gh pr merge
+  --match-head-commit` call, with the prepared merge SHA and target branch revalidated. No
+  reviewer agent is involved on the clean path. When GitHub's `reviewDecision` (read with the
+  merge credential) is `REVIEW_REQUIRED`, the daemon first posts its own formal approval through
+  the reviews API with `commit_id` bound to the pinned merge SHA; the body names the sync id,
+  source/target, pinned head, and the passed CI gate. A `null` decision (unprotected target) or
+  an existing `APPROVED` decision posts no review. An unreadable decision, a head that moved, or
+  a review requirement the merge identity cannot satisfy (it authored the PR) fails without
+  approving or merging; the last case is also checked when `published` is admitted to `checks`,
+  so it fails before the CI wait. A merge GitHub refuses as policy-pending ("base branch policy
+  prohibits the merge" while the approval or checks propagate) is retried in the same pass at
+  most `MAX_POLICY_RETRIES` (3) times, each after a pause of the checks poll interval capped at
+  10s. Every retry re-validates the pinned head and base and posts no second approval once the
+  decision reads `APPROVED`. Any other refusal, or exhausting the retries, fails the row. After a
   reported merge, the daemon fetches the target, reads GitHub's immutable `mergeCommit`, and
   proves both pinned source and target tips are ancestors before `done` and
   `branch_sync_merged`. Any missing metadata or ancestry failure is loud `failed`, never
   silently done. Restart reconciliation of `merging` reads PR state: merged verifies ancestry,
-  open receives one pinned-head retry, and closed/unknown fails with evidence. `pinned` may end
+  open receives one pinned-head retry, and closed/unknown fails with evidence. When a clean-path
+  row that owns a PR fails, the daemon then closes that PR with a sync-id comment and removes the
+  `sync/<id>` branch, locally and on `origin`, plus its worktree. This step is best-effort and
+  idempotent, and its failures are logged. Drift scans treat PRs of active sync rows as
+  daemon-backed, so only an orphaned PR is reported. `pinned` may end
   `noop` or become `conflict`; `failed` and `cancelled` may end any active phase. Phase changes
   are guarded compare-and-set updates and reject backward, skipped, and same-phase writes, so
   stale or restarted executors cannot overwrite or reorder durable progress. Every terminal
@@ -657,6 +755,18 @@ flag (see Text safety). **Output is JSON by default** (only `status` renders a h
   statement, releasing the pair for a later request. Published/check/merge reconciliation yields
   to newly requested, pinned, or prepared rows so an older sync cannot starve fresh clean-path
   work.
+- Merge commit identity: the pinned sync merge and the remediation/continuation base merge
+  carry one explicit author/committer identity, passed to git through
+  `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, never ambient git config. `serve` resolves it once at
+  startup: `--commit-identity-name`/`--commit-identity-email` (both required), then the
+  restart-only `[commit_identity] name/email` serve config table (both required), then the
+  host's global git identity (`git config --global user.name`/`user.email`). Empty, whitespace-
+  padded, control-character, or angle-bracket values, and an email that is not one
+  `local@domain` token, are refused. An unresolvable or invalid identity is a usage error:
+  `serve` exits 2 before the banner or any daemon work, naming `[commit_identity]`, so a sync
+  never fails mid-merge for want of an identity. The banner logs the identity and its source.
+  Every production `WorktreeManager` comes from `ServeConfig::worktree_manager`, which applies
+  the resolved identity.
 - The daemon executes the clean path internally; no task is created merely to merge, publish,
   wait for checks, or complete a no-op. A conflict preserves the daemon-owned worktree's
   `MERGE_HEAD` and unmerged index, stays active for the later judgment task, and is never pushed.
@@ -2456,6 +2566,41 @@ return available usage, and be killed and reaped as a process group. A runner ma
 select work, change lifecycle state directly, formally approve or merge, mark a task
 done, or redefine review policy.
 
+#### Managed-run environment
+
+One policy, `runner::ManagedRunEnv`, is created per spawned provider process and is held
+by its process wrapper for the child's lifetime. Every spawn path (Claude, Codex, Grok and
+external) calls `ManagedRunEnv::apply` after the spec environment and every
+provider-specific edit, including Grok's managed `HOME`/`XDG_CONFIG_HOME` remap. Nothing
+changes the environment after that call except the process-tree marker. The policy does three things:
+
+- It removes ambient GitHub, Quorum-home and operator authority
+  (`MANAGED_RUN_REMOVED_ENV`).
+- It sets `GH_CONFIG_DIR` to a fresh, empty, owner-only (0700) directory, so an ambient
+  `gh` login is unusable.
+- It sets `GIT_CONFIG_GLOBAL` to a run-private, owner-only copy of the daemon's effective
+  global git config: a 0600 file inside a 0700 tempdir. A `git config --global` write from
+  the agent changes only that copy and never the host file. Git reads `GIT_CONFIG_GLOBAL`
+  ahead of `HOME`, so a provider `HOME` remap does not bypass the copy.
+
+The copy is seeded at spawn, using git's own global lookup in the daemon environment. If
+`GIT_CONFIG_GLOBAL` is set, only that file is read. Otherwise git reads
+`$XDG_CONFIG_HOME/git/config` (or `~/.config/git/config`) and then `~/.gitconfig`, and
+the copy contains both in that order because git loads both. Identity, `credential.helper`
+and every other setting are copied verbatim, so host credential helpers keep working. Some
+include directives depend on the file's location or on `HOME`, and these are rewritten to
+absolute paths so the copy resolves them exactly as the original did:
+
+- relative and `~/` values of `include.path` and `includeIf.*.path`;
+- `./` and `~/` patterns in `includeIf "gitdir[/i]:…"` conditions.
+
+Without this rewrite, an include such as `path = .gitconfig.local` would resolve inside the
+run tempdir and would be skipped silently. A missing host file contributes nothing, and
+having no source at all produces an empty run file. An unreadable or malformed host file
+fails the spawn loudly; the run never falls back to the host file. Both private locations
+are removed when the `ManagedRunEnv` drops at run cleanup. External runner specs may not
+map either `GH_CONFIG_DIR` or `GIT_CONFIG_GLOBAL`.
+
 ### Internal run contract
 
 Role orchestration starts a turn with the smallest provider-neutral request consumed by
@@ -4140,7 +4285,12 @@ over either environment variable.
 
 1. **Build staleness.** With `--self-update-drain`, the tick loop periodically
    (`sha_poll_interval_secs`, default 600 seconds) runs bounded
-   `git ls-remote origin <self_update_branch>` outside DB work. When the
+   `git ls-remote origin refs/heads/<self_update_branch>` outside DB work, in
+   the directory selected by `--self-update-source-dir` (default:
+   `repo_dir`). Supplying a source dir other than `repo_dir` keeps the
+   staleness comparison scoped to that directory's remote; the poll never
+   reads or compares against a different, non-quorum-managed repository
+   layered on top of the configured one. When the
    remote self-update SHA does not match the running build SHA, it requests a
    self-update drain. An unavailable remote or an unidentifiable build SHA is
    logged and leaves the daemon serving.
@@ -4168,6 +4318,25 @@ build timeout), and relaunching. A failed fast-forward or build alerts and
 relaunches the existing binary; its restart-thrash guard is bounded. Other
 daemon exit codes propagate and stop the supervisor, so a crash is never
 treated as an upgrade signal.
+
+`scripts/serve-supervisor.sh` forwards its own `REPO_DIR` to the daemon as
+`--self-update-source-dir` unless the caller already supplied that flag, so
+the daemon's staleness poll stays aligned with the checkout the supervisor
+fetches, merges, and rebuilds. The same precedence applies to
+`--self-update-branch`: a caller-supplied value passes through unchanged.
+
+Several supervisor processes sharing one checkout serialize the
+fetch/fast-forward-merge/`dev-install.sh` sequence under a lock scoped to
+that checkout's git dir (`flock(1)` on `.git/quorum-self-update.lock`, or a
+pid-file fallback at `.git/quorum-self-update.lock.pid` — created via the
+shell's own `noclobber` `O_CREAT|O_EXCL` open, not an external `mkdir`, whose
+behavior on racing `EEXIST` is unreliable across coreutils implementations —
+when `flock` is unavailable). Acquisition waits up to `QUORUM_BUILD_TIMEOUT` seconds
+(default 300); on timeout, the supervisor alerts and relaunches the old
+binary without fetching or building — it does not retry until a new
+self-update exit signals again. A no-op fast-forward merge (another
+supervisor already advanced the tree) still proceeds to `dev-install.sh` so
+this supervisor installs and verifies the binary it is about to relaunch.
 
 ### Run identity and capability enforcement
 

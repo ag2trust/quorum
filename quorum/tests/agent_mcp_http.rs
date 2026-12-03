@@ -485,6 +485,16 @@ fn note_row(db: &Path, id: i64) -> (i64, String, String) {
 
 const WORKER_SIGNALS: [&str; 3] = ["submit_work", "react", "task_note"];
 
+/// The operations advertised to a worker in either phase: the union of the
+/// initial and rework inventories.
+const WORKER_OPERATIONS: [&str; 5] = [
+    "pull_request_read",
+    "add_issue_comment",
+    "add_reply_to_pull_request_comment",
+    "github_operation_read",
+    "delivery_report_write",
+];
+
 #[test]
 fn http_listener_derives_authority_per_request_and_signals_the_daemon() {
     let root = tempfile::tempdir().unwrap();
@@ -538,25 +548,17 @@ fn http_listener_derives_authority_per_request_and_signals_the_daemon() {
         "{initialized:#}"
     );
 
-    // Inventory per phase: the daemon-derived operations, then the signals.
+    // Inventory per role: the advertised operations, then the signals. Both
+    // worker phases advertise one union inventory, because Claude never
+    // re-lists over stateless HTTP; the endpoint gates each call by phase.
     let worker_tools = list_tools(addr, "worker-cap");
     assert_eq!(
         tool_names(&worker_tools),
-        [&["delivery_report_write"][..], &WORKER_SIGNALS[..]].concat()
+        [&WORKER_OPERATIONS[..], &WORKER_SIGNALS[..]].concat()
     );
     assert_eq!(
         tool_names(&list_tools(addr, "rework-cap")),
-        [
-            &[
-                "pull_request_read",
-                "add_issue_comment",
-                "add_reply_to_pull_request_comment",
-                "github_operation_read",
-                "delivery_report_write"
-            ][..],
-            &WORKER_SIGNALS[..]
-        ]
-        .concat()
+        tool_names(&worker_tools)
     );
     let reviewer_tools = list_tools(addr, "reviewer-cap");
     assert_eq!(
@@ -766,7 +768,7 @@ fn http_listener_derives_authority_per_request_and_signals_the_daemon() {
         &endpoint,
         "worker-cap",
         "Worker",
-        &["delivery_report_write", "submit_work", "react", "task_note"],
+        &[&WORKER_OPERATIONS[..], &WORKER_SIGNALS[..]].concat(),
     );
     assert_stdio_inventory(
         &endpoint,
@@ -1581,6 +1583,10 @@ if [ "$1" = api ] && [ "$2" = --method ] && [ "$4" = repos/test/repo/issues/77/c
   printf '%s' '{{"id":4242,"html_url":"https://github.com/test/repo/pull/77#issuecomment-4242"}}'
   exit 0
 fi
+if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 77 ]; then
+  printf '%s' '{{"headRefOid":"{head}","statusCheckRollup":[{{"name":"preflight","workflowName":"CI","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/test/repo/actions/runs/5/job/6"}}]}}'
+  exit 0
+fi
 if [ "$1" = api ] && [ "$2" = 'repos/test/repo/pulls/77/files?per_page=10&page=1' ]; then
   printf '%s' '[{{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"@@ -1 +1 @@\n+x"}}]'
   exit 0
@@ -1588,7 +1594,8 @@ fi
 echo "fake gh: unsupported $*" >&2
 exit 1
 "#,
-        dir = dir.display()
+        dir = dir.display(),
+        head = "c".repeat(40),
     );
     let path = dir.join("gh");
     std::fs::write(&path, script).unwrap();
@@ -1711,13 +1718,72 @@ fn pull_request_read_and_comment_run_through_the_daemon_executor() {
     );
     assert!(is_error);
     assert_eq!(initial["code"], "forbidden_operation", "{initial:#}");
-    let operations: i64 = quorum_core::db::open(&db)
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM github_agent_operations", [], |row| {
-            row.get(0)
+    // The initial worker is advertised the CI read (one union inventory for
+    // both worker phases), but the endpoint refuses it until rework, saying
+    // why. Nothing is queued.
+    let check_runs =
+        json!({"method":"get_check_runs","owner":"test","repo":"repo","pullNumber":77});
+    let (is_error, early) = call(addr, "worker-cap", "pull_request_read", check_runs.clone());
+    assert!(is_error, "{early:#}");
+    assert_eq!(
+        early,
+        json!({
+            "code":"forbidden_operation",
+            "message":"operation is available to a worker only in rework, once its pull request exists"
         })
+    );
+    let operations = || -> i64 {
+        quorum_core::db::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM github_agent_operations", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(operations(), 2);
+
+    // Pre-review CI rework continues the same worker run (same capability,
+    // same live client, no re-listing): its PR is published and the task
+    // enters rework. The inventory it already holds is unchanged, and the
+    // CI read it was refused is now admitted and executed.
+    let listed_before: Vec<String> = tool_names(&list_tools(addr, "worker-cap"))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    quorum_core::db::open(&db)
+        .unwrap()
+        .execute(
+            r#"UPDATE tasks SET status='rework', refs='{"pr":77}', updated_at=1002 WHERE id=200"#,
+            [],
+        )
         .unwrap();
-    assert_eq!(operations, 2);
+    assert_eq!(
+        tool_names(&list_tools(addr, "worker-cap")),
+        listed_before.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    let (is_error, checks) = call(addr, "worker-cap", "pull_request_read", check_runs);
+    assert!(!is_error, "{checks:#}");
+    assert_eq!(checks["state"], "succeeded", "{checks:#}");
+    assert_eq!(checks["result"]["method"], "get_check_runs", "{checks:#}");
+    assert_eq!(checks["result"]["head_sha"], "c".repeat(40));
+    assert_eq!(
+        checks["result"]["items"][0]["name"], "preflight",
+        "{checks:#}"
+    );
+    assert_eq!(operations(), 3);
+    // Rework still never grants the reviewer's pending-review tools.
+    let (is_error, review) = call(
+        addr,
+        "worker-cap",
+        "pull_request_review_write",
+        json!({"method":"create","commitID":"c".repeat(40)}),
+    );
+    assert!(is_error, "{review:#}");
+    assert_eq!(
+        review,
+        json!({"code":"forbidden_operation","message":"operation is not available to this run"})
+    );
+    assert_eq!(operations(), 3);
 
     shell.stop();
     daemon.stop();

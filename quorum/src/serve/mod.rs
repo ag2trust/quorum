@@ -5129,9 +5129,29 @@ pub struct ServeConfig {
     /// Validated `[external_runner]` declaration, passed to every launch as
     /// `AdapterConfig.external`. `None` when the table is absent.
     pub external_runner: Option<Arc<crate::external_runner_spec::ExternalSpec>>,
+    /// Author/committer for commits the daemon's own git merges create.
+    /// Resolved once at startup by `serve_config::resolve_commit_identity`
+    /// (flag, then `[commit_identity]`, then host global git identity).
+    pub commit_identity: worktree::CommitIdentity,
+}
+
+/// Fixed identity for test `ServeConfig` fixtures.
+#[cfg(test)]
+pub(crate) fn test_commit_identity() -> worktree::CommitIdentity {
+    worktree::CommitIdentity {
+        name: "Quorum Test Daemon".into(),
+        email: "quorum-test-daemon@example.invalid".into(),
+    }
 }
 
 impl ServeConfig {
+    /// The daemon's worktree manager. Every production manager comes from
+    /// here so branch-sync and remediation/continuation base merges carry the
+    /// identity resolved at startup instead of ambient git config.
+    pub fn worktree_manager(&self) -> WorktreeManager {
+        WorktreeManager::new().with_commit_identity(self.commit_identity.clone())
+    }
+
     /// Per-graph working-children limit bound by both the dispatch listing
     /// and the authoritative claim, so the two always agree.
     pub fn graph_children_working_limit(&self) -> i64 {
@@ -6218,7 +6238,7 @@ async fn recover_late_worker_done_with_publication(
 }
 
 async fn recover_late_worker_completions(config: &ServeConfig) -> Result<()> {
-    let wt_mgr = WorktreeManager::new();
+    let wt_mgr = config.worktree_manager();
     let p = config.db_path.clone();
     let rows = tokio::task::spawn_blocking(move || -> Result<Vec<(i64, mailbox::MailboxRow)>> {
         let conn = quorum_core::db::open(&p)?;
@@ -6658,7 +6678,8 @@ fn run_drift_check_with_program(
 
     let mut conn = quorum_core::db::open(db_path)?;
     let task_prs = quorum_core::drift::task_pr_refs(&conn)?;
-    let all_backed_prs = quorum_core::drift::all_task_pr_refs(&conn)?;
+    let mut all_backed_prs = quorum_core::drift::all_task_pr_refs(&conn)?;
+    all_backed_prs.extend(quorum_core::drift::active_branch_sync_prs(&conn)?);
     let task_branches = quorum_core::drift::task_branch_allocations(&conn)?;
     let active_tasks = quorum_core::drift::active_task_ids(&conn)?;
     let drift = quorum_core::drift::detect(
@@ -12090,6 +12111,8 @@ async fn handle_pre_review_checks_failure(
     let names = failing_checks.join(", ");
     let mut feedback = format!(
         "CI checks failed before review for PR #{pr}: {names}\n\n\
+         Read the failing check details and bounded failed-job log excerpts through \
+         `pull_request_read` (`get_check_runs`, `get_job_logs`); do not fall back to `gh`.\n\n\
          Fix the failing checks, commit, and submit the existing PR again without pushing."
     );
     for digest in failed_job_digest_feedback(config, task_id, pr, head_sha, failing_checks).await {
@@ -14265,7 +14288,7 @@ async fn tick_loop_owning_doctor(
         }
     }
 
-    let wt_mgr = WorktreeManager::new();
+    let wt_mgr = config.worktree_manager();
     let mut workers: Vec<SlotState> = Vec::new();
     let mut reviewers: Vec<SlotState> = Vec::new();
     let mut branch_sync_checks = branch_sync::BranchSyncChecks::default();
@@ -16486,6 +16509,9 @@ async fn tick(
                             let reviewer_name = reviewers[ri].agent_name.clone();
                             let rework_msg = format!(
                                 "CI checks failed for PR #{pr_num}: {names}\n\n\
+                                 Read the failing check details and bounded failed-job log \
+                                 excerpts through `pull_request_read` (`get_check_runs`, \
+                                 `get_job_logs`); do not fall back to `gh`.\n\n\
                                  Fix the failing checks, commit, and submit again without pushing.",
                             );
                             let actionable_event =
@@ -35385,13 +35411,22 @@ mod tests {
         fn merge(&self, pr: i64, repo_dir: &Path, ctx: &merge::MergeContext) -> merge::MergeResult {
             self.inner.merge(pr, repo_dir, ctx)
         }
-        fn merge_without_approval(
+        fn merge_branch_sync(
             &self,
             pr: i64,
             repo_dir: &Path,
             ctx: &merge::MergeContext,
+            approval_body: &str,
         ) -> merge::MergeResult {
-            self.inner.merge_without_approval(pr, repo_dir, ctx)
+            self.inner
+                .merge_branch_sync(pr, repo_dir, ctx, approval_body)
+        }
+        fn branch_sync_approval_preflight(
+            &self,
+            pr: i64,
+            repo_dir: &Path,
+        ) -> std::result::Result<(), String> {
+            self.inner.branch_sync_approval_preflight(pr, repo_dir)
         }
         fn merge_commit_sha(&self, pr: i64, repo_dir: &Path) -> Option<String> {
             self.inner.merge_commit_sha(pr, repo_dir)
@@ -36286,6 +36321,82 @@ mod tests {
         );
     }
 
+    /// The production manager (`ServeConfig::worktree_manager`) must stamp
+    /// the startup-resolved identity on daemon sync merges, overriding the
+    /// ambient (here: repo-local) identity. The negative control proves the
+    /// fixture would expose a manager built without it.
+    #[tokio::test]
+    async fn daemon_worktree_manager_applies_resolved_identity_to_sync_merges() {
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let repo = tmp.path().join("repo");
+        git(
+            tmp.path(),
+            &["init", "--bare", "-b", "main", &bare.to_string_lossy()],
+        );
+        git(tmp.path(), &["init", "-b", "main", &repo.to_string_lossy()]);
+        git(&repo, &["config", "user.name", "Ambient Fixture"]);
+        git(&repo, &["config", "user.email", "ambient@example.invalid"]);
+        git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        git(&repo, &["commit", "--allow-empty", "-m", "root"]);
+        git(&repo, &["push", "origin", "main"]);
+        git(&repo, &["checkout", "-b", "develop"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "source only"]);
+        git(&repo, &["push", "origin", "develop"]);
+        git(&repo, &["checkout", "main"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "target only"]);
+        git(&repo, &["push", "origin", "main"]);
+
+        let config = pre_review_checks_config(tmp.path().join("quorum.db"), repo.clone());
+        let expected = test_commit_identity();
+        for (label, mgr, name, email) in [
+            (
+                "configured",
+                config.worktree_manager(),
+                expected.name.as_str(),
+                expected.email.as_str(),
+            ),
+            (
+                "negative-control",
+                WorktreeManager::new(),
+                "Ambient Fixture",
+                "ambient@example.invalid",
+            ),
+        ] {
+            let (source, target) = mgr.fetch_sync_tips(&repo, "develop", "main").await.unwrap();
+            let worktree = tmp.path().join(format!("sync-{label}"));
+            let worktree::SyncMerge::Clean { merge_sha } = mgr
+                .prepare_sync_merge(&repo, &worktree, &format!("sync/{label}"), &source, &target)
+                .await
+                .expect("sync merge")
+            else {
+                panic!("{label}: expected a clean sync merge");
+            };
+            assert_eq!(
+                git(
+                    &worktree,
+                    &["log", "-1", "--format=%an|%ae|%cn|%ce", &merge_sha]
+                ),
+                format!("{name}|{email}|{name}|{email}"),
+                "{label}: sync merge author/committer"
+            );
+        }
+    }
+
     fn pre_review_checks_config(db_path: PathBuf, repo_dir: PathBuf) -> ServeConfig {
         let profile = crate::serve_config::ModelProfile {
             runner: "codex".into(),
@@ -36348,6 +36459,7 @@ mod tests {
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
             external_runner: None,
+            commit_identity: crate::serve::test_commit_identity(),
         }
     }
 
@@ -36723,7 +36835,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // The approval-free clean path never takes over the task-owned PR.
+        // The reviewer-free clean path never takes over the task-owned PR.
         branch_sync::reconcile_one(&config, &mgr, &mut checks)
             .await
             .unwrap();
@@ -39479,6 +39591,8 @@ mod tests {
     fn pre_review_ci_base_feedback(pr: i64, names: &str) -> String {
         format!(
             "CI checks failed before review for PR #{pr}: {names}\n\n\
+             Read the failing check details and bounded failed-job log excerpts through \
+             `pull_request_read` (`get_check_runs`, `get_job_logs`); do not fall back to `gh`.\n\n\
              Fix the failing checks, commit, and submit the existing PR again without pushing."
         )
     }
@@ -40729,6 +40843,7 @@ mod tests {
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
             external_runner: None,
+            commit_identity: crate::serve::test_commit_identity(),
         }
     }
 
@@ -52267,6 +52382,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
             external_runner: None,
+            commit_identity: crate::serve::test_commit_identity(),
         }
     }
 

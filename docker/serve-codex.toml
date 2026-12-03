@@ -37,3 +37,11 @@ codex = 100
 codex = 100
 [routing.reviewer."5"]
 codex = 100
+
+# Author/committer for commits the daemon's own git merges create (branch
+# sync, continuation base merges). The image has no global git identity, so
+# `quorum serve` needs this table to start; replace it with the identity your
+# daemon merges should carry.
+[commit_identity]
+name = "Quorum"
+email = "quorum@localhost"
