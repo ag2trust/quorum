@@ -1534,6 +1534,7 @@ mod tests {
             agent_mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             review_publication: None,
             external_runner: None,
+            commit_identity: crate::serve::test_commit_identity(),
         }
     }
 

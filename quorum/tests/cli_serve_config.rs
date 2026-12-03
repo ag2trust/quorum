@@ -259,6 +259,161 @@ self_update_branch = "main"
     }
 }
 
+/// An identity-less host (empty global git config) with a configured
+/// identity starts normally and logs the identity with its source; flags
+/// override the `[commit_identity]` table.
+#[test]
+fn serve_resolves_configured_commit_identity_without_host_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+    init_git_repo(repo_dir.path());
+    let names_file = write_names_file(home.path());
+    let empty_global = home.path().join("empty-gitconfig");
+    std::fs::write(&empty_global, "").unwrap();
+
+    let init_status = Command::new(cargo_bin())
+        .env("QUORUM_HOME", home.path())
+        .env("QUORUM_REPO", "test/repo")
+        .arg("init")
+        .status()
+        .unwrap();
+    assert!(init_status.success(), "init failed");
+
+    let config_path = home.path().join("serve-identity.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "repo = \"test/repo\"\nrepo_dir = \"{}\"\nworktree_base = \"{}\"\n\
+             [commit_identity]\nname = \"File Daemon\"\nemail = \"file-daemon@example.invalid\"\n\
+             {ROUTING_POLICY}",
+            repo_dir.path().display(),
+            wt_base.path().display(),
+        ),
+    )
+    .unwrap();
+
+    for (flags, expected) in [
+        (
+            vec![],
+            "commit_identity:           File Daemon <file-daemon@example.invalid> (serve config [commit_identity])",
+        ),
+        (
+            vec![
+                "--commit-identity-name",
+                "Flag Daemon",
+                "--commit-identity-email",
+                "flag-daemon@example.invalid",
+            ],
+            "commit_identity:           Flag Daemon <flag-daemon@example.invalid> (--commit-identity-name/--commit-identity-email)",
+        ),
+    ] {
+        let sentinel = tempfile::tempdir().unwrap();
+        let sentinel_path = sentinel.path().to_string_lossy().to_string();
+        let mut child = common::test_daemon_command(cargo_bin())
+            .env("QUORUM_HOME", home.path())
+            .env("QUORUM_REPO", "test/repo")
+            .env("GIT_CONFIG_GLOBAL", &empty_global)
+            .args([
+                "serve",
+                "--config",
+                &config_path.to_string_lossy(),
+                "--names-file",
+                &names_file.to_string_lossy(),
+                "--exit-when-gone",
+                &sentinel_path,
+            ])
+            .args(&flags)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let stderr_text =
+            collect_stderr_until(&mut reader, "serving", Duration::from_secs(10)).join("");
+        drop(sentinel);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                break child.wait().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            stderr_text.contains(expected),
+            "resolved identity missing from banner:\n{stderr_text}"
+        );
+        assert!(
+            stderr_text.contains("serving"),
+            "serve must start with a configured identity:\n{stderr_text}"
+        );
+        assert!(
+            matches!(status.code(), Some(0 | 1)),
+            "serve exited with unexpected status {status}:\n{stderr_text}"
+        );
+    }
+}
+
+/// With no configured identity and no host global identity, serve refuses
+/// to start (exit 2) and names the config key, before any daemon work.
+#[test]
+fn serve_without_any_commit_identity_fails_startup_with_exit_2() {
+    let home = tempfile::tempdir().unwrap();
+    let empty_global = home.path().join("empty-gitconfig");
+    std::fs::write(&empty_global, "").unwrap();
+    let config_path = home.path().join("routing.toml");
+    std::fs::write(&config_path, ROUTING_POLICY).unwrap();
+    let base_args = [
+        "serve",
+        "--config",
+        &config_path.to_string_lossy(),
+        "--repo",
+        "test/repo",
+        "--repo-dir",
+        "/tmp/x",
+        "--worktree-base",
+        "/tmp/y",
+    ]
+    .map(String::from);
+
+    let output = Command::new(cargo_bin())
+        .env("QUORUM_HOME", home.path())
+        .env("GIT_CONFIG_GLOBAL", &empty_global)
+        .args(&base_args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot resolve the daemon commit identity")
+            && stderr.contains("[commit_identity]")
+            && stderr.contains("user.name and user.email are unset"),
+        "startup refusal must name the missing identity and config key: {stderr}"
+    );
+    assert!(
+        !stderr.contains("resolved serve config"),
+        "identity must be resolved before the daemon proceeds: {stderr}"
+    );
+
+    // Half an identity is a usage error, never combined with the host's.
+    let output = Command::new(cargo_bin())
+        .env("QUORUM_HOME", home.path())
+        .env("GIT_CONFIG_GLOBAL", &empty_global)
+        .args(&base_args)
+        .args(["--commit-identity-name", "Only Name"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--commit-identity-email"),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn serve_accepts_self_update_branch_flag() {
     let output = Command::new(cargo_bin())
