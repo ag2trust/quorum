@@ -3434,7 +3434,7 @@ fn decomposition_status(conn: &Connection, now: i64) -> Result<Option<Decomposit
              JOIN tasks t ON t.id=d.source_task_id
              LEFT JOIN role_assignments a ON a.id=d.planner_assignment_id AND a.role='planner'
              WHERE d.active=1 OR d.freeze_active=1
-                OR d.state NOT IN ('completed','cancelled')
+                OR (d.state NOT IN ('completed','cancelled') AND t.status NOT IN ('done','cancelled'))
              ORDER BY (d.active=1 OR d.freeze_active=1) DESC, d.updated_at DESC, d.id DESC
              LIMIT 1",
             [],
@@ -6235,6 +6235,121 @@ mod tests {
         let semantic = decomposition_status(&c, 100).unwrap().unwrap();
         assert!(!semantic.retryable_planning_hold);
         assert_eq!(semantic.hold_code.as_deref(), Some("scope-blocker"));
+    }
+
+    #[test]
+    fn decomposition_status_hides_inactive_graph_whose_source_is_done_or_cancelled() {
+        let (_d, mut c) = open_tmp();
+        let done_source = crate::tasks::create(
+            &mut c,
+            "A",
+            "done source",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='done' WHERE id=?1",
+            params![done_source],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_decompositions(
+                 source_task_id,state,active,freeze_active,planned_source_revision,
+                 hold_code,hold_summary,created_at,updated_at)
+             VALUES (?1,'held',0,0,1,'scope-blocker','legacy held row',100,100)",
+            params![done_source],
+        )
+        .unwrap();
+        assert!(
+            decomposition_status(&c, 100).unwrap().is_none(),
+            "a held, inactive graph whose source is already 'done' must not be rendered"
+        );
+
+        c.execute(
+            "UPDATE tasks SET status='cancelled' WHERE id=?1",
+            params![done_source],
+        )
+        .unwrap();
+        assert!(
+            decomposition_status(&c, 100).unwrap().is_none(),
+            "a held, inactive graph whose source is already 'cancelled' must not be rendered"
+        );
+    }
+
+    #[test]
+    fn decomposition_status_prefers_older_failed_source_hold_over_newer_done_source_graph() {
+        let (_d, mut c) = open_tmp();
+        let failed_source = crate::tasks::create(
+            &mut c,
+            "A",
+            "failed source",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='failed' WHERE id=?1",
+            params![failed_source],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_decompositions(
+                 source_task_id,state,active,freeze_active,planned_source_revision,
+                 operator_retry_count,hold_code,hold_summary,created_at,updated_at)
+             VALUES (?1,'held',0,0,1,1,'provider-attempts-exhausted',
+                     'bounded provider summary',100,100)",
+            params![failed_source],
+        )
+        .unwrap();
+
+        let done_source = crate::tasks::create(
+            &mut c,
+            "A",
+            "done source",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='done' WHERE id=?1",
+            params![done_source],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_decompositions(
+                 source_task_id,state,active,freeze_active,planned_source_revision,
+                 created_at,updated_at)
+             VALUES (?1,'held',0,0,1,100,500)",
+            params![done_source],
+        )
+        .unwrap();
+
+        let graph = decomposition_status(&c, 500).unwrap().unwrap();
+        assert_eq!(
+            graph.source_task_id, failed_source,
+            "the older held graph with a failed source must win over the newer stale, done-source graph"
+        );
+        assert_eq!(
+            graph.hold_code.as_deref(),
+            Some("provider-attempts-exhausted")
+        );
+        assert_eq!(graph.operator_retry_count, 1);
     }
 
     #[test]
