@@ -394,7 +394,6 @@ impl ReviewPublication {
     /// (logged) when it could not: the claim is given back, and the run
     /// stays without an owned slot, so it can never publish a pending
     /// review.
-    #[allow(dead_code)] // consumed when the ResumeReviewer feed wiring lands
     pub async fn rebind_existing(
         &self,
         claim: ProbeClaim,
