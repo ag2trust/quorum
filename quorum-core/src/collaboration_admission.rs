@@ -1220,6 +1220,120 @@ pub fn bind_reviewer_run_to_probed_slot(
     Ok(ReviewerSlotBinding::Owned(status))
 }
 
+/// Closed outcome of [`rebind_sticky_reviewer_run_to_probed_slot`]. Every
+/// non-`Owned` variant rolled the whole transaction back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StickyReviewerRebind {
+    /// The run is rebound to the new head, a new-head attempt is live, and it
+    /// owns the publication slot.
+    Owned(CollaborationAttemptStatus),
+    /// The run is no longer the live in-review reviewer for the claim's PR, or
+    /// the new head is not a 40-hex SHA.
+    RunNotRebindable,
+    /// No attempt could be resolved for the rebound run.
+    AttemptRejected(CollaborationAdmissionError),
+    /// The probe could not grant ownership to the new-head attempt.
+    SlotRejected(crate::review_publication_slots::ProbeOutcome),
+}
+
+/// The empty-probe disposition for a live sticky reviewer resumed at a new
+/// head. One `BEGIN IMMEDIATE`: move the run's launch head to `new_head_sha`,
+/// revoke the run's attempts for any other head (cancelling provably unsent
+/// rows), issue the new head's attempt, and change the probed slot to `owned`
+/// by it. A concurrent collaboration call sees either the old binding or the
+/// new head, never a mix. Any non-`Owned` result rolls everything back.
+pub fn rebind_sticky_reviewer_run_to_probed_slot(
+    conn: &mut Connection,
+    run_id: &RunCapabilityId,
+    new_head_sha: &str,
+    new_attempt_id: &CollaborationAttemptId,
+    retention_secs: i64,
+    claim: &crate::review_publication_slots::ProbeClaim,
+    now: i64,
+) -> Result<StickyReviewerRebind> {
+    use crate::review_publication_slots::{self as slots, ProbeOutcome, ProbeResult};
+    if now < 0 || retention_secs <= 0 {
+        return Err(QuorumError::Usage(
+            "collaboration attempt resolution bounds are invalid".into(),
+        ));
+    }
+    let tx = begin_immediate(conn)?;
+    if !crate::agent_runs::rebind_live_reviewer_head(
+        &tx,
+        run_id.as_str(),
+        claim.pr_number,
+        new_head_sha,
+    )? {
+        return Ok(StickyReviewerRebind::RunNotRebindable);
+    }
+    revoke_superseded_head_attempts(&tx, run_id, new_head_sha, now)?;
+    let status = match ensure_run_attempt_in_tx(
+        &tx,
+        run_id,
+        CollaborationRole::Reviewer,
+        new_attempt_id,
+        retention_secs,
+        now,
+    )? {
+        RunAttemptResolution::Bound(status) => status,
+        RunAttemptResolution::Rejected(rejection) => {
+            return Ok(StickyReviewerRebind::AttemptRejected(rejection));
+        }
+    };
+    let outcome = slots::resolve_probe_in_tx(
+        &tx,
+        claim,
+        ProbeResult::Empty {
+            new_attempt_id: status.attempt_id.as_str(),
+        },
+        now,
+    )?;
+    if !matches!(outcome, ProbeOutcome::Owned(_)) {
+        return Ok(StickyReviewerRebind::SlotRejected(outcome));
+    }
+    tx.commit()?;
+    Ok(StickyReviewerRebind::Owned(status))
+}
+
+/// Terminalize the live reviewer run's attempts bound to a head other than
+/// `head_sha`, exactly as [`revoke_superseded_generation_attempts`] does for a
+/// stale generation, so the run's next resolution issues a new-head attempt.
+fn revoke_superseded_head_attempts(
+    tx: &Connection,
+    run_id: &RunCapabilityId,
+    head_sha: &str,
+    now: i64,
+) -> Result<usize> {
+    let attempt_ids: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT attempt_id FROM github_collaboration_attempts
+             WHERE active_run_id=?1 AND role='reviewer'
+               AND state IN ('active','awaiting_resume') AND head_sha IS NOT ?2",
+        )?;
+        let rows = statement
+            .query_map(params![run_id.as_str(), head_sha], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for attempt_id in &attempt_ids {
+        tx.execute(
+            "UPDATE github_collaboration_attempts
+             SET state='revoked', active_run_id=NULL, expires_at=MIN(expires_at, ?2),
+                 updated_at=?2
+             WHERE attempt_id=?1 AND state IN ('active','awaiting_resume')",
+            params![attempt_id, now],
+        )?;
+        cancel_unsent_operations(tx, attempt_id, now)?;
+    }
+    if !attempt_ids.is_empty() {
+        crate::review_publication_slots::sync_in_tx(tx, now)?;
+    }
+    Ok(attempt_ids.len())
+}
+
 /// Adopt an interrupted attempt only for a freshly issued live capability that
 /// carries the same complete logical-turn binding. This never inserts a second
 /// row: the guarded update moves `awaiting_resume` back to `active`.
@@ -3156,6 +3270,225 @@ mod tests {
             )
         );
         assert_eq!(attempt_rows(&conn).len(), 1);
+    }
+
+    const NEW_HEAD: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+    /// A live reviewer bound at `REVIEW_SHA` with an active old-head attempt
+    /// and a held probe claim on its PR's publication slot.
+    fn sticky_rebind_fixture() -> (
+        tempfile::TempDir,
+        Connection,
+        crate::review_publication_slots::ProbeClaim,
+    ) {
+        use crate::review_publication_slots::{begin_probe, ProbeStart, PublisherScope};
+        let (dir, mut conn) = open_tmp();
+        insert_live_reviewer(&mut conn, "run-review");
+        assert_eq!(
+            bound_id(&ensure(
+                &mut conn,
+                "run-review",
+                CollaborationRole::Reviewer,
+                "att-r",
+                20
+            )),
+            "att-r"
+        );
+        let scope = PublisherScope::new("scope-1").unwrap();
+        let claim = match begin_probe(&mut conn, &scope, WORKER_PR, 3, 21).unwrap() {
+            ProbeStart::Claimed(claim) => claim,
+            other => panic!("expected a probe claim: {other:?}"),
+        };
+        (dir, conn, claim)
+    }
+
+    fn rebind(
+        conn: &mut Connection,
+        head: &str,
+        claim: &crate::review_publication_slots::ProbeClaim,
+    ) -> StickyReviewerRebind {
+        rebind_sticky_reviewer_run_to_probed_slot(
+            conn,
+            &RunCapabilityId::new("run-review").unwrap(),
+            head,
+            &CollaborationAttemptId::new("att-r2").unwrap(),
+            1_000,
+            claim,
+            22,
+        )
+        .unwrap()
+    }
+
+    fn launch_head(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT review_head_sha FROM agent_runs WHERE review_cap_run_id='run-review'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn slot_row(conn: &Connection) -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT state, attempt_id FROM github_review_publication_slots WHERE pr_number=?1",
+            [WORKER_PR],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn assert_sticky_rebind_rolled_back(conn: &Connection) {
+        assert_eq!(launch_head(conn), REVIEW_SHA);
+        assert_eq!(
+            attempt_rows(conn),
+            vec![(
+                "att-r".into(),
+                0,
+                "active".into(),
+                Some("run-review".into()),
+                20,
+                20
+            )]
+        );
+        assert_eq!(slot_row(conn), ("probing".into(), None));
+        assert_eq!(count_errors(conn), 0);
+    }
+
+    #[test]
+    fn sticky_reviewer_rebind_moves_head_supersedes_attempt_and_owns_slot_atomically() {
+        let (_dir, mut conn, claim) = sticky_rebind_fixture();
+        let status = match rebind(&mut conn, NEW_HEAD, &claim) {
+            StickyReviewerRebind::Owned(status) => status,
+            other => panic!("expected ownership: {other:?}"),
+        };
+        assert_eq!(status.attempt_id.as_str(), "att-r2");
+        assert_eq!(launch_head(&conn), NEW_HEAD);
+        assert_eq!(
+            attempt_rows(&conn),
+            vec![
+                ("att-r".into(), 0, "revoked".into(), None, 20, 22),
+                (
+                    "att-r2".into(),
+                    0,
+                    "active".into(),
+                    Some("run-review".into()),
+                    22,
+                    22
+                ),
+            ]
+        );
+        let new_attempt_head: Option<String> = conn
+            .query_row(
+                "SELECT head_sha FROM github_collaboration_attempts WHERE attempt_id='att-r2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_attempt_head.as_deref(), Some(NEW_HEAD));
+        assert_eq!(slot_row(&conn), ("owned".into(), Some("att-r2".into())));
+        // The capability's review revision follows the rebind.
+        let context =
+            crate::capabilities::resolve_live_run_context(&conn, "run-review", "reviewer").unwrap();
+        assert_eq!(context.review_revision.as_deref(), Some(NEW_HEAD));
+        // The run's later resolution reuses the new-head attempt.
+        assert_eq!(
+            bound_id(&ensure(
+                &mut conn,
+                "run-review",
+                CollaborationRole::Reviewer,
+                "att-r3",
+                23
+            )),
+            "att-r2"
+        );
+        assert_eq!(count_errors(&conn), 0);
+    }
+
+    #[test]
+    fn sticky_reviewer_rebind_rejects_an_ended_run_without_writing() {
+        let (_dir, mut conn, claim) = sticky_rebind_fixture();
+        conn.execute(
+            "UPDATE agent_runs SET ended_at=21 WHERE review_cap_run_id='run-review'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            rebind(&mut conn, NEW_HEAD, &claim),
+            StickyReviewerRebind::RunNotRebindable
+        );
+        conn.execute(
+            "UPDATE agent_runs SET ended_at=NULL WHERE review_cap_run_id='run-review'",
+            [],
+        )
+        .unwrap();
+        assert_sticky_rebind_rolled_back(&conn);
+    }
+
+    #[test]
+    fn sticky_reviewer_rebind_rejects_a_task_outside_this_reviewers_review() {
+        for (column, value) in [("status", "rework"), ("reviewer", "Other")] {
+            let (_dir, mut conn, claim) = sticky_rebind_fixture();
+            conn.execute(&format!("UPDATE tasks SET {column}=?1 WHERE id=3"), [value])
+                .unwrap();
+            assert_eq!(
+                rebind(&mut conn, NEW_HEAD, &claim),
+                StickyReviewerRebind::RunNotRebindable,
+                "{column}={value}"
+            );
+            assert_sticky_rebind_rolled_back(&conn);
+        }
+    }
+
+    #[test]
+    fn sticky_reviewer_rebind_rejects_an_invalid_head_or_foreign_pr() {
+        let (_dir, mut conn, claim) = sticky_rebind_fixture();
+        for head in ["", "abc", &"g".repeat(40), &"a".repeat(41)] {
+            assert_eq!(
+                rebind(&mut conn, head, &claim),
+                StickyReviewerRebind::RunNotRebindable,
+                "{head}"
+            );
+        }
+        let mut foreign = claim.clone();
+        foreign.pr_number = WORKER_PR + 1;
+        assert_eq!(
+            rebind(&mut conn, NEW_HEAD, &foreign),
+            StickyReviewerRebind::RunNotRebindable
+        );
+        assert_sticky_rebind_rolled_back(&conn);
+    }
+
+    #[test]
+    fn sticky_reviewer_rebind_rolls_back_when_the_slot_is_not_owned() {
+        use crate::review_publication_slots::ProbeOutcome;
+        let (_dir, mut conn, claim) = sticky_rebind_fixture();
+        let mut stale = claim.clone();
+        stale.cycle += 1;
+        assert_eq!(
+            rebind(&mut conn, NEW_HEAD, &stale),
+            StickyReviewerRebind::SlotRejected(ProbeOutcome::Lost)
+        );
+        assert_sticky_rebind_rolled_back(&conn);
+        // The held claim still grants ownership afterwards.
+        assert!(matches!(
+            rebind(&mut conn, NEW_HEAD, &claim),
+            StickyReviewerRebind::Owned(_)
+        ));
+    }
+
+    #[test]
+    fn sticky_reviewer_rebind_rolls_back_when_the_attempt_is_rejected() {
+        let (_dir, mut conn, claim) = sticky_rebind_fixture();
+        conn.execute(
+            "UPDATE run_capabilities SET revoked_at=21 WHERE run_id='run-review'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            rebind(&mut conn, NEW_HEAD, &claim),
+            StickyReviewerRebind::AttemptRejected(CollaborationAdmissionError::CapabilityRejected)
+        );
+        assert_sticky_rebind_rolled_back(&conn);
     }
 
     #[test]
