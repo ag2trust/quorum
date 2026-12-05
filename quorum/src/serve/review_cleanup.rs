@@ -55,7 +55,7 @@ use std::time::Duration;
 
 use quorum_core::collaboration_admission::{
     self, CollaborationAttemptId, GithubSendState, ReviewerSlotBinding, RunCapabilityId,
-    MAX_GITHUB_MARKER_BYTES,
+    StickyReviewerRebind, MAX_GITHUB_MARKER_BYTES,
 };
 use quorum_core::error::{QuorumError, Result};
 use quorum_core::review_publication_slots::{
@@ -378,6 +378,76 @@ impl ReviewPublication {
                 Ok(false)
             }
             ReviewerSlotBinding::SlotRejected(outcome) => {
+                log(&format!(
+                    "review publication: PR #{} slot ownership refused ({outcome:?}); \
+                     the reviewer cannot publish a pending review",
+                    claim.pr_number
+                ));
+                self.abandon(claim).await;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Rebind a live sticky reviewer run to a new head and make its new-head
+    /// attempt the owner of the probed slot in one transaction. `false`
+    /// (logged) when it could not: the claim is given back, and the run
+    /// stays without an owned slot, so it can never publish a pending
+    /// review.
+    #[allow(dead_code)] // consumed when the ResumeReviewer feed wiring lands
+    pub async fn rebind_existing(
+        &self,
+        claim: ProbeClaim,
+        run_id: &str,
+        new_head_sha: &str,
+    ) -> Result<bool> {
+        let run_id = RunCapabilityId::new(run_id.to_string())?;
+        let run_id_display = run_id.as_str().to_string();
+        let new_head_sha = new_head_sha.to_string();
+        let attempt_id = CollaborationAttemptId::new(format!("att-{}", uuid::Uuid::new_v4()))?;
+        let bound_claim = claim.clone();
+        let rebind = self
+            .db(move |conn| {
+                collaboration_admission::rebind_sticky_reviewer_run_to_probed_slot(
+                    conn,
+                    &run_id,
+                    &new_head_sha,
+                    &attempt_id,
+                    super::agent_endpoint::ATTEMPT_RETENTION_SECS,
+                    &bound_claim,
+                    now_unix(),
+                )
+            })
+            .await;
+        let rebind = match rebind {
+            Ok(rebind) => rebind,
+            Err(error) => {
+                // The rebind rolled back; never leave the claim in flight.
+                self.abandon(claim).await;
+                return Err(error);
+            }
+        };
+        match rebind {
+            StickyReviewerRebind::Owned(_) => Ok(true),
+            StickyReviewerRebind::RunNotRebindable => {
+                log(&format!(
+                    "review publication: PR #{} run {run_id_display} is no longer a rebindable \
+                     live reviewer; the reviewer cannot publish a pending review",
+                    claim.pr_number
+                ));
+                self.abandon(claim).await;
+                Ok(false)
+            }
+            StickyReviewerRebind::AttemptRejected(rejection) => {
+                log(&format!(
+                    "review publication: PR #{} reviewer attempt unavailable ({rejection:?}); \
+                     the reviewer cannot publish a pending review",
+                    claim.pr_number
+                ));
+                self.abandon(claim).await;
+                Ok(false)
+            }
+            StickyReviewerRebind::SlotRejected(outcome) => {
                 log(&format!(
                     "review publication: PR #{} slot ownership refused ({outcome:?}); \
                      the reviewer cannot publish a pending review",
@@ -1648,6 +1718,92 @@ mod tests {
             .unwrap();
         assert_eq!(attempts, 0, "the attempt insert rolled back");
         assert!(h.slot().is_none(), "the unbound probe was given back");
+    }
+
+    /// R1's slot is cleaned up (same mechanism as the R1->R2 handoff), then
+    /// the fresh claim rebinds R2 — already live and launched at head A —
+    /// to head B, instead of a plain [`ReviewPublication::bind`] of a brand
+    /// new run.
+    async fn cleared_claim_after_handoff(h: &Harness) -> ProbeClaim {
+        let publication = h.publication(Arc::new(FakeRepositoryService::scripted([])));
+        publication.retire_for_handoff("run-r1").await;
+        let slot = h.slot().unwrap();
+        assert_eq!(slot.state, SlotState::CleanupRequired, "{slot:?}");
+
+        let service = Arc::new(FakeRepositoryService::scripted([
+            FakeOutcome::Apply, // cleanup: list (empty, create never sent)
+            FakeOutcome::Apply, // fresh probe: list
+        ]));
+        let publication = h.publication(service.clone());
+        let Barrier::Clear(claim) = publication.probe_before_provision(TASK, PR).await.unwrap()
+        else {
+            panic!("the barrier clears once R1's slot is cleaned");
+        };
+        assert_eq!(mutations(&service), vec!["list", "list"]);
+        claim
+    }
+
+    #[tokio::test]
+    async fn rebind_existing_moves_a_live_reviewer_to_a_new_head_and_owns_the_slot() {
+        let h = Harness::new();
+        let r1_attempt = provision_first(&h, "run-r1", "Reviewer-R1").await;
+        let claim = cleared_claim_after_handoff(&h).await;
+
+        // R2 is already live, launched and bound at head A.
+        h.live_reviewer("run-r2", "Reviewer-R2", SHA);
+        let publication = h.publication(Arc::new(FakeRepositoryService::scripted([])));
+        assert!(publication
+            .rebind_existing(claim, "run-r2", OTHER_SHA)
+            .await
+            .unwrap());
+        let slot = h.slot().unwrap();
+        assert_eq!(slot.state, SlotState::Owned);
+        let new_attempt = h.attempt_for_run("run-r2");
+        assert_ne!(new_attempt, r1_attempt);
+        assert_eq!(slot.attempt_id.as_deref(), Some(new_attempt.as_str()));
+        assert_ne!(h.marker(&new_attempt), h.marker(&r1_attempt));
+        let head: String = h
+            .conn()
+            .query_row(
+                "SELECT review_head_sha FROM agent_runs WHERE review_cap_run_id='run-r2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(head, OTHER_SHA, "the run moved from head A to head B");
+    }
+
+    #[tokio::test]
+    async fn rebind_existing_without_a_rebindable_run_writes_nothing_and_gives_the_claim_back() {
+        let h = Harness::new();
+        let r1_attempt = provision_first(&h, "run-r1", "Reviewer-R1").await;
+        let claim = cleared_claim_after_handoff(&h).await;
+
+        // No run named "run-unknown" was ever provisioned: the rebind
+        // primitive rejects it and the claim is given back.
+        let publication = h.publication(Arc::new(FakeRepositoryService::scripted([])));
+        assert!(!publication
+            .rebind_existing(claim, "run-unknown", OTHER_SHA)
+            .await
+            .unwrap());
+        let new_attempts: i64 = h
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM github_collaboration_attempts WHERE attempt_id<>?1",
+                [&r1_attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_attempts, 0, "no new attempt was written");
+        assert!(h.slot().is_none(), "the unbound probe was given back");
+
+        // A later probe can claim the slot again.
+        let service = Arc::new(FakeRepositoryService::scripted([FakeOutcome::Apply]));
+        let publication = h.publication(service.clone());
+        assert!(matches!(
+            publication.probe_before_provision(TASK, PR).await.unwrap(),
+            Barrier::Clear(_)
+        ));
     }
 
     #[tokio::test]
