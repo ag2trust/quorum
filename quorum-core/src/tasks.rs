@@ -8199,7 +8199,21 @@ pub fn close_manual(
         [id],
         |row| row.get(0),
     )?;
-    if active_graph_source {
+    // A held, inactive graph is terminated with its source below, but only
+    // once no member is left unfinished; otherwise closing the source would
+    // strand those members, so route the operator to source-graph cancellation.
+    let held_graph_with_unfinished_members: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM task_decompositions d
+             WHERE d.source_task_id=?1 AND d.state='held' AND d.active=0
+               AND d.freeze_active=0
+               AND {})",
+            crate::decomposition::graph_has_unfinished_members_sql("d.id")
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    if active_graph_source || held_graph_with_unfinished_members {
         return Err(QuorumError::Usage(
             "active decomposition sources cannot be manually closed; cancel the source graph"
                 .into(),
@@ -8244,6 +8258,7 @@ pub fn close_manual(
         now,
     )?;
     crate::decomposition::complete_graph_after_manual_close(&tx, id, now)?;
+    crate::decomposition::cancel_held_graph_after_source_manual_close(&tx, id, now)?;
     let mut task = tx.query_row(
         &format!("SELECT {COLS} FROM tasks WHERE id=?1"),
         params![id],
@@ -13011,6 +13026,301 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unblocked, 0);
+    }
+
+    fn insert_held_graph(c: &Connection, source: i64, hold_code: &str, updated_at: i64) -> i64 {
+        c.execute(
+            "INSERT INTO task_decompositions(
+                 source_task_id,state,active,freeze_active,planned_source_revision,
+                 hold_code,hold_summary,created_at,updated_at)
+             VALUES (?1,'held',0,0,1,?2,'bounded hold summary',?3,?3)",
+            params![source, hold_code, updated_at],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    /// Every row a rejected manual close must leave untouched.
+    fn close_manual_snapshot(c: &Connection) -> String {
+        c.query_row(
+            "SELECT json_object(
+                 'tasks',(SELECT json_group_array(json_array(id,status,assignee,updated_at,
+                                                           completion_provenance,refs))
+                          FROM tasks),
+                 'graphs',(SELECT json_group_array(json_array(id,state,active,freeze_active,
+                                                            hold_code,hold_summary,updated_at))
+                           FROM task_decompositions),
+                 'members',(SELECT json_group_array(json_array(graph_id,task_id,active))
+                            FROM task_graph_members),
+                 'notes',(SELECT count(*) FROM task_notes),
+                 'events',(SELECT count(*) FROM events),
+                 'errors',(SELECT count(*) FROM errors))",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn close_manual_cancels_childless_held_graph_and_keeps_hold_evidence() {
+        let (_d, mut c) = open_tmp();
+        let source = create(
+            &mut c, "owner", "source", None, 0, None, None, None, None, 1,
+        )
+        .unwrap();
+        let graph = insert_held_graph(&c, source, "proposal-attempts-exhausted", 1);
+        assert_eq!(
+            crate::stats::stats(&c, 1, 300)
+                .unwrap()
+                .decomposition
+                .map(|view| view.graph_id),
+            Some(graph),
+            "precondition: the held graph is visible in status"
+        );
+
+        let task = close_manual(&mut c, "owner", source, "done by hand", None, 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, "done");
+
+        let row: (String, i64, i64, Option<String>, Option<String>, i64) = c
+            .query_row(
+                "SELECT state,active,freeze_active,hold_code,hold_summary,updated_at
+                 FROM task_decompositions WHERE id=?1",
+                [graph],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "cancelled".into(),
+                0,
+                0,
+                Some("proposal-attempts-exhausted".into()),
+                Some("bounded hold summary".into()),
+                50
+            )
+        );
+        let event_body: String = c
+            .query_row(
+                "SELECT body FROM events WHERE kind='task_graph_cancelled' AND subject=?1",
+                [lease_target(source)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            event_body.contains(&format!("graph #{graph}")),
+            "{event_body}"
+        );
+        assert!(
+            crate::stats::stats(&c, 50, 300)
+                .unwrap()
+                .decomposition
+                .is_none(),
+            "status must no longer report the cancelled held graph"
+        );
+        let errors: i64 = c
+            .query_row("SELECT count(*) FROM errors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn held_graph_cancellation_is_a_noop_when_the_graph_is_no_longer_held() {
+        let (_d, mut c) = open_tmp();
+        let source = create(
+            &mut c, "owner", "source", None, 0, None, None, None, None, 1,
+        )
+        .unwrap();
+        let graph = insert_held_graph(&c, source, "proposal-attempts-exhausted", 1);
+        // A concurrent writer reactivated the graph before the guarded UPDATE.
+        c.execute(
+            "UPDATE task_decompositions SET state='planning',freeze_active=1 WHERE id=?1",
+            [graph],
+        )
+        .unwrap();
+        let tx = c.transaction().unwrap();
+        let cancelled =
+            crate::decomposition::cancel_held_graph_after_source_manual_close(&tx, source, 5)
+                .unwrap();
+        tx.commit().unwrap();
+        assert!(cancelled.is_empty());
+        let (state, updated_at): (String, i64) = c
+            .query_row(
+                "SELECT state,updated_at FROM task_decompositions WHERE id=?1",
+                [graph],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((state.as_str(), updated_at), ("planning", 1));
+        let (events, errors): (i64, i64) = c
+            .query_row(
+                "SELECT (SELECT count(*) FROM events WHERE kind='task_graph_cancelled'),
+                        (SELECT count(*) FROM errors)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((events, errors), (0, 0));
+    }
+
+    #[test]
+    fn close_manual_rejects_held_graph_source_with_unfinished_members() {
+        let (_d, mut c) = open_tmp();
+        let source = create(
+            &mut c, "owner", "source", None, 0, None, None, None, None, 1,
+        )
+        .unwrap();
+        let done_member =
+            create(&mut c, "owner", "done", None, 0, None, None, None, None, 1).unwrap();
+        let open_member =
+            create(&mut c, "owner", "open", None, 0, None, None, None, None, 1).unwrap();
+        c.execute("UPDATE tasks SET status='done' WHERE id=?1", [done_member])
+            .unwrap();
+        let graph = insert_held_graph(&c, source, "generated-child-failed", 1);
+        c.execute(
+            "INSERT INTO task_graph_members(graph_id,task_id,local_key,plan_revision,active)
+             VALUES (?1,?2,'done',1,0),(?1,?3,'open',1,0)",
+            params![graph, done_member, open_member],
+        )
+        .unwrap();
+        let before = close_manual_snapshot(&c);
+
+        let error = close_manual(&mut c, "owner", source, "obsolete", None, 5).unwrap_err();
+        let QuorumError::Usage(message) = error else {
+            panic!("expected a usage rejection, got {error:?}");
+        };
+        assert_eq!(
+            message,
+            "active decomposition sources cannot be manually closed; cancel the source graph"
+        );
+        assert_eq!(
+            close_manual_snapshot(&c),
+            before,
+            "rejection must not mutate"
+        );
+    }
+
+    #[test]
+    fn close_manual_still_rejects_blocked_graph_source_without_mutation() {
+        let (_d, mut c) = open_tmp();
+        let source = create(
+            &mut c, "owner", "source", None, 0, None, None, None, None, 1,
+        )
+        .unwrap();
+        c.execute("UPDATE tasks SET status='decomposed' WHERE id=?1", [source])
+            .unwrap();
+        c.execute(
+            "INSERT INTO task_decompositions(
+                 source_task_id,state,active,freeze_active,planned_source_revision,
+                 plan_revision,accepted_plan_revision,hold_code,hold_summary,created_at,updated_at
+             ) VALUES (?1,'blocked',1,0,1,1,1,'generated-child-failed','held',1,1)",
+            [source],
+        )
+        .unwrap();
+        let before = close_manual_snapshot(&c);
+
+        let error = close_manual(&mut c, "owner", source, "obsolete", None, 5).unwrap_err();
+        assert!(matches!(error, QuorumError::Usage(_)), "{error:?}");
+        assert_eq!(
+            close_manual_snapshot(&c),
+            before,
+            "rejection must not mutate"
+        );
+    }
+
+    #[test]
+    fn close_manual_leaves_unrelated_failed_source_held_graph_retryable() {
+        let (_d, mut c) = open_tmp();
+        let failed_source = create(
+            &mut c,
+            "owner",
+            "failed source",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        let unrelated = create(
+            &mut c,
+            "owner",
+            "unrelated",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='failed' WHERE id=?1",
+            [failed_source],
+        )
+        .unwrap();
+        let max_provider = crate::decomposition::MAX_PROVIDER_FAILURES;
+        c.execute(
+            "INSERT INTO task_decompositions(
+                 source_task_id,state,planned_source_revision,provider_failures,
+                 hold_code,hold_summary,created_at,updated_at)
+             VALUES (?1,'held',1,?2,'provider-attempts-exhausted','bounded',1,1)",
+            params![failed_source, max_provider],
+        )
+        .unwrap();
+        let graph = c.last_insert_rowid();
+        for ordinal in 1..=max_provider {
+            c.execute(
+                "INSERT INTO decomposition_attempts(
+                     graph_id,source_revision,kind,ordinal,retry_generation,
+                     reason_code,summary,created_at)
+                 VALUES (?1,1,'provider',?2,0,'provider-failure','bounded',1)",
+                params![graph, ordinal],
+            )
+            .unwrap();
+        }
+        let view = crate::stats::stats(&c, 1, 300)
+            .unwrap()
+            .decomposition
+            .unwrap();
+        assert!(view.retryable_planning_hold, "precondition: retryable hold");
+
+        close_manual(&mut c, "owner", unrelated, "obsolete", None, 5)
+            .unwrap()
+            .unwrap();
+
+        let (state, updated_at): (String, i64) = c
+            .query_row(
+                "SELECT state,updated_at FROM task_decompositions WHERE id=?1",
+                [graph],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((state.as_str(), updated_at), ("held", 1));
+        let view = crate::stats::stats(&c, 5, 300)
+            .unwrap()
+            .decomposition
+            .unwrap();
+        assert_eq!(view.graph_id, graph);
+        assert_eq!(view.graph_state, "held");
+        assert!(
+            view.retryable_planning_hold,
+            "the held graph stays retryable"
+        );
     }
 
     #[test]

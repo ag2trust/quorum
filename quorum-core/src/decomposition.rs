@@ -3426,6 +3426,53 @@ pub(crate) fn complete_graph_after_manual_close(
     complete_graph_if_final_child_with_explicit_recovery(tx, task_id, now, false, false, true)
 }
 
+/// SQL predicate: some member task of the graph whose id is the SQL expression
+/// `graph_id` is not yet terminal. Manual close refuses to close the source of a
+/// held, inactive graph while this holds, and the held-graph cancellation below
+/// re-checks it under the same write transaction.
+pub(crate) fn graph_has_unfinished_members_sql(graph_id: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM task_graph_members m JOIN tasks child ON child.id=m.task_id
+                WHERE m.graph_id={graph_id} AND child.status NOT IN ('done','cancelled'))"
+    )
+}
+
+/// A held (inactive, unfrozen) graph whose source was manually closed has no
+/// remaining lifecycle path: planning retry requires a failed source. Terminate
+/// it as `cancelled` inside the caller's transaction. Unlike
+/// [`cancel_graph_in_tx`], the hold code and summary are kept as historical
+/// evidence. The guarded UPDATE makes a graph that is no longer held/inactive a
+/// clean no-op. Returns the cancelled graph ids.
+pub(crate) fn cancel_held_graph_after_source_manual_close(
+    tx: &Transaction<'_>,
+    source_task_id: i64,
+    now: i64,
+) -> Result<Vec<i64>> {
+    let cancelled: Vec<i64> = {
+        let mut stmt = tx.prepare(&format!(
+            "UPDATE task_decompositions SET state='cancelled',updated_at=?2
+             WHERE source_task_id=?1 AND state='held' AND active=0
+               AND freeze_active=0 AND NOT {}
+             RETURNING id",
+            graph_has_unfinished_members_sql("task_decompositions.id")
+        ))?;
+        let rows = stmt
+            .query_map(params![source_task_id, now], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for graph_id in &cancelled {
+        crate::events::emit(
+            tx,
+            "task_graph_cancelled",
+            &format!("task#{source_task_id}"),
+            &format!("held graph #{graph_id} cancelled after manual source close"),
+            now,
+        )?;
+    }
+    Ok(cancelled)
+}
+
 /// The explicit operator recovery path may complete a blocked graph when the
 /// persisted boundary blocker names the adopted child. For a modern structured
 /// generated-child-failed hold naming that child, it instead reactivates the
