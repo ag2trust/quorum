@@ -43,6 +43,42 @@ pub fn bind_review_launch(
     )? == 1)
 }
 
+/// Move a live sticky reviewer run's launch head to `new_head_sha`. Unlike the
+/// spawn-time bind this does not require an unbound head, so it is guarded
+/// instead on current authority: the run is the live reviewer bound to
+/// `cap_run_id` for `pr`, the capability names exactly this row when it carries
+/// an exact link, and the task is still `in-review` with this reviewer. A lost
+/// guard or an invalid SHA is a clean `false` (zero rows, nothing written).
+/// The caller holds `BEGIN IMMEDIATE` and issues the new head's collaboration
+/// attempt in the same transaction.
+pub(crate) fn rebind_live_reviewer_head(
+    conn: &Connection,
+    cap_run_id: &str,
+    pr: i64,
+    new_head_sha: &str,
+) -> Result<bool> {
+    if cap_run_id.is_empty()
+        || cap_run_id.contains('\0')
+        || pr <= 0
+        || new_head_sha.len() != 40
+        || !new_head_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(false);
+    }
+    Ok(conn.execute(
+        "UPDATE agent_runs SET review_head_sha=?3
+         WHERE review_cap_run_id=?1 AND review_pr=?2 AND role='reviewer' AND ended_at IS NULL
+           AND review_head_sha IS NOT NULL
+           AND EXISTS (SELECT 1 FROM tasks t
+                       WHERE t.id=agent_runs.task_id AND t.status='in-review'
+                         AND t.reviewer=agent_runs.agent_name)
+           AND NOT EXISTS (SELECT 1 FROM run_capabilities c
+                           WHERE c.run_id=?1 AND c.agent_run_id IS NOT NULL
+                             AND c.agent_run_id<>agent_runs.id)",
+        params![cap_run_id, pr, new_head_sha],
+    )? == 1)
+}
+
 /// Atomically create a reviewer run together with its immutable launch
 /// authority. No observer can see an authoritative run without the binding.
 #[allow(clippy::too_many_arguments)]

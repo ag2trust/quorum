@@ -1374,7 +1374,10 @@ normally.
 - **Sticky InReview:** reviewer crash/expiry does NOT leave InReview — the task stays and a
   new reviewer is spawned. Prevents review tasks from reverting to Open.
 - **Resume semantics:** rework feeds a new turn to the existing worker (ResumeWorker);
-  reviewer re-review feeds a new turn to the existing reviewer (ResumeReviewer).
+  reviewer re-review feeds a new turn to the existing reviewer (ResumeReviewer). After the
+  feed-boundary head/target checks, a sticky re-review passes the same pending-review
+  publication barrier as reviewer provisioning and rebinds the live reviewer run's launch SHA
+  to the gated head (its new-head attempt owns the publication slot) before the turn is fed.
 - **Verdict attestation (#206):** `--verdict approved` requires `--blocking 0`; any blocking
   finding requires `--verdict changes --feedback`. Unattested approvals are demoted to
   changes by the daemon.
