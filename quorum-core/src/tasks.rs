@@ -1136,7 +1136,6 @@ pub fn clear_merge_checks_snapshot(conn: &mut Connection, id: i64) -> Result<boo
     Ok(changed)
 }
 
-/// In-transaction clear used by every core transition out of `merging`.
 /// Durable marker that the pending remediation turn asks the worker to merge
 /// the PR's base. It stores the exact feedback it marks, so a later rework
 /// that rewrites the pending turn without touching this key can never inherit
@@ -1168,6 +1167,7 @@ fn mark_merge_base_remediation_tx(
     Ok(())
 }
 
+/// In-transaction clear used by every core transition out of `merging`.
 fn clear_merge_checks_tx(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn.execute(
         "UPDATE tasks SET refs=json_remove(refs, '$.merge_checks')
