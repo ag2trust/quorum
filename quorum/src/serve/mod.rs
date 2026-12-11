@@ -12661,11 +12661,15 @@ async fn resume_reviewer_after_ci(
     // CI result or persisted target can never authorize review of the wrong
     // base. Lookup outages defer the feed; task-target storage failures remain
     // abnormal daemon errors.
-    let live_target = match resolve_publication_pr_target(
+    let live_target = match resolve_publication_pr_target_with_program(
         pr,
         &config.repo_dir,
         Some(&config.repo),
         &config.merge_executor.publication_credentials(),
+        config
+            .pr_target_program
+            .as_deref()
+            .unwrap_or(Path::new("gh")),
     )
     .await
     {
@@ -12859,6 +12863,39 @@ async fn resume_reviewer_after_ci(
                 config, wt_mgr, name_pool, workers, reviewers, task_id,
             )
             .await;
+            return Ok(true);
+        }
+    }
+    // Every stale-head, target, and context guard above has passed. The
+    // sticky re-review passes the same pending-review publication barrier as
+    // provisioning and rebinds the live reviewer's launch SHA to the gated
+    // head (new-head attempt owning the slot) before it is fed, so its
+    // create/inline/submit and verdict head proof name the reviewed head.
+    // This covers Claude persistent, Codex RespawnPerTurn, and branch-sync
+    // CI-fix sticky re-reviews alike: all are fed only below.
+    let role_label = if reviewers[reviewer_index].r2_origin {
+        "R2"
+    } else {
+        "R1"
+    };
+    match sticky_rereview_publication_gate(
+        config.review_publication.as_deref(),
+        &config.db_path,
+        task_id,
+        pr,
+        role_label,
+        reviewers[reviewer_index].cap_run_id.as_deref(),
+        &gated_head_sha,
+    )
+    .await?
+    {
+        StickyRereviewPublication::Feed => {}
+        // Like a CI wait: keep the cached gate and the pending resume.
+        StickyRereviewPublication::Wait | StickyRereviewPublication::NotRebound => {
+            return Ok(false);
+        }
+        StickyRereviewPublication::Parked => {
+            pre_review_checks.remove(&task_id);
             return Ok(true);
         }
     }
@@ -26516,18 +26553,139 @@ async fn provision_reviewer(
     // on the existing durable parking path. Cleanup itself never parks,
     // transitions, or charges anything.
     if let Ok(ReviewerProvisionOutcome::PublicationSlotBlocked(reason)) = &result {
-        park_task_result(
+        park_publication_slot_blocked(
             &config.db_path,
             task_id,
             &format!(
                 "{} reviewer for PR #{pr} not provisioned: {reason}",
                 role.as_str().to_uppercase()
             ),
-            "in-review",
         )
         .await?;
     }
     result
+}
+
+/// What the pending-review publication barrier decided for one reviewer
+/// provision or sticky re-review feed.
+#[derive(Debug)]
+enum PublicationBarrierGate {
+    /// Proceed. Holds the probe claim when the barrier is configured; the
+    /// caller must bind/rebind it or give it back with `abandon`.
+    Clear(Option<quorum_core::review_publication_slots::ProbeClaim>),
+    /// Cleanup, backoff, or another holder must finish first (logged by the
+    /// barrier once per distinct reason). Nothing was allocated or fed.
+    Wait,
+    /// The slot is blocked (logged here); the caller parks the task through
+    /// [`park_publication_slot_blocked`].
+    Blocked(String),
+}
+
+/// The pending-review publication barrier shared by reviewer provisioning
+/// and the sticky re-review feed. No barrier configured is `Clear(None)`.
+async fn pass_review_publication_barrier(
+    publication: Option<&review_cleanup::ReviewPublication>,
+    task_id: i64,
+    pr: i64,
+    role_label: &str,
+    blocked_effect: &str,
+) -> Result<PublicationBarrierGate> {
+    let Some(publication) = publication else {
+        return Ok(PublicationBarrierGate::Clear(None));
+    };
+    Ok(
+        match publication.probe_before_provision(task_id, pr).await? {
+            review_cleanup::Barrier::Clear(claim) => PublicationBarrierGate::Clear(Some(claim)),
+            // Logged by the barrier once per distinct reason.
+            review_cleanup::Barrier::Wait(_) => PublicationBarrierGate::Wait,
+            review_cleanup::Barrier::Blocked(reason) => {
+                log(&format!(
+                    "{role_label}: task #{task_id} PR #{pr} {blocked_effect}: {reason}"
+                ));
+                PublicationBarrierGate::Blocked(reason)
+            }
+        },
+    )
+}
+
+/// A blocked publication slot parks the task in-review on the existing
+/// durable parking path. Cleanup itself never parks, transitions, or charges
+/// anything.
+async fn park_publication_slot_blocked(db_path: &Path, task_id: i64, reason: &str) -> Result<()> {
+    park_task_result(db_path, task_id, reason, "in-review").await?;
+    Ok(())
+}
+
+/// What the sticky re-review feed boundary may do after the publication
+/// barrier and the launch-SHA rebind.
+#[derive(Debug, PartialEq, Eq)]
+enum StickyRereviewPublication {
+    /// Barrier clear (or not configured) and, when configured, the live
+    /// reviewer run now reviews `gated_head_sha` with an owned slot: feed.
+    Feed,
+    /// The barrier must wait: do not feed; the resume stays pending.
+    Wait,
+    /// The slot is blocked and the task was parked: do not feed.
+    Parked,
+    /// The rebind was refused (claim already given back): do not feed; the
+    /// resume stays pending and the next attempt probes afresh.
+    NotRebound,
+}
+
+/// Sticky re-review publication boundary: the same pending-review barrier as
+/// provisioning, then the live reviewer run's launch revision is rebound to
+/// the gated head and its new-head attempt owns the probed slot, before the
+/// turn is fed. Callers run every stale-head/target/context guard first, so
+/// nothing is rebound for a head that moved after gating. The sticky
+/// process/session is kept.
+async fn sticky_rereview_publication_gate(
+    publication: Option<&review_cleanup::ReviewPublication>,
+    db_path: &Path,
+    task_id: i64,
+    pr: i64,
+    role_label: &str,
+    capability_run_id: Option<&str>,
+    gated_head_sha: &str,
+) -> Result<StickyRereviewPublication> {
+    let Some(publication_handle) = publication else {
+        return Ok(StickyRereviewPublication::Feed);
+    };
+    let Some(run_id) = capability_run_id else {
+        log(&format!(
+            "{role_label}: task #{task_id} PR #{pr} sticky reviewer has no capability run; \
+             re-review not fed"
+        ));
+        return Ok(StickyRereviewPublication::NotRebound);
+    };
+    match pass_review_publication_barrier(publication, task_id, pr, role_label, "re-review not fed")
+        .await?
+    {
+        PublicationBarrierGate::Wait => Ok(StickyRereviewPublication::Wait),
+        PublicationBarrierGate::Blocked(reason) => {
+            park_publication_slot_blocked(
+                db_path,
+                task_id,
+                &format!("{role_label} re-review for PR #{pr} not fed: {reason}"),
+            )
+            .await?;
+            Ok(StickyRereviewPublication::Parked)
+        }
+        PublicationBarrierGate::Clear(None) => Err(QuorumError::Io(format!(
+            "publication barrier for task #{task_id} PR #{pr} cleared without a probe claim"
+        ))),
+        // Nothing may return between the clear and the rebind: the rebind
+        // gives the claim back itself on every negative or error.
+        PublicationBarrierGate::Clear(Some(claim)) => {
+            if publication_handle
+                .rebind_existing(claim, run_id, gated_head_sha)
+                .await?
+            {
+                Ok(StickyRereviewPublication::Feed)
+            } else {
+                Ok(StickyRereviewPublication::NotRebound)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26738,27 +26896,26 @@ async fn provision_reviewer_reserved(
             return Ok(ReviewerProvisionOutcome::ProfilesCoolingDown);
         }
     };
-    // Pending-review publication barrier (first review, re-review, R1, R2,
-    // and restart recovery alike): no reviewer resource exists until the
-    // PR's publication slot is probed and the publisher has no pending draft.
-    if let Some(publication) = config.review_publication.as_ref() {
-        match publication
-            .probe_before_provision(worker.task_id, pr)
-            .await?
-        {
-            review_cleanup::Barrier::Clear(claim) => *publication_probe = Some(claim),
-            // Logged by the barrier once per distinct reason.
-            review_cleanup::Barrier::Wait(_) => {
-                return Ok(ReviewerProvisionOutcome::PublicationSlotWait);
-            }
-            review_cleanup::Barrier::Blocked(reason) => {
-                log(&format!(
-                    "{}: task #{} PR #{pr} reviewer not provisioned: {reason}",
-                    role.as_str().to_uppercase(),
-                    worker.task_id
-                ));
-                return Ok(ReviewerProvisionOutcome::PublicationSlotBlocked(reason));
-            }
+    // Pending-review publication barrier (first review, R1, R2, and restart
+    // recovery alike): no reviewer resource exists until the PR's
+    // publication slot is probed and the publisher has no pending draft. A
+    // sticky re-review passes the same barrier at its feed boundary
+    // (`sticky_rereview_publication_gate`) and rebinds its launch SHA there.
+    match pass_review_publication_barrier(
+        config.review_publication.as_deref(),
+        worker.task_id,
+        pr,
+        &role.as_str().to_uppercase(),
+        "reviewer not provisioned",
+    )
+    .await?
+    {
+        PublicationBarrierGate::Clear(claim) => *publication_probe = claim,
+        PublicationBarrierGate::Wait => {
+            return Ok(ReviewerProvisionOutcome::PublicationSlotWait);
+        }
+        PublicationBarrierGate::Blocked(reason) => {
+            return Ok(ReviewerProvisionOutcome::PublicationSlotBlocked(reason));
         }
     }
     let reviewer_name = if let Some(recovery) = &recovery {
@@ -81720,6 +81877,711 @@ exec /bin/cat '{stdout}'
         assert!(h.worker_entry().is_some());
         for reviewer in reviewers.drain(..) {
             reviewer.kill_and_reap().await;
+        }
+    }
+
+    // ── Sticky re-review publication barrier and launch-SHA rebind ───────
+
+    mod sticky_rereview_publication {
+        use super::*;
+        use crate::serve::repository_service::{
+            FakeOutcome, FakeRepositoryService, FakeReviewStore, PullRequestNumber,
+            RepositoryTarget,
+        };
+        use quorum_core::collaboration_admission as admission;
+
+        const TASK: i64 = 31;
+        const PR: i64 = 42;
+        const RUN: &str = "run-sticky";
+        const AGENT: &str = "Reviewer-A";
+        const HEAD_A: &str = "0123456789abcdef0123456789abcdef01234567";
+        const HEAD_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        const HEAD_C: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+        struct Fixture {
+            dir: tempfile::TempDir,
+            db: PathBuf,
+        }
+
+        impl Fixture {
+            /// An in-review task whose live sticky reviewer run (Codex
+            /// provider, as a RespawnPerTurn reviewer records it) was
+            /// launched at head A.
+            fn new() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("q.db");
+                let mut conn = quorum_core::db::open(&db).unwrap();
+                conn.execute(
+                    "INSERT INTO tasks(id,title,status,reviewer,created_by,created_at,updated_at,refs)
+                     VALUES (?1,'review','in-review',?2,'owner',1,1,?3)",
+                    rusqlite::params![TASK, AGENT, serde_json::json!({ "pr": PR }).to_string()],
+                )
+                .unwrap();
+                let now = now_unix();
+                quorum_core::capabilities::issue(&mut conn, RUN, TASK, AGENT, "reviewer", now)
+                    .unwrap();
+                quorum_core::agent_runs::insert_reviewer_with_launch(
+                    &conn, TASK, AGENT, "model", "high", "codex", None, now, None, RUN, PR, HEAD_A,
+                )
+                .unwrap()
+                .unwrap();
+                Self { dir, db }
+            }
+
+            fn conn(&self) -> quorum_core::Connection {
+                quorum_core::db::open(&self.db).unwrap()
+            }
+
+            fn publication(
+                &self,
+                service: Arc<FakeRepositoryService>,
+                reconciled: bool,
+            ) -> review_cleanup::ReviewPublication {
+                let target =
+                    RepositoryTarget::new(self.dir.path().to_path_buf(), Some("acme/widgets"))
+                        .unwrap();
+                let publication =
+                    review_cleanup::ReviewPublication::new(self.db.clone(), target, service)
+                        .unwrap();
+                if reconciled {
+                    publication.mark_startup_reconciled();
+                }
+                publication
+            }
+
+            fn launch_head(&self) -> String {
+                self.conn()
+                    .query_row(
+                        "SELECT review_head_sha FROM agent_runs WHERE review_cap_run_id=?1",
+                        [RUN],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            }
+
+            fn review_revision(&self) -> Option<String> {
+                quorum_core::capabilities::resolve_live_run_context(&self.conn(), RUN, "reviewer")
+                    .unwrap()
+                    .review_revision
+            }
+
+            /// `(attempt_id, head_sha, state)` of every attempt, oldest first.
+            fn attempts(&self) -> Vec<(String, Option<String>, String)> {
+                self.conn()
+                    .prepare(
+                        "SELECT attempt_id, head_sha, state FROM github_collaboration_attempts
+                         ORDER BY created_at, rowid",
+                    )
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            }
+
+            fn active_attempt(&self) -> String {
+                self.conn()
+                    .query_row(
+                        "SELECT attempt_id FROM github_collaboration_attempts
+                         WHERE active_run_id=?1 AND state='active'",
+                        [RUN],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            }
+
+            fn slot(&self) -> Option<quorum_core::review_publication_slots::SlotStatus> {
+                quorum_core::review_publication_slots::get(
+                    &self.conn(),
+                    &quorum_core::review_publication_slots::PublisherScope::new(
+                        review_cleanup::PUBLISHER_SCOPE,
+                    )
+                    .unwrap(),
+                    PR,
+                )
+                .unwrap()
+            }
+
+            fn status(&self) -> String {
+                tasks::get(&self.conn(), TASK).unwrap().unwrap().status
+            }
+
+            /// The attempt as the endpoint names it when admitting work.
+            fn attempt_request(
+                &self,
+                attempt: &str,
+            ) -> admission::CreateCollaborationAttemptRequest {
+                let (head, generation, created_at, expires_at): (Option<String>, i64, i64, i64) =
+                    self.conn()
+                        .query_row(
+                            "SELECT head_sha, lifecycle_generation, created_at, expires_at
+                             FROM github_collaboration_attempts WHERE attempt_id=?1",
+                            [attempt],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .unwrap();
+                admission::CreateCollaborationAttemptRequest::new(
+                    admission::CollaborationAttemptId::new(attempt).unwrap(),
+                    TASK,
+                    admission::CollaborationAgent::new(AGENT).unwrap(),
+                    admission::CollaborationRole::Reviewer,
+                    PR,
+                    head.map(|head| admission::ReviewerHeadSha::new(head).unwrap()),
+                    generation,
+                    admission::RunCapabilityId::new(RUN).unwrap(),
+                    created_at,
+                    expires_at,
+                )
+                .unwrap()
+            }
+
+            /// Admit one review step for `attempt` at `head` through the
+            /// real admission boundary.
+            fn admit(
+                &self,
+                attempt: &str,
+                head: &str,
+                client: &str,
+                kind: admission::GithubOperationKind,
+                body: &str,
+            ) -> admission::GithubOperationAdmissionResult {
+                let now = now_unix();
+                let attempt_id = admission::CollaborationAttemptId::new(attempt).unwrap();
+                let client = admission::ClientRequestId::new(client).unwrap();
+                let operation_id = admission::derive_operation_id(&attempt_id, &client);
+                let marker = admission::derive_github_marker(&attempt_id, &client, kind);
+                let request = admission::EnqueueGithubOperationRequest::new(
+                    operation_id,
+                    client,
+                    attempt_id,
+                    admission::RunCapabilityId::new(RUN).unwrap(),
+                    TASK,
+                    admission::CollaborationAgent::new(AGENT).unwrap(),
+                    admission::CollaborationRole::Reviewer,
+                    PR,
+                    Some(admission::ReviewerHeadSha::new(head).unwrap()),
+                    kind,
+                    admission::GithubOperationRequestJson::new(body).unwrap(),
+                    marker,
+                    now + 1_800,
+                    now,
+                    now + 3_600,
+                )
+                .unwrap();
+                admission::admit_operation(&mut self.conn(), RUN, &request, now).unwrap()
+            }
+
+            /// Admit create (commitID = `head`) / inline / COMMENT submit for
+            /// `attempt` and publish them through the real outbox executor
+            /// against the fake Repository Service.
+            async fn publish_review(
+                &self,
+                attempt: &str,
+                head: &str,
+                service: Arc<FakeRepositoryService>,
+            ) {
+                use admission::GithubOperationKind as Kind;
+                let steps = [
+                    (
+                        "create",
+                        Kind::PullRequestReviewWrite,
+                        format!(r#"{{"method":"create","commitID":"{head}"}}"#),
+                    ),
+                    (
+                        "inline",
+                        Kind::AddCommentToPendingReview,
+                        r#"{"path":"src/lib.rs","line":3,"side":"RIGHT","subjectType":"LINE","body":"finding"}"#
+                            .to_string(),
+                    ),
+                    (
+                        "submit",
+                        Kind::PullRequestReviewWrite,
+                        r###"{"method":"submit_pending","event":"COMMENT","body":"## Summary\n\nok"}"###
+                            .to_string(),
+                    ),
+                ];
+                for (client, kind, body) in &steps {
+                    let admitted = self.admit(attempt, head, client, *kind, body);
+                    assert!(
+                        matches!(
+                            admitted,
+                            admission::GithubOperationAdmissionResult::Enqueued(_)
+                        ),
+                        "{client}: {admitted:?}"
+                    );
+                }
+                let target =
+                    RepositoryTarget::new(self.dir.path().to_path_buf(), Some("acme/widgets"))
+                        .unwrap();
+                let executor = github_outbox::OutboxExecutor::new(self.db.clone(), target, service)
+                    .with_timing(Duration::from_millis(10), Duration::from_secs(5));
+                let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let running = tokio::spawn(executor.run(shutdown.clone()));
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let unsettled: i64 = self
+                        .conn()
+                        .query_row(
+                            "SELECT COUNT(*) FROM github_agent_operations
+                             WHERE attempt_id=?1 AND state IN ('queued','running')",
+                            [attempt],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    if unsettled == 0 {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "outbox did not settle"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                running.await.unwrap().unwrap();
+                let states: Vec<String> = self
+                    .conn()
+                    .prepare(
+                        "SELECT state FROM github_agent_operations WHERE attempt_id=?1
+                         ORDER BY review_sequence",
+                    )
+                    .unwrap()
+                    .query_map([attempt], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(states, ["succeeded", "succeeded", "succeeded"]);
+            }
+
+            /// Round 1: the provisioning barrier clears and the freshly
+            /// provisioned reviewer binds at head A, then its review is
+            /// published, which releases the slot.
+            async fn round_one(&self) -> String {
+                let service = Arc::new(FakeRepositoryService::scripted([FakeOutcome::Apply]));
+                let publication = self.publication(service, true);
+                let PublicationBarrierGate::Clear(Some(claim)) =
+                    pass_review_publication_barrier(Some(&publication), TASK, PR, "R1", "x")
+                        .await
+                        .unwrap()
+                else {
+                    panic!("an empty listing clears the provisioning barrier");
+                };
+                assert!(publication.bind(claim, RUN).await.unwrap());
+                let attempt_a = self.active_attempt();
+                let service = Arc::new(FakeRepositoryService::scripted([
+                    FakeOutcome::Apply,
+                    FakeOutcome::Apply,
+                    FakeOutcome::Apply,
+                ]));
+                self.publish_review(&attempt_a, HEAD_A, service).await;
+                assert!(
+                    self.slot().is_none(),
+                    "the round-1 submit released the slot"
+                );
+                attempt_a
+            }
+        }
+
+        async fn gate(
+            fixture: &Fixture,
+            publication: &review_cleanup::ReviewPublication,
+            run: Option<&str>,
+            head: &str,
+        ) -> StickyRereviewPublication {
+            sticky_rereview_publication_gate(
+                Some(publication),
+                &fixture.db,
+                TASK,
+                PR,
+                "R1",
+                run,
+                head,
+            )
+            .await
+            .unwrap()
+        }
+
+        /// The sticky round: after head B is gated the same reviewer run is
+        /// rebound to B with an owned slot, its B review posts, and its
+        /// approved verdict's head proof is accepted. A barrier wait first
+        /// leaves everything at head A until the slot clears.
+        #[tokio::test]
+        async fn sticky_rereview_waits_then_rebinds_launch_sha_and_its_review_posts() {
+            let fixture = Fixture::new();
+            let attempt_a = fixture.round_one().await;
+
+            // (a) Barrier::Wait: not fed, nothing rebound, no claim held.
+            let waiting = Arc::new(FakeRepositoryService::scripted([]));
+            let publication = fixture.publication(waiting.clone(), false);
+            assert_eq!(
+                gate(&fixture, &publication, Some(RUN), HEAD_B).await,
+                StickyRereviewPublication::Wait
+            );
+            assert!(waiting.calls().is_empty());
+            assert_eq!(fixture.launch_head(), HEAD_A);
+            assert_eq!(fixture.attempts().len(), 1);
+            assert!(fixture.slot().is_none());
+
+            // Slot clears: the same run is rebound to head B and owns it.
+            let clear = Arc::new(FakeRepositoryService::scripted([FakeOutcome::Apply]));
+            let publication = fixture.publication(clear, true);
+            assert_eq!(
+                gate(&fixture, &publication, Some(RUN), HEAD_B).await,
+                StickyRereviewPublication::Feed
+            );
+            assert_eq!(fixture.launch_head(), HEAD_B);
+            assert_eq!(fixture.review_revision().as_deref(), Some(HEAD_B));
+            let attempt_b = fixture.active_attempt();
+            assert_ne!(attempt_b, attempt_a);
+            let attempts = fixture.attempts();
+            assert_eq!(attempts.len(), 2, "{attempts:?}");
+            assert_eq!(attempts[0].0, attempt_a);
+            assert_ne!(
+                attempts[0].2, "active",
+                "the head-A attempt no longer publishes"
+            );
+            assert_eq!(
+                (
+                    attempts[1].0.as_str(),
+                    attempts[1].1.as_deref(),
+                    attempts[1].2.as_str()
+                ),
+                (attempt_b.as_str(), Some(HEAD_B), "active")
+            );
+            let slot = fixture.slot().unwrap();
+            assert_eq!(
+                slot.state,
+                quorum_core::review_publication_slots::SlotState::Owned
+            );
+            assert_eq!(slot.attempt_id.as_deref(), Some(attempt_b.as_str()));
+
+            // A head-A create is refused; the head-B sequence is claimed and
+            // posts against the fake Repository Service.
+            let stale = fixture.admit(
+                &attempt_b,
+                HEAD_A,
+                "stale-create",
+                admission::GithubOperationKind::PullRequestReviewWrite,
+                &format!(r#"{{"method":"create","commitID":"{HEAD_A}"}}"#),
+            );
+            assert!(
+                matches!(
+                    stale,
+                    admission::GithubOperationAdmissionResult::Rejected(_)
+                ),
+                "{stale:?}"
+            );
+            let service = Arc::new(FakeRepositoryService::scripted([
+                FakeOutcome::Apply,
+                FakeOutcome::Apply,
+                FakeOutcome::Apply,
+            ]));
+            fixture
+                .publish_review(&attempt_b, HEAD_B, service.clone())
+                .await;
+            let posted = &service.reviews().reviews;
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0].record.commit_id.as_deref(), Some(HEAD_B));
+            assert!(
+                fixture.slot().is_none(),
+                "the head-B submit released the slot"
+            );
+
+            // The approved verdict's head proof names head B.
+            let request = fixture.attempt_request(&attempt_b);
+            let head_a = admission::ReviewerHeadSha::new(HEAD_A).unwrap();
+            assert!(matches!(
+                admission::admit_review_verdict(
+                    &mut fixture.conn(),
+                    &request,
+                    admission::ReviewVerdictEvidence::Published {
+                        fetched_head_sha: &head_a
+                    },
+                    now_unix(),
+                )
+                .unwrap(),
+                admission::CollaborationAttemptTransitionResult::Rejected(
+                    admission::CollaborationAdmissionError::ReviewHeadMismatch
+                )
+            ));
+            let head_b = admission::ReviewerHeadSha::new(HEAD_B).unwrap();
+            let accepted = admission::admit_review_verdict(
+                &mut fixture.conn(),
+                &request,
+                admission::ReviewVerdictEvidence::Published {
+                    fetched_head_sha: &head_b,
+                },
+                now_unix(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    accepted,
+                    admission::CollaborationAttemptTransitionResult::Transitioned(_)
+                ),
+                "{accepted:?}"
+            );
+            assert_eq!(fixture.status(), "in-review");
+        }
+
+        /// (b) Barrier::Blocked: no feed, nothing rebound, and the task is
+        /// parked through the provisioning park path.
+        #[tokio::test]
+        async fn blocked_publication_slot_parks_without_feeding_or_rebinding() {
+            let fixture = Fixture::new();
+            let attempt_a = fixture.round_one().await;
+            let mut store = FakeReviewStore::default();
+            store.seed_pending(PullRequestNumber::new(PR).unwrap(), HEAD_A, "foreign draft");
+            let service =
+                Arc::new(FakeRepositoryService::scripted([FakeOutcome::Apply]).with_reviews(store));
+            let publication = fixture.publication(service, true);
+            assert_eq!(
+                gate(&fixture, &publication, Some(RUN), HEAD_B).await,
+                StickyRereviewPublication::Parked
+            );
+            // Parking is the durable `failed` + parked-refs state.
+            assert_eq!(fixture.status(), "failed");
+            let parked: i64 = fixture
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind='task_parked' AND subject=?1",
+                    [tasks::lease_target(TASK)],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(parked, 1);
+            assert_eq!(fixture.launch_head(), HEAD_A);
+            assert_eq!(fixture.attempts().len(), 1);
+            assert_eq!(fixture.attempts()[0].0, attempt_a);
+            let slot = fixture.slot().unwrap();
+            assert_eq!(
+                slot.state,
+                quorum_core::review_publication_slots::SlotState::Blocked
+            );
+        }
+
+        /// A run that can no longer be rebound gives the claim back and is
+        /// not fed; a later attempt can probe again.
+        #[tokio::test]
+        async fn refused_rebind_gives_the_claim_back_and_does_not_feed() {
+            let fixture = Fixture::new();
+            fixture.round_one().await;
+            let service = Arc::new(FakeRepositoryService::scripted([FakeOutcome::Apply]));
+            let publication = fixture.publication(service, true);
+            assert_eq!(
+                gate(&fixture, &publication, Some("run-unknown"), HEAD_B).await,
+                StickyRereviewPublication::NotRebound
+            );
+            assert_eq!(fixture.launch_head(), HEAD_A);
+            assert!(fixture.slot().is_none(), "the unbound probe was given back");
+            let publication =
+                fixture.publication(Arc::new(FakeRepositoryService::scripted([])), true);
+            assert_eq!(
+                gate(&fixture, &publication, None, HEAD_B).await,
+                StickyRereviewPublication::NotRebound
+            );
+            assert!(fixture.slot().is_none(), "no capability: no probe is taken");
+        }
+
+        /// Without a configured barrier the feed is unchanged.
+        #[tokio::test]
+        async fn unconfigured_barrier_feeds_without_rebinding() {
+            let fixture = Fixture::new();
+            assert_eq!(
+                sticky_rereview_publication_gate(
+                    None,
+                    &fixture.db,
+                    TASK,
+                    PR,
+                    "R1",
+                    Some(RUN),
+                    HEAD_B
+                )
+                .await
+                .unwrap(),
+                StickyRereviewPublication::Feed
+            );
+            assert_eq!(fixture.launch_head(), HEAD_A);
+        }
+
+        fn ready_gate(head: &str) -> HashMap<i64, PreReviewChecksEntry> {
+            HashMap::from([(
+                TASK,
+                PreReviewChecksEntry {
+                    pr: PR,
+                    head_sha: head.into(),
+                    last_head_poll: Some(std::time::Instant::now()),
+                    post_gate_validation_attempted: false,
+                    state: PreReviewChecksState::Ready,
+                    consecutive_timeouts: 0,
+                    timeout_alerted: false,
+                    head_lag_since: None,
+                    head_first_seen: std::time::Instant::now(),
+                    unregistered_alerted: false,
+                },
+            )])
+        }
+
+        async fn resume(
+            config: &ServeConfig,
+            workers: &mut Vec<SlotState>,
+            reviewers: &mut Vec<SlotState>,
+            pre_review_checks: &mut HashMap<i64, PreReviewChecksEntry>,
+        ) -> bool {
+            resume_reviewer_after_ci(
+                config,
+                &WorktreeManager::new(),
+                &mut Pool::new_generated(),
+                workers,
+                reviewers,
+                &mut LifetimeRoster::new(),
+                &mut ProfileCooldown::new(),
+                pre_review_checks,
+                TASK,
+                PR,
+            )
+            .await
+            .unwrap()
+        }
+
+        /// The real ResumeReviewer feed path (shared by Claude persistent,
+        /// Codex RespawnPerTurn, and branch-sync CI-fix sticky re-reviews):
+        /// a barrier wait keeps the resume pending with the reviewer unfed
+        /// and unbound; once the slot clears the same reviewer slot is
+        /// rebound to the gated head before its turn is fed.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn resume_feed_waits_on_barrier_then_rebinds_before_feeding() {
+            let fixture = Fixture::new();
+            fixture.round_one().await;
+            {
+                let mut conn = fixture.conn();
+                assert!(tasks::resolve_target_branch(&mut conn, TASK, "main", 101).unwrap());
+                pr_targets::upsert(&mut conn, TASK, PR, "daemon/worker-t31", HEAD_B, false)
+                    .unwrap();
+            }
+            let executor = Arc::new(ResumeHeadPollingExecutor {
+                heads: std::sync::Mutex::new(
+                    [Some(HEAD_B.to_string()), Some(HEAD_B.to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                head_calls: std::sync::atomic::AtomicUsize::new(0),
+                wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut config =
+                pre_review_checks_config(fixture.db.clone(), fixture.dir.path().into());
+            config.merge_checks_poll_secs = 60;
+            config.merge_executor = executor.clone();
+            config.repo = "test/repo".into();
+            config.pr_target_program = Some(fake_gh_returning(
+                fixture.dir.path(),
+                "gh-sticky-target",
+                &open_pr_target_json("daemon/worker-t31", HEAD_B, "main"),
+            ));
+            let waiting = Arc::new(FakeRepositoryService::scripted([]));
+            config.review_publication = Some(Arc::new(fixture.publication(waiting.clone(), false)));
+
+            // A live reviewer process that accepts fed turns.
+            let process_dir = tempfile::tempdir().unwrap();
+            let mut reviewer = claude_replay_slot(process_dir.path(), &[], "cat >/dev/null");
+            reviewer.task_id = TASK;
+            reviewer.agent_name = AGENT.into();
+            reviewer.cap_run_id = Some(RUN.into());
+            reviewer.draining = false;
+            let session = reviewer.session_id.clone();
+            let mut worker = make_dummy_slot_async().await;
+            worker.task_id = TASK;
+            let mut reviewers = vec![reviewer];
+            let mut workers = vec![worker];
+            let mut gate = ready_gate(HEAD_B);
+
+            assert!(
+                !resume(&config, &mut workers, &mut reviewers, &mut gate).await,
+                "a barrier wait keeps the resume pending"
+            );
+            assert!(waiting.calls().is_empty());
+            assert!(!reviewers[0].draining, "the reviewer was not fed");
+            assert_eq!(reviewers[0].reviewed_head_sha, None);
+            assert_eq!(fixture.launch_head(), HEAD_A);
+            assert!(gate.contains_key(&TASK), "the CI gate result is kept");
+
+            // The next scheduled head poll opens another feed attempt; the
+            // slot is now clear.
+            gate.get_mut(&TASK).unwrap().post_gate_validation_attempted = false;
+            let clear = Arc::new(FakeRepositoryService::scripted([FakeOutcome::Apply]));
+            config.review_publication = Some(Arc::new(fixture.publication(clear, true)));
+            assert!(resume(&config, &mut workers, &mut reviewers, &mut gate).await);
+            assert_eq!(fixture.launch_head(), HEAD_B);
+            assert_eq!(fixture.review_revision().as_deref(), Some(HEAD_B));
+            let slot = fixture.slot().unwrap();
+            assert_eq!(
+                slot.attempt_id.as_deref(),
+                Some(fixture.active_attempt().as_str())
+            );
+            // The same sticky reviewer process/session received the turn.
+            assert_eq!(reviewers.len(), 1);
+            assert_eq!(reviewers[0].session_id, session);
+            assert!(reviewers[0].draining, "the re-review turn was fed");
+            assert_eq!(reviewers[0].reviewed_head_sha.as_deref(), Some(HEAD_B));
+            assert!(!gate.contains_key(&TASK));
+            for slot in reviewers.drain(..).chain(workers.drain(..)) {
+                slot.kill_and_reap().await;
+            }
+        }
+
+        /// (c) A head that moves after gating is not fed and nothing is
+        /// rebound: the feed-boundary head check runs before the barrier.
+        #[tokio::test]
+        async fn head_moved_after_gate_is_not_fed_or_rebound() {
+            let fixture = Fixture::new();
+            fixture.round_one().await;
+            let service = Arc::new(FakeRepositoryService::scripted([]));
+            let executor = Arc::new(ResumeHeadPollingExecutor {
+                heads: std::sync::Mutex::new([Some(HEAD_C.to_string())].into_iter().collect()),
+                head_calls: std::sync::atomic::AtomicUsize::new(0),
+                wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut config =
+                pre_review_checks_config(fixture.db.clone(), fixture.dir.path().into());
+            config.merge_checks_poll_secs = 60;
+            config.merge_executor = executor.clone();
+            config.review_publication = Some(Arc::new(fixture.publication(service.clone(), true)));
+
+            let mut reviewer = make_dummy_slot_async().await;
+            reviewer.task_id = TASK;
+            reviewer.agent_name = AGENT.into();
+            reviewer.cap_run_id = Some(RUN.into());
+            let mut worker = make_dummy_slot_async().await;
+            worker.task_id = TASK;
+            let mut reviewers = vec![reviewer];
+            let mut workers = vec![worker];
+            let mut pre_review_checks = ready_gate(HEAD_B);
+            let completed = resume(
+                &config,
+                &mut workers,
+                &mut reviewers,
+                &mut pre_review_checks,
+            )
+            .await;
+            assert!(!completed, "the resume stays pending");
+            assert_eq!(
+                executor
+                    .head_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert!(
+                service.calls().is_empty(),
+                "no barrier probe for a moved head"
+            );
+            assert_eq!(fixture.launch_head(), HEAD_A);
+            assert_eq!(fixture.attempts().len(), 1);
+            assert!(fixture.slot().is_none());
+            assert!(!reviewers[0].draining, "the reviewer was not fed");
+            for slot in reviewers.drain(..).chain(workers.drain(..)) {
+                slot.kill_and_reap().await;
+            }
         }
     }
 }
