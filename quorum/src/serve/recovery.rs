@@ -1568,6 +1568,25 @@ mod tests {
         run_git(&repo, &["config", "user.name", "Test"]);
         run_git(&repo, &["commit", "--allow-empty", "-m", "init"]);
         run_git(&repo, &["branch", branch]);
+        // A real origin: a recovered merge-base rework refreshes origin/main
+        // with daemon credentials before its turn is fed.
+        let remote = dir.path().join("remote.git");
+        run_git(
+            dir.path(),
+            &[
+                "init",
+                "--bare",
+                "-q",
+                "--initial-branch=main",
+                "remote.git",
+            ],
+        );
+        run_git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_git(&repo, &["push", "-q", "origin", "main", branch]);
+        run_git(&repo, &["fetch", "-q", "origin"]);
         run_git(
             &repo,
             &["worktree", "add", worktree.to_str().unwrap(), branch],
@@ -2152,26 +2171,6 @@ mod tests {
     fn external_restart(record: SeededRecord, rework: bool) -> ExternalRestart {
         let mut fixture = dormant_fixture();
         let root = fixture._dir.path().to_path_buf();
-        let remote = root.join("remote.git");
-        run_git(
-            &root,
-            &[
-                "init",
-                "--bare",
-                "-q",
-                "--initial-branch=main",
-                "remote.git",
-            ],
-        );
-        run_git(
-            &fixture.config.repo_dir,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        run_git(
-            &fixture.config.repo_dir,
-            &["push", "-q", "origin", "main", "daemon/dormant-t1"],
-        );
-        run_git(&fixture.config.repo_dir, &["fetch", "-q", "origin"]);
         let obs = root.join("observe");
         std::fs::create_dir(&obs).unwrap();
         let wrapper = root.join("session-cli.sh");
