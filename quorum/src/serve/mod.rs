@@ -13522,7 +13522,7 @@ async fn rework_explicit_merge_retry(
     let p = config.db_path.clone();
     let transition = tokio::task::spawn_blocking(move || -> Result<tasks::TransitionResult> {
         let mut conn = quorum_core::db::open(&p)?;
-        tasks::rework_approved_merge(&mut conn, task_id, pr, &feedback, now_unix())
+        tasks::rework_approved_merge_base(&mut conn, task_id, pr, &feedback, now_unix())
     })
     .await
     .map_err(|error| QuorumError::Io(format!("merge retry rework join: {error}")))??;
@@ -17732,7 +17732,7 @@ async fn tick(
                                         Some(
                                             tokio::task::spawn_blocking(move || {
                                                 let mut conn = quorum_core::db::open(&p)?;
-                                                tasks::rework_approved_merge(
+                                                tasks::rework_approved_merge_base(
                                                     &mut conn,
                                                     reviewer_task_id,
                                                     pr_num,
@@ -34169,7 +34169,7 @@ async fn resume_recovered_dormant_reworks(
         let agent = workers[worker_index].agent_name.clone();
         attempted.insert((task_id, agent.clone()));
         let pr = workers[worker_index].pr.unwrap_or_default();
-        let feedback = workers[worker_index].pending_prompt.clone();
+        let mut feedback = workers[worker_index].pending_prompt.clone();
         if !bind_claimed_sticky_remediation_baseline(config, &agent, task_id, pr, &feedback).await?
         {
             let worker = workers.remove(worker_index);
@@ -34183,6 +34183,24 @@ async fn resume_recovered_dormant_reworks(
             )
             .await;
             continue;
+        }
+        // A recovered merge-base turn needs the same daemon-side base refresh
+        // as a live MergeConflict feed: the worker has no GitHub credentials.
+        if recovered_rework_is_merge_base(&config.db_path, task_id, &feedback).await? {
+            match refresh_sticky_worker_base(
+                config,
+                wt_mgr,
+                name_pool,
+                workers,
+                worker_index,
+                task_id,
+                &feedback,
+            )
+            .await?
+            {
+                Some(turn) => feedback = turn,
+                None => continue,
+            }
         }
 
         let prompt = reviewer::build_rework_prompt(
@@ -34240,6 +34258,32 @@ async fn resume_recovered_dormant_reworks(
         ));
     }
     Ok(())
+}
+
+/// Whether the replayed recovered rework turn is a merge-base instruction:
+/// true only while the durable marker equals the exact pending feedback.
+async fn recovered_rework_is_merge_base(
+    db_path: &Path,
+    task_id: i64,
+    feedback: &str,
+) -> Result<bool> {
+    let path = db_path.to_path_buf();
+    let feedback = feedback.trim().to_string();
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        let conn = quorum_core::db::open(&path)?;
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(refs, '$.' || ?2) FROM tasks
+                  WHERE id=?1 AND json_valid(refs)",
+                rusqlite::params![task_id, tasks::MERGE_BASE_REMEDIATION_FEEDBACK_REF],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(marker.is_some_and(|marker| marker.trim() == feedback))
+    })
+    .await
+    .map_err(|error| QuorumError::Io(format!("recovered merge-base marker join: {error}")))?
 }
 
 fn next_recovered_dormant_rework(

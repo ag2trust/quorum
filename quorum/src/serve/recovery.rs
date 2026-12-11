@@ -2351,11 +2351,17 @@ mod tests {
         );
         let config = h.config();
         let task_id = h.fixture.task_id;
+        // The recovered turn is a merge-base rework, so the daemon refreshes
+        // the base first; origin/main equals the PR head here, so it is clean.
         let expected_turn = super::super::reviewer::build_rework_prompt(
             "Dormant",
             task_id,
             901,
-            EXTERNAL_REWORK_FEEDBACK,
+            &super::super::sticky_base_merge_turn(
+                EXTERNAL_REWORK_FEEDBACK,
+                "main",
+                super::super::worktree::ContinuationBaseMerge::Clean,
+            ),
             workers[0].cost_usd,
             config.limits.max_task_cost_usd,
             &super::super::load_task_risk_flags_for_prompt(&config.db_path, task_id)
@@ -2392,6 +2398,238 @@ mod tests {
         let entry = runner_state::external_session(&refs, ContinuationSlot::Worker).unwrap();
         assert!(entry.usable);
         assert_eq!(entry.profile, "x-ext");
+        workers.remove(0).kill_and_reap().await;
+    }
+
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Sticky merge-base restart fixture: the PR branch carries a worker
+    /// commit that is the live PR head, then a sibling pushes a conflicting
+    /// change to `main` so the worker worktree's `origin/main` is stale.
+    /// Returns `(restart, pr_head, advanced_base)`.
+    #[cfg(unix)]
+    fn stale_base_merge_restart() -> (ExternalRestart, String, String) {
+        let h = external_restart(SeededRecord::Matching, true);
+        let root = h.fixture._dir.path().to_path_buf();
+        let worktree = h.fixture.worktree.clone();
+        std::fs::write(worktree.join("state.txt"), "worker\n").unwrap();
+        run_git(&worktree, &["add", "state.txt"]);
+        run_git(&worktree, &["commit", "-qm", "worker"]);
+        run_git(&worktree, &["push", "-q", "origin", "daemon/dormant-t1"]);
+        let pr_head = git_stdout(&worktree, &["rev-parse", "HEAD"]);
+        write_executable(
+            &root.join("fake-gh"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"headRefName\":\"daemon/dormant-t1\",\"headRefOid\":\"{pr_head}\",\"isCrossRepository\":false,\"baseRefName\":\"main\",\"state\":\"OPEN\"}}'\n"
+            ),
+        );
+        let sibling = root.join("sibling");
+        run_git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                root.join("remote.git").to_str().unwrap(),
+                sibling.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(sibling.join("state.txt"), "sibling merged first\n").unwrap();
+        run_git(&sibling, &["add", "state.txt"]);
+        run_git(
+            &sibling,
+            &[
+                "-c",
+                "user.name=Sibling",
+                "-c",
+                "user.email=sibling@example.com",
+                "commit",
+                "-qm",
+                "sibling merged first",
+            ],
+        );
+        run_git(&sibling, &["push", "-q", "origin", "main"]);
+        let advanced = git_stdout(&sibling, &["rev-parse", "HEAD"]);
+        assert_ne!(
+            git_stdout(&worktree, &["rev-parse", "origin/main"]),
+            advanced,
+            "the worker's origin/main must be stale before the daemon refresh"
+        );
+        (h, pr_head, advanced)
+    }
+
+    /// Restart recovery of a sticky merge-base rework refreshes the base with
+    /// daemon credentials and prepares the conflicted merge before the
+    /// recovered turn launches, exactly as the live MergeConflict sites do.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_recovered_merge_base_rework_refreshes_base_before_the_turn() {
+        let (h, pr_head, advanced) = stale_base_merge_restart();
+        let (mut workers, mut names) = h.recover().await;
+        assert_recovered_sticky_rework(&h.fixture, &workers, EXTERNAL_REWORK_FEEDBACK);
+        super::super::resume_recovered_dormant_reworks(
+            h.config(),
+            &WorktreeManager::new(),
+            &mut names,
+            &mut workers,
+            &mut super::super::ProfileCooldown::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(workers.len(), 1);
+        assert!(matches!(workers[0].proc, SlotProcess::Running(_)));
+        wait_for_exit(&mut workers[0]).await;
+        let worktree = &h.fixture.worktree;
+        assert_eq!(
+            git_stdout(worktree, &["rev-parse", "origin/main"]),
+            advanced
+        );
+        assert_eq!(git_stdout(worktree, &["rev-parse", "MERGE_HEAD"]), advanced);
+        assert_eq!(
+            git_stdout(worktree, &["diff", "--name-only", "--diff-filter=U"]),
+            "state.txt"
+        );
+        assert_eq!(git_stdout(worktree, &["rev-parse", "HEAD"]), pr_head);
+        assert_eq!(
+            git_stdout(worktree, &["config", "--worktree", "remote.origin.pushurl"]),
+            "push-disabled://daemon-owns-push"
+        );
+        assert_eq!(h.runs(), 1);
+        let prompt = h.observed(1, "prompt");
+        assert!(prompt.contains(EXTERNAL_REWORK_FEEDBACK), "{prompt}");
+        assert!(prompt.contains("BASE PREPARED BY THE DAEMON"), "{prompt}");
+        assert!(
+            prompt.contains("still in progress because of conflicts"),
+            "{prompt}"
+        );
+        workers.remove(0).kill_and_reap().await;
+    }
+
+    /// A recovered merge-base turn whose daemon-side refresh fails is never
+    /// fed: the slot is released with its own reason, the task stays in
+    /// `rework` unparked for fresh remediation, and no `errors` row is written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_recovered_merge_base_refresh_failure_releases_slot_without_feeding() {
+        let (h, _pr_head, _advanced) = stale_base_merge_restart();
+        let (mut workers, mut names) = h.recover().await;
+        assert_recovered_sticky_rework(&h.fixture, &workers, EXTERNAL_REWORK_FEEDBACK);
+        std::fs::remove_dir_all(h.fixture._dir.path().join("remote.git")).unwrap();
+        super::super::resume_recovered_dormant_reworks(
+            h.config(),
+            &WorktreeManager::new(),
+            &mut names,
+            &mut workers,
+            &mut super::super::ProfileCooldown::new(),
+        )
+        .await
+        .unwrap();
+        assert!(workers.is_empty(), "the recovered sticky slot is released");
+        assert_eq!(h.runs(), 0, "the impossible turn is never fed");
+        let conn = quorum_core::db::open(&h.config().db_path).unwrap();
+        let task = tasks::get(&conn, h.fixture.task_id).unwrap().unwrap();
+        assert_eq!(task.status, "rework");
+        let refs: serde_json::Value =
+            serde_json::from_str(task.refs.as_deref().unwrap_or("{}")).unwrap();
+        assert!(refs.get(tasks::PARKED_REF).is_none(), "not parked");
+        let active_claims: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM claims WHERE target=?1 AND active=1",
+                [tasks::lease_target(h.fixture.task_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_claims, 0, "the sticky lease is released");
+        let errors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM errors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 0, "a refresh failure is not an errors row");
+        let end_reason: Option<String> = conn
+            .query_row(
+                "SELECT end_reason FROM agent_runs
+                  WHERE task_id=?1 AND role='worker' ORDER BY id DESC LIMIT 1",
+                [h.fixture.task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            end_reason.as_deref(),
+            Some(super::super::STICKY_BASE_REFRESH_FAILED)
+        );
+    }
+
+    /// A recovered rework whose pending turn is not the marked merge-base
+    /// feedback (a later rework rewrote it) is fed as-is with no base refresh.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_recovered_non_merge_base_rework_skips_the_base_refresh() {
+        const REVIEW_FEEDBACK: &str = "Fix the blocking review finding.";
+        let (h, _pr_head, advanced) = stale_base_merge_restart();
+        let task_id = h.fixture.task_id;
+        let conn = quorum_core::db::open(&h.config().db_path).unwrap();
+        conn.execute(
+            "UPDATE tasks SET refs=json_set(refs, '$.remediation_feedback', ?2) WHERE id=?1",
+            rusqlite::params![task_id, REVIEW_FEEDBACK],
+        )
+        .unwrap();
+        drop(conn);
+        let (mut workers, mut names) = h.recover().await;
+        assert_recovered_sticky_rework(&h.fixture, &workers, REVIEW_FEEDBACK);
+        let config = h.config();
+        let expected_turn = super::super::reviewer::build_rework_prompt(
+            "Dormant",
+            task_id,
+            901,
+            REVIEW_FEEDBACK,
+            workers[0].cost_usd,
+            config.limits.max_task_cost_usd,
+            &super::super::load_task_risk_flags_for_prompt(&config.db_path, task_id)
+                .await
+                .unwrap(),
+            &super::super::load_worker_task_context(&config.db_path, task_id)
+                .await
+                .unwrap(),
+        );
+        super::super::resume_recovered_dormant_reworks(
+            config,
+            &WorktreeManager::new(),
+            &mut names,
+            &mut workers,
+            &mut super::super::ProfileCooldown::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(workers.len(), 1);
+        wait_for_exit(&mut workers[0]).await;
+        assert_eq!(h.observed(1, "prompt"), expected_turn);
+        let worktree = &h.fixture.worktree;
+        assert_ne!(
+            git_stdout(worktree, &["rev-parse", "origin/main"]),
+            advanced
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(worktree)
+                .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .output()
+                .unwrap()
+                .stdout
+                .is_empty(),
+            "no merge is prepared for a non-merge-base turn"
+        );
         workers.remove(0).kill_and_reap().await;
     }
 
