@@ -16378,51 +16378,19 @@ async fn tick(
                                             }
                                         }
                                         StickyMergeBaseTurn::FreshWorker => {
-                                            // #175: no live worker — spawn remediation
-                                            log(&format!(
-                                                "no worker for rework on task #{reviewer_task_id} \
-                                             (pre-merge conflict) — spawning remediation worker"
-                                            ));
-                                            if pr_num > 0 && !drain_state.draining {
-                                                let spawn_ok = spawn_remediation_worker(
-                                                    config,
-                                                    wt_mgr,
-                                                    name_pool,
-                                                    workers,
-                                                    lifetime_roster,
-                                                    reviewer_task_id,
-                                                    pr_num,
-                                                    &rework_msg,
-                                                )
-                                                .await?;
-                                                if let Some(cause) =
-                                                    spawn_ok.provision_failure_cause()
-                                                {
-                                                    park_remediation_provision_failure(
-                                                        config,
-                                                        reviewer_task_id,
-                                                        pr_num,
-                                                        &rework_msg,
-                                                        cause,
-                                                    )
-                                                    .await;
-                                                }
-                                            } else {
-                                                log(&format!(
-                                                    "no PR or draining — cannot spawn remediation \
-                                                 for task #{reviewer_task_id}"
-                                                ));
-                                                // Sweep-aware: this fails the `rework` worker-phase
-                                                // assignment, so a same-transaction lapsed-lease reap
-                                                // settles it instead of being rolled back.
-                                                fail_worker_assignment_settled(
-                                                    &db_path,
-                                                    "daemon",
-                                                    reviewer_task_id,
-                                                    "no worker and no PR for rework",
-                                                )
-                                                .await;
-                                            }
+                                            provision_conflict_remediation_worker(
+                                                config,
+                                                wt_mgr,
+                                                name_pool,
+                                                workers,
+                                                lifetime_roster,
+                                                drain_state.draining,
+                                                reviewer_task_id,
+                                                pr_num,
+                                                &rework_msg,
+                                                "pre-merge conflict",
+                                            )
+                                            .await?;
                                         }
                                     }
                                 }
@@ -16917,51 +16885,19 @@ async fn tick(
                                                 }
                                             }
                                             StickyMergeBaseTurn::FreshWorker => {
-                                                // #175: no live worker — spawn remediation
-                                                log(&format!(
-                                                "no worker for rework on task #{reviewer_task_id} \
-                                                 (timeout + conflict) — spawning remediation worker"
-                                            ));
-                                                if pr_num > 0 && !drain_state.draining {
-                                                    let spawn_ok = spawn_remediation_worker(
-                                                        config,
-                                                        wt_mgr,
-                                                        name_pool,
-                                                        workers,
-                                                        lifetime_roster,
-                                                        reviewer_task_id,
-                                                        pr_num,
-                                                        &rework_msg,
-                                                    )
-                                                    .await?;
-                                                    if let Some(cause) =
-                                                        spawn_ok.provision_failure_cause()
-                                                    {
-                                                        park_remediation_provision_failure(
-                                                            config,
-                                                            reviewer_task_id,
-                                                            pr_num,
-                                                            &rework_msg,
-                                                            cause,
-                                                        )
-                                                        .await;
-                                                    }
-                                                } else {
-                                                    log(&format!(
-                                                    "no PR or draining — cannot spawn remediation \
-                                                     for task #{reviewer_task_id}"
-                                                ));
-                                                    // Sweep-aware: this fails the `rework` worker-phase
-                                                    // assignment, so a same-transaction lapsed-lease reap
-                                                    // settles it instead of being rolled back.
-                                                    fail_worker_assignment_settled(
-                                                        &db_path,
-                                                        "daemon",
-                                                        reviewer_task_id,
-                                                        "no worker and no PR for rework",
-                                                    )
-                                                    .await;
-                                                }
+                                                provision_conflict_remediation_worker(
+                                                    config,
+                                                    wt_mgr,
+                                                    name_pool,
+                                                    workers,
+                                                    lifetime_roster,
+                                                    drain_state.draining,
+                                                    reviewer_task_id,
+                                                    pr_num,
+                                                    &rework_msg,
+                                                    "timeout + conflict",
+                                                )
+                                                .await?;
                                             }
                                         }
                                     }
@@ -17262,51 +17198,19 @@ async fn tick(
                                             }
                                         }
                                         StickyMergeBaseTurn::FreshWorker => {
-                                            // #175: no live worker — spawn remediation
-                                            log(&format!(
-                                                "no worker for rework on task #{reviewer_task_id} \
-                                             (pre-merge conflict) — spawning remediation worker"
-                                            ));
-                                            if pr_num > 0 && !drain_state.draining {
-                                                let spawn_ok = spawn_remediation_worker(
-                                                    config,
-                                                    wt_mgr,
-                                                    name_pool,
-                                                    workers,
-                                                    lifetime_roster,
-                                                    reviewer_task_id,
-                                                    pr_num,
-                                                    &rework_msg,
-                                                )
-                                                .await?;
-                                                if let Some(cause) =
-                                                    spawn_ok.provision_failure_cause()
-                                                {
-                                                    park_remediation_provision_failure(
-                                                        config,
-                                                        reviewer_task_id,
-                                                        pr_num,
-                                                        &rework_msg,
-                                                        cause,
-                                                    )
-                                                    .await;
-                                                }
-                                            } else {
-                                                log(&format!(
-                                                    "no PR or draining — cannot spawn remediation \
-                                                 for task #{reviewer_task_id}"
-                                                ));
-                                                // Sweep-aware: this fails the `rework` worker-phase
-                                                // assignment, so a same-transaction lapsed-lease reap
-                                                // settles it instead of being rolled back.
-                                                fail_worker_assignment_settled(
-                                                    &db_path,
-                                                    "daemon",
-                                                    reviewer_task_id,
-                                                    "no worker and no PR for rework",
-                                                )
-                                                .await;
-                                            }
+                                            provision_conflict_remediation_worker(
+                                                config,
+                                                wt_mgr,
+                                                name_pool,
+                                                workers,
+                                                lifetime_roster,
+                                                drain_state.draining,
+                                                reviewer_task_id,
+                                                pr_num,
+                                                &rework_msg,
+                                                "pre-merge conflict recheck",
+                                            )
+                                            .await?;
                                         }
                                     }
                                 }
@@ -34439,6 +34343,67 @@ async fn prepare_sticky_merge_base_turn(
     )
 }
 
+/// [`StickyMergeBaseTurn::FreshWorker`] arm of the in-review, checks-wait,
+/// and merge-time conflict sites, shaped like the merge-failure site. The
+/// `MergeConflict` transition already persisted one actionable `rework` turn
+/// (PR, `remediation_feedback`, bumped `rework_round`), so graceful drain is
+/// not an agent failure: leave it for restart recovery, where the lapsed-lease
+/// reap marks the recovered retry and `reconcile_remediation_retries`
+/// provisions the remediation worker. Only a missing PR fails the assignment.
+#[allow(clippy::too_many_arguments)]
+async fn provision_conflict_remediation_worker(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    name_pool: &mut Pool,
+    workers: &mut Vec<SlotState>,
+    lifetime_roster: &mut LifetimeRoster,
+    draining: bool,
+    task_id: i64,
+    pr: i64,
+    feedback: &str,
+    site: &str,
+) -> Result<()> {
+    // #175: no live worker — spawn remediation
+    log(&format!(
+        "no worker for rework on task #{task_id} ({site}) — spawning remediation worker"
+    ));
+    if pr <= 0 {
+        log(&format!(
+            "no PR — cannot spawn remediation for task #{task_id}"
+        ));
+        // Sweep-aware: this fails the `rework` worker-phase assignment, so a
+        // same-transaction lapsed-lease reap settles it instead of being
+        // rolled back.
+        fail_worker_assignment_settled(
+            &config.db_path,
+            "daemon",
+            task_id,
+            "no worker and no PR for rework",
+        )
+        .await;
+    } else if draining {
+        log(&format!(
+            "draining — deferring durable merge-conflict remediation for task #{task_id}"
+        ));
+    } else {
+        let spawn_ok = spawn_remediation_worker(
+            config,
+            wt_mgr,
+            name_pool,
+            workers,
+            lifetime_roster,
+            task_id,
+            pr,
+            feedback,
+        )
+        .await?;
+        if let Some(cause) = spawn_ok.provision_failure_cause() {
+            park_remediation_provision_failure(config, task_id, pr, feedback, cause).await;
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the current daemon-owned PR target for every sticky remediation
 /// turn and atomically persist its exact head SHA as the durable baseline for
 /// the next publication push. The spawn-time `pr_targets` row is IMMUTABLE
@@ -51389,6 +51354,126 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             )
             .unwrap();
         assert_eq!(end_reason.as_deref(), Some(STICKY_BASE_REFRESH_FAILED));
+    }
+
+    /// The in-review, checks-wait, and merge-time conflict sites share the
+    /// `FreshWorker` arm. During graceful drain a sticky base-refresh failure
+    /// defers: the task keeps its `rework` turn, rework round, and recovery
+    /// budget, no `AgentFailed` is applied, and the lapsed-lease reap later
+    /// marks it for `reconcile_remediation_retries`. Only a missing PR fails
+    /// the assignment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sticky_merge_conflict_refresh_failure_while_draining_defers_remediation() {
+        for (site, pr, expect_deferred) in [
+            ("pre-merge conflict", 443, true),
+            ("timeout + conflict", 443, true),
+            ("pre-merge conflict recheck", 443, true),
+            ("pre-merge conflict", 0, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("sticky-drain.db");
+            let (worktree, pr_head, _) = sticky_base_refresh_fixture(dir.path(), true);
+            let (slot, _old_run_id, _old_capability) = dormant_codex_rework_fixture(
+                &db_path,
+                &worktree,
+                Some("thread-exact"),
+                "thread-exact",
+            );
+            let task_id = slot.task_id;
+            let mut config =
+                dormant_codex_test_config(db_path.clone(), dir.path().join("repo"), None);
+            config.repo = "test/repo".into();
+            config.pr_target_program = Some(fake_gh_returning(
+                dir.path(),
+                "gh-sticky-drain",
+                &open_pr_target_json("daemon/dormant-t1", &pr_head, "main"),
+            ));
+            std::fs::remove_dir_all(dir.path().join("remote.git")).unwrap();
+            let wt_mgr = WorktreeManager::new();
+            let mut name_pool = Pool::new_generated();
+            name_pool.acquire_named("Dormant").unwrap();
+            let mut workers = vec![slot];
+            let mut lifetime_roster = LifetimeRoster::new();
+            let feedback = merge_base_remediation_message(
+                &format!("PR #443 has conflicts with main ({site})."),
+                "main",
+            );
+            let before = {
+                let conn = quorum_core::db::open(&db_path).unwrap();
+                tasks::get(&conn, task_id).unwrap().unwrap()
+            };
+            assert_eq!(before.status, "rework");
+
+            let outcome = prepare_sticky_merge_base_turn(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                task_id,
+                443,
+                &feedback,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, StickyMergeBaseTurn::FreshWorker),
+                "{site}"
+            );
+            provision_conflict_remediation_worker(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                &mut lifetime_roster,
+                true,
+                task_id,
+                pr,
+                &feedback,
+                site,
+            )
+            .await
+            .unwrap();
+
+            assert!(workers.is_empty(), "{site}: drain provisions no worker");
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            let after = tasks::get(&conn, task_id).unwrap().unwrap();
+            let agent_failed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE body LIKE '%no worker and no PR%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let errors: i64 = conn
+                .query_row("SELECT COUNT(*) FROM errors", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(errors, 0, "{site}: no errors row");
+            if !expect_deferred {
+                assert_ne!(
+                    (after.status.as_str(), after.recovery_attempts),
+                    ("rework", before.recovery_attempts),
+                    "{site} pr={pr}: a missing PR still fails the assignment"
+                );
+                continue;
+            }
+            assert_eq!(after.status, "rework", "{site}");
+            assert_eq!(after.rework_round, before.rework_round, "{site}");
+            assert_eq!(after.recovery_attempts, before.recovery_attempts, "{site}");
+            assert_eq!(agent_failed, 0, "{site}: no AgentFailed while draining");
+
+            // Restart pickup: once the provisioning grace lapses, the reap
+            // keeps the task in `rework` and marks the recovered retry that
+            // `reconcile_remediation_retries` provisions from.
+            quorum_core::sweep::reap_lapsed_tasks(&conn, now_unix() + 3600, 100).unwrap();
+            let reaped = tasks::get(&conn, task_id).unwrap().unwrap();
+            assert_eq!(reaped.status, "rework", "{site}");
+            assert_eq!(reaped.rework_round, before.rework_round, "{site}");
+            assert!(
+                recovered_remediation_retry_feedback(reaped.refs.as_deref()).is_some(),
+                "{site}: restart reconciliation must see the recovered retry"
+            );
+        }
     }
 
     /// The resume fires once, so an abnormal failure must not leave an idle
