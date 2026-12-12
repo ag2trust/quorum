@@ -1136,6 +1136,37 @@ pub fn clear_merge_checks_snapshot(conn: &mut Connection, id: i64) -> Result<boo
     Ok(changed)
 }
 
+/// Durable marker that the pending remediation turn asks the worker to merge
+/// the PR's base. It stores the exact feedback it marks, so a later rework
+/// that rewrites the pending turn without touching this key can never inherit
+/// it: restart recovery treats the turn as merge-base only while the marker
+/// equals the feedback it is about to replay, and then refreshes the base with
+/// daemon credentials before feeding the sticky worker.
+pub const MERGE_BASE_REMEDIATION_FEEDBACK_REF: &str = "merge_base_remediation_feedback";
+
+/// Set (`Some`) or clear (`None`) [`MERGE_BASE_REMEDIATION_FEEDBACK_REF`]
+/// inside the caller's lifecycle transaction.
+fn mark_merge_base_remediation_tx(
+    conn: &Connection,
+    id: i64,
+    feedback: Option<&str>,
+) -> Result<()> {
+    match feedback {
+        Some(feedback) => conn.execute(
+            "UPDATE tasks SET refs=json_set(COALESCE(refs, '{}'), '$.merge_base_remediation_feedback', ?2)
+             WHERE id=?1 AND status='rework'",
+            params![id, feedback],
+        )?,
+        None => conn.execute(
+            "UPDATE tasks SET refs=json_remove(refs, '$.merge_base_remediation_feedback')
+             WHERE id=?1 AND json_valid(refs)
+               AND json_type(refs, '$.merge_base_remediation_feedback') IS NOT NULL",
+            params![id],
+        )?,
+    };
+    Ok(())
+}
+
 /// In-transaction clear used by every core transition out of `merging`.
 fn clear_merge_checks_tx(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn.execute(
@@ -2943,7 +2974,11 @@ pub fn apply_actionable_rework_event(
              WHERE id=?1 AND status='rework'",
             params![id, feedback],
         )?;
-        Ok(())
+        mark_merge_base_remediation_tx(
+            tx,
+            id,
+            matches!(event, Event::MergeConflict).then_some(feedback),
+        )
     })
 }
 
@@ -3283,6 +3318,29 @@ pub fn rework_approved_merge(
     feedback: &str,
     now: i64,
 ) -> Result<TransitionResult> {
+    rework_approved_merge_marked(conn, id, pr_number, feedback, false, now)
+}
+
+/// [`rework_approved_merge`] whose feedback instructs the worker to merge the
+/// PR's base, recorded durably via [`MERGE_BASE_REMEDIATION_FEEDBACK_REF`].
+pub fn rework_approved_merge_base(
+    conn: &mut Connection,
+    id: i64,
+    pr_number: i64,
+    feedback: &str,
+    now: i64,
+) -> Result<TransitionResult> {
+    rework_approved_merge_marked(conn, id, pr_number, feedback, true, now)
+}
+
+fn rework_approved_merge_marked(
+    conn: &mut Connection,
+    id: i64,
+    pr_number: i64,
+    feedback: &str,
+    merge_base: bool,
+    now: i64,
+) -> Result<TransitionResult> {
     if feedback.trim().is_empty() || feedback.contains('\0') {
         return Err(QuorumError::BadInput(
             "approved merge rework feedback must be non-empty and contain no NUL".into(),
@@ -3311,7 +3369,7 @@ pub fn rework_approved_merge(
             "DELETE FROM approvals WHERE pr_number=?1",
             params![pr_number],
         )?;
-        Ok(())
+        mark_merge_base_remediation_tx(tx, id, merge_base.then_some(feedback))
     })
 }
 
@@ -3615,7 +3673,11 @@ fn apply_pre_review_remediation(
             "DELETE FROM approvals WHERE pr_number=?1 AND task_id=?2",
             params![pr, id],
         )?;
-        Ok(())
+        mark_merge_base_remediation_tx(
+            tx,
+            id,
+            matches!(event, Event::MergeConflict).then_some(feedback),
+        )
     })
 }
 
@@ -19378,6 +19440,67 @@ mod tests {
             )
             .unwrap();
         assert_eq!(body, "by system: merge conflict");
+    }
+
+    /// The merge-base marker binds the exact MergeConflict feedback in the
+    /// rework transaction, and a later non-conflict rework clears it.
+    #[test]
+    fn merge_base_remediation_marker_tracks_the_pending_turn() {
+        fn marker(c: &Connection, id: i64) -> Option<String> {
+            c.query_row(
+                "SELECT json_extract(refs, '$.merge_base_remediation_feedback')
+                   FROM tasks WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+        let (_d, mut c) = open_tmp();
+        let id = create(
+            &mut c, "boss", "conflict", None, 0, None, None, None, None, 1000,
+        )
+        .unwrap();
+        claim(&mut c, "W1", Some(id), &[], TTL, 1000).unwrap();
+        apply_event(
+            &mut c,
+            "W1",
+            id,
+            &Event::SignaledDone { pr: "9".into() },
+            1100,
+        )
+        .unwrap();
+        apply_event(
+            &mut c,
+            "R1",
+            id,
+            &Event::ReviewerAttached { agent: "R1".into() },
+            1110,
+        )
+        .unwrap();
+        apply_event(&mut c, "R1", id, &Event::VerdictApprove, 1120).unwrap();
+        apply_actionable_rework_event(
+            &mut c,
+            "system",
+            id,
+            &Event::MergeConflict,
+            "merge base",
+            1130,
+        )
+        .unwrap();
+        assert_eq!(marker(&c, id).as_deref(), Some("merge base"));
+
+        apply_event(&mut c, "W1", id, &Event::ReworkPushed, 1140).unwrap();
+        apply_event(
+            &mut c,
+            "R1",
+            id,
+            &Event::ReviewerAttached { agent: "R1".into() },
+            1150,
+        )
+        .unwrap();
+        apply_actionable_rework_event(&mut c, "R1", id, &Event::VerdictChanges, "fix it", 1160)
+            .unwrap();
+        assert_eq!(marker(&c, id), None, "a review rework clears the marker");
     }
 
     #[test]
