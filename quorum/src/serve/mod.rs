@@ -3644,19 +3644,39 @@ fn validate_continue_pr_target(
     Ok(())
 }
 
-fn continuation_worker_context(
-    target: &PrTarget,
-    base_branch: &str,
-    base_merge: ContinuationBaseMerge,
-) -> String {
-    let merge_state = match base_merge {
+fn prepared_base_merge_state(base_branch: &str, base_merge: ContinuationBaseMerge) -> String {
+    match base_merge {
         ContinuationBaseMerge::Clean => format!(
             "The daemon already ran `git merge --ff --no-edit origin/{base_branch}` in this worktree and the merge completed cleanly."
         ),
         ContinuationBaseMerge::Conflicted => format!(
             "The daemon already started `git merge --ff --no-edit origin/{base_branch}` in this worktree, and it is still in progress because of conflicts. Resolve every conflict, stage the resolutions, and commit the merge before doing the remaining task work. Do not abort the prepared merge."
         ),
-    };
+    }
+}
+
+/// Turn text for a live sticky worker whose worktree the daemon just
+/// refreshed and merged with the current base. Managed workers hold no GitHub
+/// credentials, so the worker must resolve this prepared merge rather than
+/// fetch or start a fresh one.
+fn sticky_base_merge_turn(
+    feedback: &str,
+    base_branch: &str,
+    base_merge: ContinuationBaseMerge,
+) -> String {
+    format!(
+        "{feedback}\n\nBASE PREPARED BY THE DAEMON: The daemon fetched the current origin/{base_branch} \
+         into this worktree; this worktree cannot fetch from GitHub itself. {}",
+        prepared_base_merge_state(base_branch, base_merge)
+    )
+}
+
+fn continuation_worker_context(
+    target: &PrTarget,
+    base_branch: &str,
+    base_merge: ContinuationBaseMerge,
+) -> String {
+    let merge_state = prepared_base_merge_state(base_branch, base_merge);
     format!(
         "\n\nCONTINUATION SOURCE — ANCESTRY MUST BE PRESERVED: Continue existing PR #{} from its verified remote head {} on branch '{}'. {merge_state} Any further base integration must merge origin/{base_branch} into this branch. Never rebase, squash-rebuild, reset away, or otherwise rewrite the lineage of the published branch. The verified remote head must remain an ancestor of your final commit. Commit changes in this worktree; the daemon alone publishes back to that PR.\n",
         target.pr, target.head_sha, target.head_ref
@@ -12206,6 +12226,7 @@ async fn handle_pre_review_checks_failure(
         &feedback,
         transition,
         "pre-review CI failure",
+        false,
     )
     .await
 }
@@ -12224,6 +12245,7 @@ async fn deliver_pre_review_remediation(
     feedback: &str,
     transition: Option<tasks::TransitionResult>,
     cause: &str,
+    refresh_base: bool,
 ) -> Result<()> {
     match transition {
         Some(ref result) if result.task.status == "rework" => {
@@ -12248,11 +12270,31 @@ async fn deliver_pre_review_remediation(
                     )
                     .await;
                 } else {
+                    let turn = if refresh_base {
+                        let Some(turn) = refresh_sticky_worker_base(
+                            config,
+                            wt_mgr,
+                            name_pool,
+                            workers,
+                            worker_index,
+                            task_id,
+                            feedback,
+                        )
+                        .await?
+                        else {
+                            // The durable remediation intent survives the
+                            // released slot; the tick reconciler provisions.
+                            return Ok(());
+                        };
+                        turn
+                    } else {
+                        feedback.to_string()
+                    };
                     let prompt = reviewer::build_rework_prompt(
                         &workers[worker_index].agent_name,
                         task_id,
                         pr,
-                        feedback,
+                        &turn,
                         workers[worker_index].cost_usd,
                         config.limits.max_task_cost_usd,
                         &load_task_risk_flags_for_prompt(&config.db_path, task_id).await?,
@@ -12441,6 +12483,7 @@ async fn handle_pre_review_conflict(
         &feedback,
         transition,
         "pre-review merge conflict",
+        true,
     )
     .await
 }
@@ -13479,7 +13522,7 @@ async fn rework_explicit_merge_retry(
     let p = config.db_path.clone();
     let transition = tokio::task::spawn_blocking(move || -> Result<tasks::TransitionResult> {
         let mut conn = quorum_core::db::open(&p)?;
-        tasks::rework_approved_merge(&mut conn, task_id, pr, &feedback, now_unix())
+        tasks::rework_approved_merge_base(&mut conn, task_id, pr, &feedback, now_unix())
     })
     .await
     .map_err(|error| QuorumError::Io(format!("merge retry rework join: {error}")))??;
@@ -14116,12 +14159,27 @@ async fn feed_retained_merge_replay_rework(
         .await;
         return Ok(());
     }
+    // Every merge replay rework carries a merge-base instruction. A refresh
+    // failure releases the slot; the durable retry reconciler provisions.
+    let Some(turn) = refresh_sticky_worker_base(
+        config,
+        wt_mgr,
+        name_pool,
+        workers,
+        worker_index,
+        task.id,
+        &feedback,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
 
     let prompt = reviewer::build_rework_prompt(
         &workers[worker_index].agent_name,
         task.id,
         pr,
-        &feedback,
+        &turn,
         workers[worker_index].cost_usd,
         config.limits.max_task_cost_usd,
         &load_task_risk_flags_for_prompt(&config.db_path, task.id).await?,
@@ -16250,34 +16308,27 @@ async fn tick(
                             .await;
                             match mc {
                                 Some(ref tr) if tr.task.status == "rework" => {
-                                    if let Some(wi) =
-                                        workers.iter().position(|w| w.task_id == reviewer_task_id)
+                                    match prepare_sticky_merge_base_turn(
+                                        config,
+                                        wt_mgr,
+                                        name_pool,
+                                        workers,
+                                        reviewer_task_id,
+                                        pr_num,
+                                        &rework_msg,
+                                    )
+                                    .await?
                                     {
-                                        if !install_sticky_remediation_lease_and_baseline(
-                                            config,
-                                            workers[wi].agent_name.clone(),
-                                            reviewer_task_id,
-                                            pr_num,
-                                            &rework_msg,
-                                        )
-                                        .await?
-                                        {
-                                            let w = workers.remove(wi);
-                                            cleanup_slot(
-                                                config,
-                                                wt_mgr,
-                                                name_pool,
-                                                w,
-                                                None,
-                                                "remediation_lease_unavailable",
-                                            )
-                                            .await;
-                                        } else {
+                                        StickyMergeBaseTurn::LeaseUnavailable => {}
+                                        StickyMergeBaseTurn::Feed {
+                                            worker_index: wi,
+                                            turn,
+                                        } => {
                                             let rework_prompt = reviewer::build_rework_prompt(
                                                 &workers[wi].agent_name,
                                                 workers[wi].task_id,
                                                 pr_num,
-                                                &rework_msg,
+                                                &turn,
                                                 workers[wi].cost_usd,
                                                 config.limits.max_task_cost_usd,
                                                 &load_task_risk_flags_for_prompt(
@@ -16326,50 +16377,20 @@ async fn tick(
                                                 ));
                                             }
                                         }
-                                    } else {
-                                        // #175: no live worker — spawn remediation
-                                        log(&format!(
-                                            "no worker for rework on task #{reviewer_task_id} \
-                                             (pre-merge conflict) — spawning remediation worker"
-                                        ));
-                                        if pr_num > 0 && !drain_state.draining {
-                                            let spawn_ok = spawn_remediation_worker(
+                                        StickyMergeBaseTurn::FreshWorker => {
+                                            provision_conflict_remediation_worker(
                                                 config,
                                                 wt_mgr,
                                                 name_pool,
                                                 workers,
                                                 lifetime_roster,
+                                                drain_state.draining,
                                                 reviewer_task_id,
                                                 pr_num,
                                                 &rework_msg,
+                                                "pre-merge conflict",
                                             )
                                             .await?;
-                                            if let Some(cause) = spawn_ok.provision_failure_cause()
-                                            {
-                                                park_remediation_provision_failure(
-                                                    config,
-                                                    reviewer_task_id,
-                                                    pr_num,
-                                                    &rework_msg,
-                                                    cause,
-                                                )
-                                                .await;
-                                            }
-                                        } else {
-                                            log(&format!(
-                                                "no PR or draining — cannot spawn remediation \
-                                                 for task #{reviewer_task_id}"
-                                            ));
-                                            // Sweep-aware: this fails the `rework` worker-phase
-                                            // assignment, so a same-transaction lapsed-lease reap
-                                            // settles it instead of being rolled back.
-                                            fail_worker_assignment_settled(
-                                                &db_path,
-                                                "daemon",
-                                                reviewer_task_id,
-                                                "no worker and no PR for rework",
-                                            )
-                                            .await;
                                         }
                                     }
                                 }
@@ -16791,35 +16812,27 @@ async fn tick(
                                 .await;
                                 match mc {
                                     Some(ref tr) if tr.task.status == "rework" => {
-                                        if let Some(wi) = workers
-                                            .iter()
-                                            .position(|w| w.task_id == reviewer_task_id)
+                                        match prepare_sticky_merge_base_turn(
+                                            config,
+                                            wt_mgr,
+                                            name_pool,
+                                            workers,
+                                            reviewer_task_id,
+                                            pr_num,
+                                            &rework_msg,
+                                        )
+                                        .await?
                                         {
-                                            if !install_sticky_remediation_lease_and_baseline(
-                                                config,
-                                                workers[wi].agent_name.clone(),
-                                                reviewer_task_id,
-                                                pr_num,
-                                                &rework_msg,
-                                            )
-                                            .await?
-                                            {
-                                                let w = workers.remove(wi);
-                                                cleanup_slot(
-                                                    config,
-                                                    wt_mgr,
-                                                    name_pool,
-                                                    w,
-                                                    None,
-                                                    "remediation_lease_unavailable",
-                                                )
-                                                .await;
-                                            } else {
+                                            StickyMergeBaseTurn::LeaseUnavailable => {}
+                                            StickyMergeBaseTurn::Feed {
+                                                worker_index: wi,
+                                                turn,
+                                            } => {
                                                 let rework_prompt = reviewer::build_rework_prompt(
                                                     &workers[wi].agent_name,
                                                     workers[wi].task_id,
                                                     pr_num,
-                                                    &rework_msg,
+                                                    &turn,
                                                     workers[wi].cost_usd,
                                                     config.limits.max_task_cost_usd,
                                                     &load_task_risk_flags_for_prompt(
@@ -16871,51 +16884,20 @@ async fn tick(
                                                     ));
                                                 }
                                             }
-                                        } else {
-                                            // #175: no live worker — spawn remediation
-                                            log(&format!(
-                                                "no worker for rework on task #{reviewer_task_id} \
-                                                 (timeout + conflict) — spawning remediation worker"
-                                            ));
-                                            if pr_num > 0 && !drain_state.draining {
-                                                let spawn_ok = spawn_remediation_worker(
+                                            StickyMergeBaseTurn::FreshWorker => {
+                                                provision_conflict_remediation_worker(
                                                     config,
                                                     wt_mgr,
                                                     name_pool,
                                                     workers,
                                                     lifetime_roster,
+                                                    drain_state.draining,
                                                     reviewer_task_id,
                                                     pr_num,
                                                     &rework_msg,
+                                                    "timeout + conflict",
                                                 )
                                                 .await?;
-                                                if let Some(cause) =
-                                                    spawn_ok.provision_failure_cause()
-                                                {
-                                                    park_remediation_provision_failure(
-                                                        config,
-                                                        reviewer_task_id,
-                                                        pr_num,
-                                                        &rework_msg,
-                                                        cause,
-                                                    )
-                                                    .await;
-                                                }
-                                            } else {
-                                                log(&format!(
-                                                    "no PR or draining — cannot spawn remediation \
-                                                     for task #{reviewer_task_id}"
-                                                ));
-                                                // Sweep-aware: this fails the `rework` worker-phase
-                                                // assignment, so a same-transaction lapsed-lease reap
-                                                // settles it instead of being rolled back.
-                                                fail_worker_assignment_settled(
-                                                    &db_path,
-                                                    "daemon",
-                                                    reviewer_task_id,
-                                                    "no worker and no PR for rework",
-                                                )
-                                                .await;
                                             }
                                         }
                                     }
@@ -17144,34 +17126,27 @@ async fn tick(
                             .await;
                             match mc {
                                 Some(ref tr) if tr.task.status == "rework" => {
-                                    if let Some(wi) =
-                                        workers.iter().position(|w| w.task_id == reviewer_task_id)
+                                    match prepare_sticky_merge_base_turn(
+                                        config,
+                                        wt_mgr,
+                                        name_pool,
+                                        workers,
+                                        reviewer_task_id,
+                                        pr_num,
+                                        &rework_msg,
+                                    )
+                                    .await?
                                     {
-                                        if !install_sticky_remediation_lease_and_baseline(
-                                            config,
-                                            workers[wi].agent_name.clone(),
-                                            reviewer_task_id,
-                                            pr_num,
-                                            &rework_msg,
-                                        )
-                                        .await?
-                                        {
-                                            let w = workers.remove(wi);
-                                            cleanup_slot(
-                                                config,
-                                                wt_mgr,
-                                                name_pool,
-                                                w,
-                                                None,
-                                                "remediation_lease_unavailable",
-                                            )
-                                            .await;
-                                        } else {
+                                        StickyMergeBaseTurn::LeaseUnavailable => {}
+                                        StickyMergeBaseTurn::Feed {
+                                            worker_index: wi,
+                                            turn,
+                                        } => {
                                             let rework_prompt = reviewer::build_rework_prompt(
                                                 &workers[wi].agent_name,
                                                 workers[wi].task_id,
                                                 pr_num,
-                                                &rework_msg,
+                                                &turn,
                                                 workers[wi].cost_usd,
                                                 config.limits.max_task_cost_usd,
                                                 &load_task_risk_flags_for_prompt(
@@ -17222,50 +17197,20 @@ async fn tick(
                                                 ));
                                             }
                                         }
-                                    } else {
-                                        // #175: no live worker — spawn remediation
-                                        log(&format!(
-                                            "no worker for rework on task #{reviewer_task_id} \
-                                             (pre-merge conflict) — spawning remediation worker"
-                                        ));
-                                        if pr_num > 0 && !drain_state.draining {
-                                            let spawn_ok = spawn_remediation_worker(
+                                        StickyMergeBaseTurn::FreshWorker => {
+                                            provision_conflict_remediation_worker(
                                                 config,
                                                 wt_mgr,
                                                 name_pool,
                                                 workers,
                                                 lifetime_roster,
+                                                drain_state.draining,
                                                 reviewer_task_id,
                                                 pr_num,
                                                 &rework_msg,
+                                                "pre-merge conflict recheck",
                                             )
                                             .await?;
-                                            if let Some(cause) = spawn_ok.provision_failure_cause()
-                                            {
-                                                park_remediation_provision_failure(
-                                                    config,
-                                                    reviewer_task_id,
-                                                    pr_num,
-                                                    &rework_msg,
-                                                    cause,
-                                                )
-                                                .await;
-                                            }
-                                        } else {
-                                            log(&format!(
-                                                "no PR or draining — cannot spawn remediation \
-                                                 for task #{reviewer_task_id}"
-                                            ));
-                                            // Sweep-aware: this fails the `rework` worker-phase
-                                            // assignment, so a same-transaction lapsed-lease reap
-                                            // settles it instead of being rolled back.
-                                            fail_worker_assignment_settled(
-                                                &db_path,
-                                                "daemon",
-                                                reviewer_task_id,
-                                                "no worker and no PR for rework",
-                                            )
-                                            .await;
                                         }
                                     }
                                 }
@@ -17691,7 +17636,7 @@ async fn tick(
                                         Some(
                                             tokio::task::spawn_blocking(move || {
                                                 let mut conn = quorum_core::db::open(&p)?;
-                                                tasks::rework_approved_merge(
+                                                tasks::rework_approved_merge_base(
                                                     &mut conn,
                                                     reviewer_task_id,
                                                     pr_num,
@@ -17710,36 +17655,28 @@ async fn tick(
                                     match vc {
                                         Some(ref tr) if tr.task.status == "rework" => {
                                             // Reviewer stays alive (sticky-agent).
-                                            if let Some(wi) = workers
-                                                .iter()
-                                                .position(|w| w.task_id == reviewer_task_id)
+                                            match prepare_sticky_merge_base_turn(
+                                                config,
+                                                wt_mgr,
+                                                name_pool,
+                                                workers,
+                                                reviewer_task_id,
+                                                pr_num,
+                                                &rework_msg,
+                                            )
+                                            .await?
                                             {
-                                                if !install_sticky_remediation_lease_and_baseline(
-                                                    config,
-                                                    workers[wi].agent_name.clone(),
-                                                    reviewer_task_id,
-                                                    pr_num,
-                                                    &rework_msg,
-                                                )
-                                                .await?
-                                                {
-                                                    let w = workers.remove(wi);
-                                                    cleanup_slot(
-                                                        config,
-                                                        wt_mgr,
-                                                        name_pool,
-                                                        w,
-                                                        None,
-                                                        "remediation_lease_unavailable",
-                                                    )
-                                                    .await;
-                                                } else {
+                                                StickyMergeBaseTurn::LeaseUnavailable => {}
+                                                StickyMergeBaseTurn::Feed {
+                                                    worker_index: wi,
+                                                    turn,
+                                                } => {
                                                     let rework_prompt =
                                                         reviewer::build_rework_prompt(
                                                             &workers[wi].agent_name,
                                                             workers[wi].task_id,
                                                             pr_num,
-                                                            &rework_msg,
+                                                            &turn,
                                                             workers[wi].cost_usd,
                                                             config.limits.max_task_cost_usd,
                                                             &load_task_risk_flags_for_prompt(
@@ -17790,61 +17727,62 @@ async fn tick(
                                                         ));
                                                     }
                                                 }
-                                            } else {
-                                                // #175: no live worker — spawn remediation
-                                                log(&format!(
+                                                StickyMergeBaseTurn::FreshWorker => {
+                                                    // #175: no live worker — spawn remediation
+                                                    log(&format!(
                                                     "no worker for rework on task #{reviewer_task_id} \
                                                      (merge failure) — spawning remediation worker"
                                                 ));
-                                                if pr_num <= 0 {
-                                                    log(&format!(
-                                                        "no PR — cannot spawn remediation \
+                                                    if pr_num <= 0 {
+                                                        log(&format!(
+                                                            "no PR — cannot spawn remediation \
                                                          for task #{reviewer_task_id}"
-                                                    ));
-                                                    // Sweep-aware: this fails the `rework` worker-phase
-                                                    // assignment, so a same-transaction lapsed-lease reap
-                                                    // settles it instead of being rolled back.
-                                                    fail_worker_assignment_settled(
-                                                        &db_path,
-                                                        "daemon",
-                                                        reviewer_task_id,
-                                                        "no worker and no PR for rework",
-                                                    )
-                                                    .await;
-                                                } else if drain_state.draining {
-                                                    // The atomic merge disposition above
-                                                    // already persisted one actionable turn in
-                                                    // `rework`. Graceful drain suppresses new
-                                                    // processes, but it is not an agent
-                                                    // failure: leave the feedback and one-shot
-                                                    // retry marker for restart reconciliation.
-                                                    log(&format!(
+                                                        ));
+                                                        // Sweep-aware: this fails the `rework` worker-phase
+                                                        // assignment, so a same-transaction lapsed-lease reap
+                                                        // settles it instead of being rolled back.
+                                                        fail_worker_assignment_settled(
+                                                            &db_path,
+                                                            "daemon",
+                                                            reviewer_task_id,
+                                                            "no worker and no PR for rework",
+                                                        )
+                                                        .await;
+                                                    } else if drain_state.draining {
+                                                        // The atomic merge disposition above
+                                                        // already persisted one actionable turn in
+                                                        // `rework`. Graceful drain suppresses new
+                                                        // processes, but it is not an agent
+                                                        // failure: leave the feedback and one-shot
+                                                        // retry marker for restart reconciliation.
+                                                        log(&format!(
                                                         "draining — deferring durable merge-failure \
                                                          remediation for task #{reviewer_task_id}"
                                                     ));
-                                                } else {
-                                                    let spawn_ok = spawn_remediation_worker(
-                                                        config,
-                                                        wt_mgr,
-                                                        name_pool,
-                                                        workers,
-                                                        lifetime_roster,
-                                                        reviewer_task_id,
-                                                        pr_num,
-                                                        &rework_msg,
-                                                    )
-                                                    .await?;
-                                                    if let Some(cause) =
-                                                        spawn_ok.provision_failure_cause()
-                                                    {
-                                                        park_remediation_provision_failure(
+                                                    } else {
+                                                        let spawn_ok = spawn_remediation_worker(
                                                             config,
+                                                            wt_mgr,
+                                                            name_pool,
+                                                            workers,
+                                                            lifetime_roster,
                                                             reviewer_task_id,
                                                             pr_num,
                                                             &rework_msg,
-                                                            cause,
                                                         )
-                                                        .await;
+                                                        .await?;
+                                                        if let Some(cause) =
+                                                            spawn_ok.provision_failure_cause()
+                                                        {
+                                                            park_remediation_provision_failure(
+                                                                config,
+                                                                reviewer_task_id,
+                                                                pr_num,
+                                                                &rework_msg,
+                                                                cause,
+                                                            )
+                                                            .await;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -34135,7 +34073,7 @@ async fn resume_recovered_dormant_reworks(
         let agent = workers[worker_index].agent_name.clone();
         attempted.insert((task_id, agent.clone()));
         let pr = workers[worker_index].pr.unwrap_or_default();
-        let feedback = workers[worker_index].pending_prompt.clone();
+        let mut feedback = workers[worker_index].pending_prompt.clone();
         if !bind_claimed_sticky_remediation_baseline(config, &agent, task_id, pr, &feedback).await?
         {
             let worker = workers.remove(worker_index);
@@ -34149,6 +34087,24 @@ async fn resume_recovered_dormant_reworks(
             )
             .await;
             continue;
+        }
+        // A recovered merge-base turn needs the same daemon-side base refresh
+        // as a live MergeConflict feed: the worker has no GitHub credentials.
+        if recovered_rework_is_merge_base(&config.db_path, task_id, &feedback).await? {
+            match refresh_sticky_worker_base(
+                config,
+                wt_mgr,
+                name_pool,
+                workers,
+                worker_index,
+                task_id,
+                &feedback,
+            )
+            .await?
+            {
+                Some(turn) => feedback = turn,
+                None => continue,
+            }
         }
 
         let prompt = reviewer::build_rework_prompt(
@@ -34208,6 +34164,32 @@ async fn resume_recovered_dormant_reworks(
     Ok(())
 }
 
+/// Whether the replayed recovered rework turn is a merge-base instruction:
+/// true only while the durable marker equals the exact pending feedback.
+async fn recovered_rework_is_merge_base(
+    db_path: &Path,
+    task_id: i64,
+    feedback: &str,
+) -> Result<bool> {
+    let path = db_path.to_path_buf();
+    let feedback = feedback.trim().to_string();
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        let conn = quorum_core::db::open(&path)?;
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(refs, '$.' || ?2) FROM tasks
+                  WHERE id=?1 AND json_valid(refs)",
+                rusqlite::params![task_id, tasks::MERGE_BASE_REMEDIATION_FEEDBACK_REF],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(marker.is_some_and(|marker| marker.trim() == feedback))
+    })
+    .await
+    .map_err(|error| QuorumError::Io(format!("recovered merge-base marker join: {error}")))?
+}
+
 fn next_recovered_dormant_rework(
     workers: &[SlotState],
     attempted: &HashSet<(i64, String)>,
@@ -34236,6 +34218,190 @@ async fn release_sticky_remediation_lease(db_path: &Path, agent: &str, task_id: 
             "sticky remediation: lease release join failed for task #{task_id}: {error}"
         )),
     }
+}
+
+/// Slot end reason when the daemon could not refresh a live sticky worker's
+/// base before a merge-base rework turn.
+const STICKY_BASE_REFRESH_FAILED: &str = "sticky_base_refresh_failed";
+
+/// Refresh `origin/<effective base>` with daemon credentials in a live sticky
+/// worker's worktree and prepare the base merge exactly as
+/// `spawn_remediation_worker` does for a fresh worker: a content conflict is
+/// left in progress (`MERGE_HEAD`) for the worker. Push stays disabled.
+///
+/// Call only after the sticky lease/baseline install and while the worker is
+/// between turns; no DB transaction is held across the git work. Returns the
+/// turn text to feed. On a refresh failure the turn is not fed: the lease is
+/// released and the slot is torn down with `STICKY_BASE_REFRESH_FAILED`,
+/// leaving the task in `rework` for the fresh-remediation path. That failure
+/// is neither an `errors` row nor a task failure.
+async fn refresh_sticky_worker_base(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    name_pool: &mut Pool,
+    workers: &mut Vec<SlotState>,
+    worker_index: usize,
+    task_id: i64,
+    feedback: &str,
+) -> Result<Option<String>> {
+    let base = effective_task_base_branch(&config.db_path, task_id, &config.base_branch).await?;
+    let worktree = workers[worker_index].worktree_path.clone();
+    let prepared = async {
+        let base_merge = wt_mgr.integrate_continuation_base(&worktree, &base).await?;
+        wt_mgr
+            .disable_push(&worktree)
+            .await
+            .map_err(|error| format!("sticky push lockout failed: {error}"))?;
+        Ok::<_, String>(base_merge)
+    }
+    .await;
+    match prepared {
+        Ok(base_merge) => Ok(Some(sticky_base_merge_turn(feedback, &base, base_merge))),
+        Err(error) => {
+            let worker = workers.remove(worker_index);
+            log(&format!(
+                "sticky remediation: base refresh of origin/{base} failed for worker {} \
+                 task #{task_id}: {error} — releasing slot for fresh remediation",
+                worker.agent_name
+            ));
+            release_sticky_remediation_lease(&config.db_path, &worker.agent_name, task_id).await;
+            cleanup_slot(
+                config,
+                wt_mgr,
+                name_pool,
+                worker,
+                None,
+                STICKY_BASE_REFRESH_FAILED,
+            )
+            .await;
+            Ok(None)
+        }
+    }
+}
+
+/// Outcome of preparing a live sticky worker for a merge-base rework turn.
+enum StickyMergeBaseTurn {
+    /// Lease, baseline, and base merge are prepared; feed `turn` to the worker.
+    Feed { worker_index: usize, turn: String },
+    /// The lease/baseline install was lost or failed; the slot was released.
+    LeaseUnavailable,
+    /// No live worker, or its base refresh failed and the slot was released:
+    /// the fresh `spawn_remediation_worker` path owns this rework.
+    FreshWorker,
+}
+
+/// Shared sticky entry point for the MergeConflict sites: install the
+/// remediation lease and PR baseline, then refresh and merge the base.
+async fn prepare_sticky_merge_base_turn(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    name_pool: &mut Pool,
+    workers: &mut Vec<SlotState>,
+    task_id: i64,
+    pr: i64,
+    feedback: &str,
+) -> Result<StickyMergeBaseTurn> {
+    let Some(worker_index) = workers.iter().position(|w| w.task_id == task_id) else {
+        return Ok(StickyMergeBaseTurn::FreshWorker);
+    };
+    if !install_sticky_remediation_lease_and_baseline(
+        config,
+        workers[worker_index].agent_name.clone(),
+        task_id,
+        pr,
+        feedback,
+    )
+    .await?
+    {
+        let worker = workers.remove(worker_index);
+        cleanup_slot(
+            config,
+            wt_mgr,
+            name_pool,
+            worker,
+            None,
+            "remediation_lease_unavailable",
+        )
+        .await;
+        return Ok(StickyMergeBaseTurn::LeaseUnavailable);
+    }
+    Ok(
+        match refresh_sticky_worker_base(
+            config,
+            wt_mgr,
+            name_pool,
+            workers,
+            worker_index,
+            task_id,
+            feedback,
+        )
+        .await?
+        {
+            Some(turn) => StickyMergeBaseTurn::Feed { worker_index, turn },
+            None => StickyMergeBaseTurn::FreshWorker,
+        },
+    )
+}
+
+/// [`StickyMergeBaseTurn::FreshWorker`] arm of the in-review, checks-wait,
+/// and merge-time conflict sites, shaped like the merge-failure site. The
+/// `MergeConflict` transition already persisted one actionable `rework` turn
+/// (PR, `remediation_feedback`, bumped `rework_round`), so graceful drain is
+/// not an agent failure: leave it for restart recovery, where the lapsed-lease
+/// reap marks the recovered retry and `reconcile_remediation_retries`
+/// provisions the remediation worker. Only a missing PR fails the assignment.
+#[allow(clippy::too_many_arguments)]
+async fn provision_conflict_remediation_worker(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    name_pool: &mut Pool,
+    workers: &mut Vec<SlotState>,
+    lifetime_roster: &mut LifetimeRoster,
+    draining: bool,
+    task_id: i64,
+    pr: i64,
+    feedback: &str,
+    site: &str,
+) -> Result<()> {
+    // #175: no live worker — spawn remediation
+    log(&format!(
+        "no worker for rework on task #{task_id} ({site}) — spawning remediation worker"
+    ));
+    if pr <= 0 {
+        log(&format!(
+            "no PR — cannot spawn remediation for task #{task_id}"
+        ));
+        // Sweep-aware: this fails the `rework` worker-phase assignment, so a
+        // same-transaction lapsed-lease reap settles it instead of being
+        // rolled back.
+        fail_worker_assignment_settled(
+            &config.db_path,
+            "daemon",
+            task_id,
+            "no worker and no PR for rework",
+        )
+        .await;
+    } else if draining {
+        log(&format!(
+            "draining — deferring durable merge-conflict remediation for task #{task_id}"
+        ));
+    } else {
+        let spawn_ok = spawn_remediation_worker(
+            config,
+            wt_mgr,
+            name_pool,
+            workers,
+            lifetime_roster,
+            task_id,
+            pr,
+            feedback,
+        )
+        .await?;
+        if let Some(cause) = spawn_ok.provision_failure_cause() {
+            park_remediation_provision_failure(config, task_id, pr, feedback, cause).await;
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the current daemon-owned PR target for every sticky remediation
@@ -50886,8 +51052,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     async fn retained_dormant_worker_resumes_merge_replay_rework_without_restart() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("dormant-merge-replay.db");
-        let worktree = dir.path().join("worktree");
-        std::fs::create_dir_all(&worktree).unwrap();
+        let (worktree, pr_head, advanced_base) = sticky_base_refresh_fixture(dir.path(), false);
         let (program, args_path, _, cwd_path) = fake_codex_resume_program(dir.path());
         let (slot, _old_run_id, _old_capability) =
             dormant_codex_rework_fixture(&db_path, &worktree, Some("thread-exact"), "thread-exact");
@@ -50921,7 +51086,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         config.pr_target_program = Some(fake_gh_returning(
             dir.path(),
             "gh-dormant-merge-replay",
-            &open_pr_target_json("daemon/dormant-t1", "head-443", "main"),
+            &open_pr_target_json("daemon/dormant-t1", &pr_head, "main"),
         ));
         let wt_mgr = WorktreeManager::new();
         let mut name_pool = Pool::new_generated();
@@ -50951,6 +51116,23 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         }
         let args = std::fs::read_to_string(&args_path).expect("dormant turn launched");
         assert!(args.contains(feedback));
+        // The daemon refreshed the advanced base and merged it (cleanly)
+        // before the turn; the turn says so.
+        assert!(args.contains("BASE PREPARED BY THE DAEMON"));
+        assert!(args.contains("the merge completed cleanly"));
+        let worktree = workers[0].worktree_path.clone();
+        assert_eq!(
+            sync_fixture_git(&worktree, &["rev-parse", "origin/main"]),
+            advanced_base
+        );
+        sync_fixture_git(
+            &worktree,
+            &["merge-base", "--is-ancestor", &advanced_base, "HEAD"],
+        );
+        sync_fixture_git(
+            &worktree,
+            &["merge-base", "--is-ancestor", &pr_head, "HEAD"],
+        );
         let conn = quorum_core::db::open(&db_path).unwrap();
         let claim_holder: String = conn
             .query_row(
@@ -50962,6 +51144,336 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(claim_holder, "Dormant");
         drop(conn);
         workers.remove(0).kill_and_reap().await;
+    }
+
+    /// Real git fixture for a sticky worker's base refresh: a bare origin
+    /// whose `main` advances from a separate clone AFTER the PR branch is cut,
+    /// so the worker worktree's `origin/main` is stale (the PR's own base).
+    /// Returns `(worktree, pr_head, advanced_base_tip)`.
+    #[cfg(unix)]
+    fn sticky_base_refresh_fixture(dir: &Path, conflicting: bool) -> (PathBuf, String, String) {
+        let repo = recover_fixture_repo(dir);
+        let worktree = dir.join("worktree");
+        sync_fixture_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "daemon/dormant-t1",
+                worktree.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        std::fs::write(worktree.join("state.txt"), "worker\n").unwrap();
+        sync_fixture_git(&worktree, &["commit", "-qam", "worker"]);
+        sync_fixture_git(&worktree, &["push", "-q", "origin", "daemon/dormant-t1"]);
+        let pr_head = sync_fixture_git(&worktree, &["rev-parse", "HEAD"]);
+
+        let sibling = dir.join("sibling");
+        sync_fixture_git(
+            dir,
+            &[
+                "clone",
+                "-q",
+                dir.join("remote.git").to_str().unwrap(),
+                sibling.to_str().unwrap(),
+            ],
+        );
+        let file = if conflicting {
+            "state.txt"
+        } else {
+            "sibling.txt"
+        };
+        std::fs::write(sibling.join(file), "sibling merged first\n").unwrap();
+        sync_fixture_git(&sibling, &["add", file]);
+        sync_fixture_git(&sibling, &["commit", "-qm", "sibling merged first"]);
+        sync_fixture_git(&sibling, &["push", "-q", "origin", "main"]);
+        let advanced = sync_fixture_git(&sibling, &["rev-parse", "HEAD"]);
+        assert_ne!(
+            sync_fixture_git(&worktree, &["rev-parse", "origin/main"]),
+            advanced,
+            "the worker's origin/main must be stale before the daemon refresh"
+        );
+        (worktree, pr_head, advanced)
+    }
+
+    /// Shared sticky MergeConflict entry point (in-review, checks-wait,
+    /// merge-time, and merge-failure sites): before a turn is produced, the
+    /// live worktree holds the advanced remote base and the conflicted merge
+    /// is prepared exactly as for a fresh remediation worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sticky_merge_conflict_turn_refreshes_base_and_prepares_conflicted_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sticky-base-refresh.db");
+        let (worktree, pr_head, advanced_base) = sticky_base_refresh_fixture(dir.path(), true);
+        let (slot, _old_run_id, _old_capability) =
+            dormant_codex_rework_fixture(&db_path, &worktree, Some("thread-exact"), "thread-exact");
+        let task_id = slot.task_id;
+        let mut config = dormant_codex_test_config(db_path.clone(), dir.path().join("repo"), None);
+        config.repo = "test/repo".into();
+        config.pr_target_program = Some(fake_gh_returning(
+            dir.path(),
+            "gh-sticky-base-refresh",
+            &open_pr_target_json("daemon/dormant-t1", &pr_head, "main"),
+        ));
+        let wt_mgr = WorktreeManager::new();
+        let mut name_pool = Pool::new_generated();
+        name_pool.acquire_named("Dormant").unwrap();
+        let mut workers = vec![slot];
+        let feedback = merge_base_remediation_message(
+            "PR #443 has conflicts with main (a sibling PR likely merged first).",
+            "main",
+        );
+
+        let outcome = prepare_sticky_merge_base_turn(
+            &config,
+            &wt_mgr,
+            &mut name_pool,
+            &mut workers,
+            task_id,
+            443,
+            &feedback,
+        )
+        .await
+        .unwrap();
+
+        let StickyMergeBaseTurn::Feed { worker_index, turn } = outcome else {
+            panic!("a refreshed sticky worker must receive the prepared turn");
+        };
+        assert_eq!((worker_index, workers.len()), (0, 1));
+        assert_eq!(
+            sync_fixture_git(&worktree, &["rev-parse", "origin/main"]),
+            advanced_base
+        );
+        assert_eq!(
+            sync_fixture_git(&worktree, &["rev-parse", "MERGE_HEAD"]),
+            advanced_base
+        );
+        assert_eq!(
+            sync_fixture_git(&worktree, &["diff", "--name-only", "--diff-filter=U"]),
+            "state.txt"
+        );
+        assert_eq!(
+            sync_fixture_git(&worktree, &["rev-parse", "HEAD"]),
+            pr_head,
+            "the published PR head stays the merge's first parent"
+        );
+        assert_eq!(
+            sync_fixture_git(
+                &worktree,
+                &["config", "--worktree", "remote.origin.pushurl"]
+            ),
+            "push-disabled://daemon-owns-push"
+        );
+        assert!(turn.starts_with(&feedback));
+        assert!(turn.contains("BASE PREPARED BY THE DAEMON"));
+        assert!(turn.contains("still in progress because of conflicts"));
+        assert!(turn.contains("Do not abort the prepared merge"));
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let claim_holder: String = conn
+            .query_row(
+                "SELECT holder FROM claims WHERE target=?1 AND active=1",
+                [format!("task#{task_id}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(claim_holder, "Dormant");
+    }
+
+    /// A daemon-side base refresh failure never feeds the impossible turn and
+    /// never fails the task: the sticky slot is released with its own reason,
+    /// the lease is dropped, and the task stays in `rework` for the fresh
+    /// remediation path. No `errors` row is written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sticky_merge_conflict_base_refresh_failure_releases_slot_without_failing_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sticky-base-refresh-failure.db");
+        let (worktree, pr_head, _) = sticky_base_refresh_fixture(dir.path(), true);
+        let (slot, old_run_id, _old_capability) =
+            dormant_codex_rework_fixture(&db_path, &worktree, Some("thread-exact"), "thread-exact");
+        let task_id = slot.task_id;
+        let mut config = dormant_codex_test_config(db_path.clone(), dir.path().join("repo"), None);
+        config.repo = "test/repo".into();
+        config.pr_target_program = Some(fake_gh_returning(
+            dir.path(),
+            "gh-sticky-base-refresh-failure",
+            &open_pr_target_json("daemon/dormant-t1", &pr_head, "main"),
+        ));
+        // The daemon's fetch of the base fails.
+        std::fs::remove_dir_all(dir.path().join("remote.git")).unwrap();
+        let wt_mgr = WorktreeManager::new();
+        let mut name_pool = Pool::new_generated();
+        name_pool.acquire_named("Dormant").unwrap();
+        let mut workers = vec![slot];
+        let feedback = merge_base_remediation_message(
+            "PR #443 has conflicts with main (detected at merge time).",
+            "main",
+        );
+
+        let outcome = prepare_sticky_merge_base_turn(
+            &config,
+            &wt_mgr,
+            &mut name_pool,
+            &mut workers,
+            task_id,
+            443,
+            &feedback,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, StickyMergeBaseTurn::FreshWorker));
+        assert!(workers.is_empty(), "the sticky slot is released");
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.status, "rework");
+        let refs: serde_json::Value =
+            serde_json::from_str(task.refs.as_deref().unwrap_or("{}")).unwrap();
+        assert!(refs.get(tasks::PARKED_REF).is_none(), "not parked");
+        let active_claims: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM claims WHERE target=?1 AND active=1",
+                [tasks::lease_target(task_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_claims, 0, "the sticky lease is released");
+        let errors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM errors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 0, "a refresh failure is not an errors row");
+        let end_reason: Option<String> = conn
+            .query_row(
+                "SELECT end_reason FROM agent_runs WHERE id=?1",
+                [old_run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(end_reason.as_deref(), Some(STICKY_BASE_REFRESH_FAILED));
+    }
+
+    /// The in-review, checks-wait, and merge-time conflict sites share the
+    /// `FreshWorker` arm. During graceful drain a sticky base-refresh failure
+    /// defers: the task keeps its `rework` turn, rework round, and recovery
+    /// budget, no `AgentFailed` is applied, and the lapsed-lease reap later
+    /// marks it for `reconcile_remediation_retries`. Only a missing PR fails
+    /// the assignment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sticky_merge_conflict_refresh_failure_while_draining_defers_remediation() {
+        for (site, pr, expect_deferred) in [
+            ("pre-merge conflict", 443, true),
+            ("timeout + conflict", 443, true),
+            ("pre-merge conflict recheck", 443, true),
+            ("pre-merge conflict", 0, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("sticky-drain.db");
+            let (worktree, pr_head, _) = sticky_base_refresh_fixture(dir.path(), true);
+            let (slot, _old_run_id, _old_capability) = dormant_codex_rework_fixture(
+                &db_path,
+                &worktree,
+                Some("thread-exact"),
+                "thread-exact",
+            );
+            let task_id = slot.task_id;
+            let mut config =
+                dormant_codex_test_config(db_path.clone(), dir.path().join("repo"), None);
+            config.repo = "test/repo".into();
+            config.pr_target_program = Some(fake_gh_returning(
+                dir.path(),
+                "gh-sticky-drain",
+                &open_pr_target_json("daemon/dormant-t1", &pr_head, "main"),
+            ));
+            std::fs::remove_dir_all(dir.path().join("remote.git")).unwrap();
+            let wt_mgr = WorktreeManager::new();
+            let mut name_pool = Pool::new_generated();
+            name_pool.acquire_named("Dormant").unwrap();
+            let mut workers = vec![slot];
+            let mut lifetime_roster = LifetimeRoster::new();
+            let feedback = merge_base_remediation_message(
+                &format!("PR #443 has conflicts with main ({site})."),
+                "main",
+            );
+            let before = {
+                let conn = quorum_core::db::open(&db_path).unwrap();
+                tasks::get(&conn, task_id).unwrap().unwrap()
+            };
+            assert_eq!(before.status, "rework");
+
+            let outcome = prepare_sticky_merge_base_turn(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                task_id,
+                443,
+                &feedback,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, StickyMergeBaseTurn::FreshWorker),
+                "{site}"
+            );
+            provision_conflict_remediation_worker(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                &mut lifetime_roster,
+                true,
+                task_id,
+                pr,
+                &feedback,
+                site,
+            )
+            .await
+            .unwrap();
+
+            assert!(workers.is_empty(), "{site}: drain provisions no worker");
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            let after = tasks::get(&conn, task_id).unwrap().unwrap();
+            let agent_failed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE body LIKE '%no worker and no PR%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let errors: i64 = conn
+                .query_row("SELECT COUNT(*) FROM errors", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(errors, 0, "{site}: no errors row");
+            if !expect_deferred {
+                assert_ne!(
+                    (after.status.as_str(), after.recovery_attempts),
+                    ("rework", before.recovery_attempts),
+                    "{site} pr={pr}: a missing PR still fails the assignment"
+                );
+                continue;
+            }
+            assert_eq!(after.status, "rework", "{site}");
+            assert_eq!(after.rework_round, before.rework_round, "{site}");
+            assert_eq!(after.recovery_attempts, before.recovery_attempts, "{site}");
+            assert_eq!(agent_failed, 0, "{site}: no AgentFailed while draining");
+
+            // Restart pickup: once the provisioning grace lapses, the reap
+            // keeps the task in `rework` and marks the recovered retry that
+            // `reconcile_remediation_retries` provisions from.
+            quorum_core::sweep::reap_lapsed_tasks(&conn, now_unix() + 3600, 100).unwrap();
+            let reaped = tasks::get(&conn, task_id).unwrap().unwrap();
+            assert_eq!(reaped.status, "rework", "{site}");
+            assert_eq!(reaped.rework_round, before.rework_round, "{site}");
+            assert!(
+                recovered_remediation_retry_feedback(reaped.refs.as_deref()).is_some(),
+                "{site}: restart reconciliation must see the recovered retry"
+            );
+        }
     }
 
     /// The resume fires once, so an abnormal failure must not leave an idle
