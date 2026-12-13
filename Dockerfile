@@ -8,11 +8,11 @@ COPY quorum-core ./quorum-core
 COPY quorum ./quorum
 RUN cargo build --locked --release --bin quorum
 
-FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS codex-fetcher
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS codex-fetcher
 ARG CODEX_VERSION=0.146.0
 ARG CODEX_SHA256=3c89125af1d7c98abec8beb551292ef99daca52e204e5852a9139feae2c467e5
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates=20230311+deb12u1 curl \
+    && apt-get install --yes --no-install-recommends ca-certificates=20250419+deb13u1 curl \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/codex
 RUN curl --fail --location --show-error \
@@ -28,13 +28,13 @@ RUN curl --fail --location --show-error \
       --output /opt/codex/NOTICE \
     && rm /tmp/codex.tar.gz
 
-FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
-ARG GIT_VERSION=1:2.39.5-0+deb12u3
-ARG GH_VERSION=2.23.0+dfsg1-1
-ARG TINI_VERSION=0.19.0-1+b3
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG GIT_VERSION=1:2.47.3-0+deb13u1
+ARG GH_VERSION=2.46.0-3
+ARG TINI_VERSION=0.19.0-3+b8
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
-      ca-certificates=20230311+deb12u1 \
+      ca-certificates=20250419+deb13u1 \
       git="${GIT_VERSION}" \
       gh="${GH_VERSION}" \
       openssh-client \
