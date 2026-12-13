@@ -22,6 +22,7 @@ mod resource_health;
 mod secret_file;
 mod serve;
 mod serve_config;
+mod untrusted_fs;
 mod verdict;
 mod web;
 
