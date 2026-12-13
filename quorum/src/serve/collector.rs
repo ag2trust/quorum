@@ -1619,15 +1619,6 @@ pub(crate) fn build_gh_api_args(endpoint: &str, paginate: bool) -> Vec<String> {
     args
 }
 
-/// Env vars to set on any spawned `gh` process so `--repo owner/name` overrides
-/// take effect without relying on the `-R` shorthand (which `gh api` rejects).
-pub(crate) fn gh_env(repo: &Option<String>) -> Vec<(String, String)> {
-    match repo {
-        Some(r) if !r.is_empty() => vec![("GH_REPO".to_string(), r.clone())],
-        _ => Vec::new(),
-    }
-}
-
 async fn gh_api(gh: &GhCommand, endpoint: &str, paginate: bool) -> Result<String> {
     let args = build_gh_api_args(endpoint, paginate);
     run_gh(&args, gh).await
@@ -4388,18 +4379,6 @@ mod tests {
         let args = build_gh_api_args("repos/{owner}/{repo}/pulls/42", false);
         assert!(!args.iter().any(|a| a == "--paginate"));
         assert!(!args.iter().any(|a| a == "--slurp"));
-    }
-
-    #[test]
-    fn gh_env_sets_gh_repo_when_repo_provided() {
-        let env = gh_env(&Some("owner/name".into()));
-        assert_eq!(env, vec![("GH_REPO".to_string(), "owner/name".to_string())]);
-    }
-
-    #[test]
-    fn gh_env_empty_when_no_repo_override() {
-        assert!(gh_env(&None).is_empty());
-        assert!(gh_env(&Some(String::new())).is_empty());
     }
 
     #[tokio::test]
