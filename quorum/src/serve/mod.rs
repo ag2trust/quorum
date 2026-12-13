@@ -29,6 +29,11 @@ pub mod fallback_preflight;
 pub mod fallback_retire;
 pub mod github_outbox;
 pub mod grok_agent;
+// The shared adversarial fixture, for daemon-side unit tests of private
+// resolution helpers (the integration suites include the same file).
+#[cfg(all(test, unix))]
+#[path = "../../tests/support/hostile_git.rs"]
+mod hostile_git;
 pub mod merge;
 pub mod merged_continuation;
 pub mod names;
@@ -30892,22 +30897,21 @@ fn fallback_launch_failure(detail: impl Into<String>) -> runner::RunnerFailure {
 fn routed_provider_executable(
     config: &ServeConfig,
     kind: runner::AgentKind,
-    worktree: &Path,
 ) -> std::result::Result<String, runner::RunnerFailure> {
     let path = std::env::var_os("PATH");
-    routed_provider_executable_in_path(config, kind, worktree, path.as_deref())
+    routed_provider_executable_in_path(config, kind, path.as_deref())
 }
 
-/// Resolve a routed executable using the provider child's PATH semantics.
+/// Resolve a routed executable to an absolute path.
 ///
 /// Tests pass an explicit PATH so route validation remains deterministic; the
 /// production caller above supplies the daemon environment inherited by the
-/// child.  Relative and empty PATH components must be relative to `worktree`,
-/// because every provider adapter sets that as the child current directory.
+/// child.  A configured path must be absolute, and a bare name searches only
+/// absolute PATH entries, so the result never depends on the child's current
+/// directory (the managed worktree).
 fn routed_provider_executable_in_path(
     config: &ServeConfig,
     kind: runner::AgentKind,
-    worktree: &Path,
     path: Option<&std::ffi::OsStr>,
 ) -> std::result::Result<String, runner::RunnerFailure> {
     let requested = match (agent_bin_for_kind(config, kind), kind) {
@@ -30933,40 +30937,28 @@ fn routed_provider_executable_in_path(
         )));
     }
 
-    // Returning absolute candidates closes the cwd race between validation
-    // and exec.  It also gives bare routes the same interpretation as the
-    // adapter, which calls `current_dir(worktree)` on its child command.
-    let worktree_base = if worktree.is_absolute() {
-        worktree.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| {
-                fallback_launch_failure(format!("cannot resolve fallback worktree: {error}"))
-            })?
-            .join(worktree)
-    };
+    // Returning an absolute candidate closes the cwd race between validation
+    // and exec.  Nothing resolves relative to the managed worktree: the
+    // adapter runs its child with `current_dir(worktree)`, so a relative
+    // configured path or a relative/empty PATH entry would execute a
+    // run-written file (sandboxed-workspace spec, REMOVE row R18).
     let requested_path = Path::new(requested);
     let explicit_path = requested_path.is_absolute() || requested_path.components().count() > 1;
     let candidates = if explicit_path {
-        // Configured relative paths are relative to the managed worktree.
-        // `PathBuf::join` retains an absolute requested path unchanged.
-        let base = worktree_base;
-        vec![base.join(requested_path)]
+        if !requested_path.is_absolute() {
+            return Err(fallback_launch_failure(format!(
+                "routed {kind} executable '{requested}' must be an absolute path"
+            )));
+        }
+        vec![requested_path.to_path_buf()]
     } else {
+        // Bare names search only absolute PATH entries, in PATH order.  Empty
+        // (`::`, leading/trailing `:`), `.`, and other relative entries are
+        // skipped rather than rebased.
         path.map(|path| {
             std::env::split_paths(path)
-                .map(|directory| {
-                    let directory = if directory.is_absolute() {
-                        directory
-                    } else {
-                        // An empty PATH entry means the current directory;
-                        // relative entries have the same base.  The adapter's
-                        // current directory is the managed worktree, not the
-                        // daemon process cwd.
-                        worktree_base.join(directory)
-                    };
-                    directory.join(requested_path)
-                })
+                .filter(|directory| directory.is_absolute())
+                .map(|directory| directory.join(requested_path))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default()
@@ -31056,7 +31048,7 @@ async fn launch_and_commit_fallback(
             return Err(fallback_launch_failure(reason));
         }
     }
-    let executable = routed_provider_executable(config, kind, launch.worktree)?;
+    let executable = routed_provider_executable(config, kind)?;
     let adapter = runner_adapter_config(config, Some(&executable));
     let (mut proc, gate) = runner::RunnerProc::launch_gated(launch, &adapter).await?;
 
@@ -41326,49 +41318,170 @@ mod tests {
         }
     }
 
+    /// Plan §5 / REMOVE row R18: with the daemon (and so the provider child)
+    /// running in a hostile workspace that plants every provider binary at its
+    /// root, `.`, empty, and relative PATH entries are skipped, so a bare
+    /// provider name resolves only to the absolute `<bin>` entry.
     #[cfg(unix)]
     #[test]
-    fn routed_provider_executable_uses_worktree_for_relative_and_empty_path_entries() {
-        use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
+    fn routed_provider_executable_skips_dot_empty_and_relative_path_entries() {
+        use super::hostile_git::{plant_workspace, write_executable, Tripwire};
 
         let root = tempfile::tempdir().unwrap();
-        let worktree = root.path().join("worker-wt");
-        let tools = worktree.join("tools");
-        std::fs::create_dir_all(&tools).unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
+        let bin = root.path().join("bin");
+        for provider in ["claude", "codex", "grok"] {
+            write_executable(&bin.join(provider), "#!/bin/sh\nexit 0\n");
+        }
+
+        // The child resolves through the production entry point, reading
+        // its real PATH, with its cwd in the planted workspace exactly as a
+        // provider child's would be.  Re-exec keeps this process's cwd
+        // untouched for concurrently running tests.
+        for path_var in [
+            format!(".:{}", bin.display()),
+            format!("::{}", bin.display()),
+            format!("workspace:../workspace:{}:", bin.display()),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::tests::routed_provider_executable_path_entries_child",
+                    "--ignored",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .current_dir(&workspace.dir)
+                .env(ROUTED_PATH_ENTRIES_ROOT, root.path())
+                .env("PATH", &path_var)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "PATH={path_var}: child resolution failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        tripwire.assert_empty();
+    }
+
+    const ROUTED_PATH_ENTRIES_ROOT: &str = "QUORUM_TEST_ROUTED_PATH_ENTRIES_ROOT";
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child process for routed_provider_executable_skips_dot_empty_and_relative_path_entries"]
+    fn routed_provider_executable_path_entries_child() {
+        let root = PathBuf::from(std::env::var_os(ROUTED_PATH_ENTRIES_ROOT).unwrap());
+        let workspace = root.join("workspace");
+        assert_eq!(
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            std::fs::canonicalize(&workspace).unwrap()
+        );
+        let runner = live_fallback_runner(&root);
+        let mut config = live_fallback_test_config(
+            root.join("path-entries.db"),
+            &root,
+            &runner,
+            Arc::new(TimedOutPreReviewChecks),
+        );
+        config.agent_bin = None;
+        for (kind, name) in [
+            (runner::AgentKind::Claude, "claude"),
+            (runner::AgentKind::Codex, "codex"),
+            (runner::AgentKind::Grok, "grok"),
+        ] {
+            // The planted workspace binary is reachable through `.`, an
+            // empty entry, or a relative entry; only `<bin>` may win.
+            assert!(workspace.join(name).is_file());
+            let resolved = routed_provider_executable(&config, kind).unwrap();
+            assert_eq!(Path::new(&resolved), root.join("bin").join(name));
+        }
+        // With only non-absolute entries nothing resolves, loudly.
+        let error = routed_provider_executable_in_path(
+            &config,
+            runner::AgentKind::Codex,
+            Some(std::ffi::OsStr::new(".::workspace:../workspace")),
+        )
+        .unwrap_err();
+        assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
+        assert!(
+            error.detail().contains("missing or not executable"),
+            "{error}"
+        );
+    }
+
+    /// Plan §5 / REMOVE row R18: a relative configured executable (here
+    /// `agent_bin`, naming a planted workspace binary) fails the fallback
+    /// launch with `NonFailover` before any process starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_agent_bin_fails_fallback_launch_non_failover() {
+        use super::hostile_git::{plant_workspace, Tripwire};
+
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
         let runner = live_fallback_runner(root.path());
         let mut config = live_fallback_test_config(
-            root.path().join("worktree-path.db"),
+            root.path().join("relative-agent-bin.db"),
             root.path(),
             &runner,
             Arc::new(TimedOutPreReviewChecks),
         );
-        config.agent_bin = Some("fallback-codex".into());
+        seed_gated_fallback_journal(&config.db_path, &workspace.dir);
+        let environment = Vec::new();
 
-        let relative = tools.join("fallback-codex");
-        std::fs::write(&relative, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&relative, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let resolved = routed_provider_executable_in_path(
-            &config,
-            runner::AgentKind::Codex,
-            &worktree,
-            Some(OsString::from("tools").as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(Path::new(&resolved), relative);
-
-        let empty = worktree.join("fallback-codex");
-        std::fs::write(&empty, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let empty_path = OsString::from(":/definitely/not/a/provider-directory");
-        let resolved = routed_provider_executable_in_path(
-            &config,
-            runner::AgentKind::Codex,
-            &worktree,
-            Some(empty_path.as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(Path::new(&resolved), empty);
+        // Each would name the planted workspace `codex` if joined to the
+        // worktree (the child's cwd).
+        for relative in ["./codex", "../workspace/codex", "././/codex"] {
+            config.agent_bin = Some(relative.into());
+            let error = match launch_and_commit_fallback(
+                &config,
+                runner::AgentKind::Codex,
+                &runner::LaunchRequest {
+                    runner: runner::AgentKind::Codex,
+                    model: "gpt-5.6-terra",
+                    effort: "high",
+                    worktree: &workspace.dir,
+                    prompt: "must not execute",
+                    environment: &environment,
+                    mode: runner::LaunchMode::Normal,
+                    continuation_id: None,
+                    managed: None,
+                },
+                None,
+                gated_fallback_journal(&config.db_path, &workspace.dir),
+            )
+            .await
+            {
+                Ok(proc) => {
+                    let _ = proc.kill_and_reap().await;
+                    panic!("relative agent_bin {relative} must not launch");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.disposition(),
+                runner::FailureDisposition::NonFailover,
+                "{error}"
+            );
+            assert!(
+                error.detail().contains("must be an absolute path"),
+                "{error}"
+            );
+            let conn = quorum_core::db::open(&config.db_path).unwrap();
+            let marker: (String, Option<i32>) = conn
+                .query_row(
+                    "SELECT phase,pid FROM journal WHERE agent='Gated-Fallback'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(marker, ("fallback-pending".into(), None));
+        }
+        tripwire.assert_empty();
     }
 
     #[cfg(unix)]
@@ -41402,9 +41515,9 @@ mod tests {
             std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        let path_var = OsString::from("tools");
+        let path_var = OsString::from(&tools);
         let resolve = |config: &ServeConfig, kind| {
-            routed_provider_executable_in_path(config, kind, &worktree, Some(path_var.as_os_str()))
+            routed_provider_executable_in_path(config, kind, Some(path_var.as_os_str()))
         };
 
         // No declaration: loud non-failover refusal, even with agent_bin set.
@@ -41425,7 +41538,7 @@ mod tests {
         assert_eq!(error.detail(), external_agent::DETAIL_NO_EXECUTABLE);
         assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
 
-        // Declared bare executable resolves through PATH relative to the worktree.
+        // Declared bare executable resolves through the absolute PATH entry.
         let declared = tools.join("declared-runner");
         make_exec(&declared);
         let mut with_exec = spec.clone();
@@ -41434,11 +41547,21 @@ mod tests {
         let resolved = resolve(&config, runner::AgentKind::External).unwrap();
         assert_eq!(Path::new(&resolved), declared);
 
-        // Declared relative path resolves against the worktree.
-        with_exec.executable = Some("tools/declared-runner".into());
-        config.external_runner = Some(Arc::new(with_exec));
+        // Declared absolute path resolves unchanged.
+        with_exec.executable = Some(declared.to_string_lossy().into_owned());
+        config.external_runner = Some(Arc::new(with_exec.clone()));
         let resolved = resolve(&config, runner::AgentKind::External).unwrap();
         assert_eq!(Path::new(&resolved), declared);
+
+        // Declared relative path is refused, never joined to the worktree.
+        with_exec.executable = Some("tools/declared-runner".into());
+        config.external_runner = Some(Arc::new(with_exec));
+        let error = resolve(&config, runner::AgentKind::External).unwrap_err();
+        assert!(
+            error.detail().contains("must be an absolute path"),
+            "{error}"
+        );
+        assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
 
         // Declared but missing executable fails with the existing path error.
         let mut missing = spec.clone();
