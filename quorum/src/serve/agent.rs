@@ -44,8 +44,10 @@ const REPO_INSTRUCTIONS_CAP: u64 = 96 * 1024;
 /// Read the worktree's repository instruction file for a restricted run.
 ///
 /// The run controls the worktree, so the file is opened beneath the worktree
-/// root descriptor through `untrusted_fs`: a symbolic link, FIFO, hard link,
-/// directory, or over-cap file is refused, and the refusal fails the spawn
+/// root descriptor through `untrusted_fs`. One in-tree symbolic-link hop to a
+/// plain relative path is followed (see below); any other symbolic link, a
+/// FIFO, hard link, directory, or over-cap file is refused, and the refusal
+/// fails the spawn
 /// rather than silently dropping the instructions. The run receives the
 /// bytes, never a path into the worktree. An absent or empty file yields
 /// `None`.
@@ -63,13 +65,33 @@ fn read_repo_instructions(worktree: &std::path::Path) -> std::io::Result<Option<
             format!("repository instruction file refused for a restricted run: {e}"),
         )
     };
+    // A repository may track its instruction file as a symbolic link to
+    // another tracked file (this one does: CLAUDE.md -> AGENT_GUIDE.md), and
+    // a frozen `git archive` view keeps the link. Resolve exactly one hop by
+    // re-opening the link's target through `open_regular_beneath`: an
+    // absolute target, a `..` or `.` component, a further link anywhere on
+    // the path, a hard link, or an over-cap file stays refused. If the entry
+    // is swapped between `read_link` and the open, the no-follow open still
+    // refuses whatever it finds.
+    let (rel, via_link) = match std::fs::read_link(worktree.join(REPO_INSTRUCTIONS_FILE)) {
+        Ok(target) => (target, true),
+        Err(_) => (std::path::PathBuf::from(REPO_INSTRUCTIONS_FILE), false),
+    };
     let file = match crate::untrusted_fs::open_regular_beneath(
         root.as_fd(),
-        std::path::Path::new(REPO_INSTRUCTIONS_FILE),
+        &rel,
         REPO_INSTRUCTIONS_CAP,
     ) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Only a genuinely absent file means "no instructions"; a dangling
+        // link is refused like any other unusable link.
+        Err(e) if !via_link && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if via_link => {
+            return Err(refused(std::io::Error::new(
+                e.kind(),
+                format!("{REPO_INSTRUCTIONS_FILE} is a symbolic link whose target {e}"),
+            )))
+        }
         Err(e) => return Err(refused(e)),
     };
     let bytes = file.read_to_vec().map_err(refused)?;
@@ -2386,6 +2408,45 @@ mod tests {
         }
     }
 
+    /// Regression: a repository may track CLAUDE.md as a symbolic link to
+    /// another tracked file (this repository does: CLAUDE.md ->
+    /// AGENT_GUIDE.md), and the frozen planner view keeps the link. One
+    /// in-tree hop is resolved through `untrusted_fs` and its bytes are
+    /// injected; no argv element names the link or its target path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_restricted_follows_one_in_tree_claude_md_link() {
+        const BODY: &str = "# Agent guide\nshared rules\n";
+        for target in ["AGENT_GUIDE.md", "docs/guide.md"] {
+            for (mode, gated) in RESTRICTED_PATHS {
+                let tmp = tempfile::tempdir().unwrap();
+                let target_path = tmp.path().join(target);
+                std::fs::create_dir_all(target_path.parent().unwrap()).unwrap();
+                std::fs::write(&target_path, BODY).unwrap();
+                std::os::unix::fs::symlink(target, tmp.path().join("CLAUDE.md")).unwrap();
+                let args = spawn_restricted_path(tmp.path(), mode, gated)
+                    .await
+                    .unwrap_or_else(|e| panic!("{target} {mode:?} gated={gated}: {e}"));
+                let context = format!("{target} {mode:?} gated={gated}: {args:?}");
+                let index = args
+                    .iter()
+                    .position(|arg| arg == "--append-system-prompt")
+                    .unwrap_or_else(|| panic!("instructions not injected: {context}"));
+                assert_eq!(
+                    args[index + 1..index + 3].join("\n") + "\n",
+                    BODY,
+                    "{context}"
+                );
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg.contains("CLAUDE.md") || arg.contains(target)),
+                    "{context}"
+                );
+            }
+        }
+    }
+
     /// HARDEN H3: a run-controlled worktree may replace its instruction file
     /// with a symbolic link to a secret, a hard link to it, a FIFO, a
     /// directory, or an over-cap file. Every restricted spawn path refuses
@@ -2400,12 +2461,38 @@ mod tests {
         std::fs::write(&secret, SENTINEL).unwrap();
 
         type Plant = fn(&std::path::Path, &std::path::Path);
-        let plants: [(&str, Plant); 6] = [
+        let plants: [(&str, Plant); 11] = [
             ("symlink", |secret, md| {
                 std::os::unix::fs::symlink(secret, md).unwrap()
             }),
             ("dangling symlink", |secret, md| {
                 std::os::unix::fs::symlink(secret.with_file_name("missing"), md).unwrap()
+            }),
+            ("dangling relative symlink", |_, md| {
+                std::os::unix::fs::symlink("missing.md", md).unwrap()
+            }),
+            ("dot-dot symlink", |secret, md| {
+                // `../<tmp>/secret` style escape; refused by its `..`.
+                let escape = std::path::Path::new("..").join(
+                    secret
+                        .strip_prefix(md.parent().unwrap().parent().unwrap())
+                        .unwrap_or(secret),
+                );
+                std::os::unix::fs::symlink(escape, md).unwrap()
+            }),
+            ("symlink chain", |secret, md| {
+                let hop = md.with_file_name("hop.md");
+                std::os::unix::fs::symlink(secret, &hop).unwrap();
+                std::os::unix::fs::symlink("hop.md", md).unwrap()
+            }),
+            ("symlink through linked dir", |secret, md| {
+                let dir = md.with_file_name("docs");
+                std::os::unix::fs::symlink(secret.parent().unwrap(), &dir).unwrap();
+                std::os::unix::fs::symlink("docs/secret", md).unwrap()
+            }),
+            ("symlink to hard link", |secret, md| {
+                std::fs::hard_link(secret, md.with_file_name("guide.md")).unwrap();
+                std::os::unix::fs::symlink("guide.md", md).unwrap()
             }),
             ("hard link", |secret, md| {
                 std::fs::hard_link(secret, md).unwrap()
