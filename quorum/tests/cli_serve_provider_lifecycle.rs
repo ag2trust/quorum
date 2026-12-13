@@ -861,6 +861,9 @@ impl Case {
             r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$QUORUM_TEST_GH_STATE/calls"
+# GhCommand children carry GIT_DIR at a nonexistent path; the shim's own
+# fixture lookups below target the test repo explicitly.
+unset GIT_DIR GIT_CEILING_DIRECTORIES
 cmd="${1:-} ${2:-}"
 if [ "$cmd" = "auth token" ]; then printf 'shim-token\n'; exit 0; fi
 if [ "$cmd" = "pr create" ]; then
@@ -885,10 +888,8 @@ elif [ "$cmd" = "pr list" ]; then
     printf '[]\n'
   fi
 elif [ "$cmd" = "pr view" ]; then
-  # GhCommand argv: `pr view --repo owner/name <pr> ...`; the fake plays
-  # GitHub, so its own git reads ignore the child's nonexistent GIT_DIR.
-  pr=""; for a in "$@"; do case "$a" in ''|*[!0-9]*) ;; *) pr="$a"; break ;; esac; done
-  unset GIT_DIR GIT_CEILING_DIRECTORIES
+  pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
   if [ -f "$QUORUM_TEST_GH_STATE/block-pr-view" ]; then
     : > "$QUORUM_TEST_GH_STATE/started-pr-view"
     while [ ! -f "$QUORUM_TEST_GH_STATE/release-pr-view" ]; do /bin/sleep 0.05; done

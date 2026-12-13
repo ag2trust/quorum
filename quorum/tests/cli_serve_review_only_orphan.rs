@@ -138,9 +138,8 @@ if [ "$cmd" = "auth token" ]; then printf 'shim-token\n'; exit 0; fi
 if [ "$cmd" = "pr list" ]; then
   printf '[]\n'
 elif [ "$cmd" = "pr view" ]; then
-  # GhCommand argv: `pr view --repo owner/name <pr> ...`; the fake plays
-  # GitHub, so its own git reads ignore the child's nonexistent GIT_DIR.
-  pr=""; for a in "$@"; do case "$a" in ''|*[!0-9]*) ;; *) pr="$a"; break ;; esac; done
+  pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
   unset GIT_DIR GIT_CEILING_DIRECTORIES
   # Optional per-PR head map ("<pr> <branch>" lines); default keeps task #1.
   branch="$(sed -n "s/^$pr //p" "$QUORUM_TEST_REPO/.git/quorum-test-pr-branches" 2>/dev/null | head -n 1)"
