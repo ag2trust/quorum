@@ -414,6 +414,60 @@ fn serve_without_any_commit_identity_fails_startup_with_exit_2() {
     );
 }
 
+/// The configured `repo` is the daemon's only GitHub target: a value that is
+/// not `owner/name` refuses startup (exit 2) before any state is created, and
+/// is never replaced by `repo_dir`'s remote. A valid one registers
+/// `<state dir>/empty` before the first daemon git call (the host-identity
+/// probe, whose failure here stops startup right after it).
+#[test]
+fn serve_requires_configured_owner_name_repo_and_registers_empty_dir_first() {
+    let home = tempfile::tempdir().unwrap();
+    let empty_global = home.path().join("empty-gitconfig");
+    std::fs::write(&empty_global, "").unwrap();
+    let config_path = home.path().join("routing.toml");
+    std::fs::write(&config_path, ROUTING_POLICY).unwrap();
+    // A repo_dir whose origin remote is a valid slug-looking URL: it must
+    // never stand in for the configured repository.
+    let repo_dir = home.path().join("checkout");
+    std::fs::create_dir(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    let serve = |repo: &str| {
+        Command::new(cargo_bin())
+            .env("QUORUM_HOME", home.path())
+            .env("GIT_CONFIG_GLOBAL", &empty_global)
+            .args(["serve", "--config", &config_path.to_string_lossy()])
+            .args(["--repo", repo, "--repo-dir", &repo_dir.to_string_lossy()])
+            .args(["--worktree-base", "/tmp/y"])
+            .output()
+            .unwrap()
+    };
+
+    for bad in ["not-a-slug", "a/b/c", "owner/", ".x/y"] {
+        let output = serve(bad);
+        assert_eq!(output.status.code(), Some(2), "{bad}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("owner/name") && !stderr.contains("resolved serve config"),
+            "{bad}: {stderr}"
+        );
+    }
+    assert!(
+        !home.path().join("repos").exists(),
+        "an invalid repo must be refused before any state directory exists"
+    );
+
+    let output = serve("test/repo");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("cannot resolve the daemon commit identity"),
+        "{output:?}"
+    );
+    let empty = home.path().join("repos/test__repo/empty");
+    assert!(empty.is_dir(), "<state dir>/empty must be registered first");
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+}
+
 #[test]
 fn serve_accepts_self_update_branch_flag() {
     let output = Command::new(cargo_bin())

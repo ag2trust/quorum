@@ -473,31 +473,6 @@ fn parse_ttl(s: &str) -> Result<i64> {
         .ok_or_else(|| QuorumError::Usage(format!("duration too large (max {MAX_TTL_SECS}s): {s}")))
 }
 
-fn resolve_gh_repo(repo_dir: &str) -> Option<String> {
-    let child = std::process::Command::new("gh")
-        .args([
-            "repo",
-            "view",
-            "--json",
-            "nameWithOwner",
-            "-q",
-            ".nameWithOwner",
-        ])
-        .current_dir(repo_dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let nwo = wait_child_stdout(child, std::time::Duration::from_secs(15))?;
-    let nwo = nwo.trim().to_string();
-    if nwo.contains('/') {
-        Some(nwo)
-    } else {
-        None
-    }
-}
-
 fn manual_close_reason_marks_obsolete(reason: &str) -> bool {
     let words = reason
         .split(|ch: char| !ch.is_alphanumeric())
@@ -529,42 +504,6 @@ fn manual_close_reason_marks_obsolete(reason: &str) -> bool {
                         && obsolete == "obsolete"
             )
         })
-}
-
-/// Wait for a spawned child with a timeout. Returns stdout on success, None on
-/// failure/timeout. On timeout the child is killed and a warning is emitted.
-fn wait_child_stdout(
-    mut child: std::process::Child,
-    timeout: std::time::Duration,
-) -> Option<String> {
-    use std::io::Read as _;
-
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    let mut buf = String::new();
-                    if let Some(mut stdout) = child.stdout.take() {
-                        let _ = stdout.read_to_string(&mut buf);
-                    }
-                    return Some(buf);
-                }
-                return None;
-            }
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                eprintln!(
-                    "WARN: resolve_gh_repo: subprocess timed out after {timeout:?}, \
-                     falling back to None"
-                );
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(_) => return None,
-        }
-    }
 }
 
 fn dispatch(cmd: cli::Command) -> Result<i32> {
@@ -1601,6 +1540,22 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                     "serve requires --repo (or repo in config file)".into(),
                 ));
             }
+            // The configured repository is the daemon's only GitHub target:
+            // it is never inferred from repo_dir's remote.
+            let gh_repo = github_credentials::GhRepo::parse(&r_repo.value).map_err(|error| {
+                QuorumError::Usage(format!(
+                    "serve requires --repo (or repo in config file) to be a GitHub owner/name: \
+                     {error}"
+                ))
+            })?;
+            // Register `<state dir>/empty` before any daemon gh or git call.
+            let db = paths::ensure_repo_dir(&r_repo.value)?;
+            let state_dir = db
+                .parent()
+                .ok_or_else(|| QuorumError::Io("quorum.db path has no parent directory".into()))?;
+            quorum_core::git::register_process_empty_dir(quorum_core::git::EmptyDir::ensure(
+                state_dir,
+            )?)?;
 
             // If we didn't load a config (no --config, no --repo for default path),
             // try the default path using the now-resolved repo.
@@ -1849,14 +1804,6 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 banner_text.replace('\n', "\nquorum serve: ")
             );
 
-            let db = paths::ensure_repo_dir(&r_repo.value)?;
-
-            let state_dir = db
-                .parent()
-                .ok_or_else(|| QuorumError::Io("quorum.db path has no parent directory".into()))?;
-            quorum_core::git::register_process_empty_dir(quorum_core::git::EmptyDir::ensure(
-                state_dir,
-            )?)?;
             let r_session_base = serve_config::resolve_session_base(
                 file_cfg.session_base.as_deref(),
                 state_dir,
@@ -1887,7 +1834,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                         publication_credentials: std::sync::Arc::new(
                             github_credentials::LocalDefaultCredentialSource::new(None),
                         ),
-                        gh_repo: resolve_gh_repo(&r_repo_dir.value),
+                        gh_repo: Some(gh_repo.as_str().to_string()),
                         base_branch: r_base_branch.value.clone(),
                         self_update_branch: r_self_update_branch.value.clone(),
                         gh_program: std::path::PathBuf::from("gh"),
@@ -1907,7 +1854,9 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             let resolved_self_repo = if r_self_update.value {
                 r_self_repo
                     .value
-                    .or_else(|| resolve_gh_repo(&r_repo_dir.value))
+                    // Defaults to the configured managed repository (never
+                    // repo_dir's remote).
+                    .or_else(|| Some(gh_repo.as_str().to_string()))
             } else {
                 None
             };
@@ -2642,7 +2591,7 @@ fn main() {
 mod tests {
     use super::{
         assemble_status_snapshot, parse_ttl, resolve_repo_override, resolve_web_log_dir,
-        tail_output_for_line, validate_external_poll_interval, wait_child_stdout,
+        tail_output_for_line, validate_external_poll_interval,
     };
 
     #[test]
@@ -2820,45 +2769,6 @@ mod tests {
             assert!(validate_external_poll_interval(name, 30).is_ok());
         }
         assert!(validate_external_poll_interval("sha_poll_interval_secs", 600).is_ok());
-    }
-
-    #[test]
-    fn wait_child_stdout_returns_output_on_fast_exit() {
-        let child = std::process::Command::new("echo")
-            .arg("hello")
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let result = wait_child_stdout(child, std::time::Duration::from_secs(5));
-        assert_eq!(result.unwrap().trim(), "hello");
-    }
-
-    #[test]
-    fn wait_child_stdout_returns_none_on_failure() {
-        let child = std::process::Command::new("sh")
-            .args(["-c", "exit 1"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let result = wait_child_stdout(child, std::time::Duration::from_secs(5));
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn wait_child_stdout_kills_on_timeout() {
-        let child = std::process::Command::new("sleep")
-            .arg("60")
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let start = std::time::Instant::now();
-        let result = wait_child_stdout(child, std::time::Duration::from_millis(500));
-        let elapsed = start.elapsed();
-        assert!(result.is_none(), "timed-out child must return None");
-        assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "must not wait for the full sleep; elapsed: {elapsed:?}"
-        );
     }
 
     #[test]
