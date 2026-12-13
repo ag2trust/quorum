@@ -33,6 +33,83 @@ pub fn new_session_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Repository instruction file a restricted Claude run receives explicitly,
+/// relative to the worktree root.
+const REPO_INSTRUCTIONS_FILE: &str = "CLAUDE.md";
+
+/// Largest repository instruction file passed to a restricted run. Its bytes
+/// travel as one argv element, which Linux limits to 128 KiB.
+const REPO_INSTRUCTIONS_CAP: u64 = 96 * 1024;
+
+/// Read the worktree's repository instruction file for a restricted run.
+///
+/// The run controls the worktree, so the file is opened beneath the worktree
+/// root descriptor through `untrusted_fs`. One in-tree symbolic-link hop to a
+/// plain relative path is followed (see below); any other symbolic link, a
+/// FIFO, hard link, directory, or over-cap file is refused, and the refusal
+/// fails the spawn
+/// rather than silently dropping the instructions. The run receives the
+/// bytes, never a path into the worktree. An absent or empty file yields
+/// `None`.
+fn read_repo_instructions(worktree: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(worktree)?;
+    let refused = |e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!("repository instruction file refused for a restricted run: {e}"),
+        )
+    };
+    // A repository may track its instruction file as a symbolic link to
+    // another tracked file (this one does: CLAUDE.md -> AGENT_GUIDE.md), and
+    // a frozen `git archive` view keeps the link. Resolve exactly one hop by
+    // re-opening the link's target through `open_regular_beneath`: an
+    // absolute target, a `..` or `.` component, a further link anywhere on
+    // the path, a hard link, or an over-cap file stays refused. If the entry
+    // is swapped between `read_link` and the open, the no-follow open still
+    // refuses whatever it finds.
+    let (rel, via_link) = match std::fs::read_link(worktree.join(REPO_INSTRUCTIONS_FILE)) {
+        Ok(target) => (target, true),
+        Err(_) => (std::path::PathBuf::from(REPO_INSTRUCTIONS_FILE), false),
+    };
+    let file = match crate::untrusted_fs::open_regular_beneath(
+        root.as_fd(),
+        &rel,
+        REPO_INSTRUCTIONS_CAP,
+    ) {
+        Ok(file) => file,
+        // Only a genuinely absent file means "no instructions"; a dangling
+        // link is refused like any other unusable link.
+        Err(e) if !via_link && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if via_link => {
+            return Err(refused(std::io::Error::new(
+                e.kind(),
+                format!("{REPO_INSTRUCTIONS_FILE} is a symbolic link whose target {e}"),
+            )))
+        }
+        Err(e) => return Err(refused(e)),
+    };
+    let bytes = file.read_to_vec().map_err(refused)?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        refused(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not valid UTF-8",
+        ))
+    })?;
+    if text.contains('\0') {
+        return Err(refused(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "contains a NUL byte",
+        )));
+    }
+    Ok((!text.is_empty()).then_some(text))
+}
+
 pub struct AgentProc {
     child: Child,
     process_group_id: libc::pid_t,
@@ -515,8 +592,8 @@ impl AgentProc {
     /// the planner may inspect the frozen repository, but cannot invoke Bash,
     /// write files, persist a provider session, or load user/project
     /// settings, hooks, or plugins (`--setting-sources ""`). The repo
-    /// CLAUDE.md is injected explicitly via `--append-system-prompt-file`
-    /// when present, since Claude's native CLAUDE.md discovery is gated on
+    /// CLAUDE.md bytes are injected explicitly via `--append-system-prompt`
+    /// when present (see [`read_repo_instructions`]), since Claude's native CLAUDE.md discovery is gated on
     /// the `project` settings source that this closes.
     ///
     /// `agent_mcp` is `Some` only for a planner carrying a complete managed run
@@ -544,11 +621,16 @@ impl AgentProc {
         restricted: RestrictedMode,
         agent_mcp: Option<AgentMcpServer>,
     ) -> std::io::Result<Self> {
-        // Rendered before anything is built so a broken envelope spawns
-        // nothing.
+        // Rendered before anything is built so a broken envelope or a
+        // refused instruction file spawns nothing.
         let mcp_config = agent_mcp
             .map(|_| claude_mcp_config(&spec.env_vars))
             .transpose()?;
+        let repo_instructions = if restricted == RestrictedMode::None {
+            None
+        } else {
+            read_repo_instructions(&spec.worktree)?
+        };
         let bin = agent_bin.unwrap_or("claude");
         let mut cmd = Command::new(bin);
         cmd.arg("-p")
@@ -585,12 +667,10 @@ impl AgentProc {
             }
             // `--setting-sources ""` gates Claude's native CLAUDE.md
             // discovery along with settings/hooks/plugins, so inject the
-            // repo CLAUDE.md explicitly — but only when it exists; the CLI
-            // fails argument validation on a missing
-            // `--append-system-prompt-file` path.
-            let claude_md = spec.worktree.join("CLAUDE.md");
-            if claude_md.is_file() {
-                cmd.arg("--append-system-prompt-file").arg(&claude_md);
+            // repo instructions explicitly, as bytes read through
+            // `untrusted_fs` — never as a path into the worktree.
+            if let Some(text) = &repo_instructions {
+                cmd.arg("--append-system-prompt").arg(text);
             }
         } else {
             cmd.arg("--add-dir").arg(&spec.worktree);
@@ -673,6 +753,11 @@ impl AgentProc {
         let mcp_config = agent_mcp
             .map(|_| claude_mcp_config(&spec.env_vars))
             .transpose()?;
+        let repo_instructions = if restricted == RestrictedMode::None {
+            None
+        } else {
+            read_repo_instructions(&spec.worktree)?
+        };
         let bin = agent_bin.unwrap_or("claude");
         let (mut cmd, gate) = gated_command(AgentKind::Claude, bin)?;
         cmd.arg("-p")
@@ -707,9 +792,8 @@ impl AgentProc {
             if restricted == RestrictedMode::Planner {
                 cmd.arg("--add-dir").arg(&spec.worktree);
             }
-            let claude_md = spec.worktree.join("CLAUDE.md");
-            if claude_md.is_file() {
-                cmd.arg("--append-system-prompt-file").arg(&claude_md);
+            if let Some(text) = &repo_instructions {
+                cmd.arg("--append-system-prompt").arg(text);
             }
         } else {
             cmd.arg("--add-dir").arg(&spec.worktree);
@@ -1311,7 +1395,7 @@ fn normalize_event(event: Event) -> Vec<AgentEvent> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestrictedMode {
     None,
     ClosedBook,
@@ -1944,6 +2028,8 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
+        // Exercise the injected repository instruction argument.
+        std::fs::write(tmp.path().join("CLAUDE.md"), "# Repo rules\n- be brief\n").unwrap();
         let mut spec = classifier_spec(tmp.path(), false);
         spec.env_vars = no_auth_env(tmp.path());
 
@@ -1969,6 +2055,8 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
+        // Exercise the injected repository instruction argument.
+        std::fs::write(tmp.path().join("CLAUDE.md"), "# Repo rules\n- be brief\n").unwrap();
         let mut spec = classifier_spec(tmp.path(), false);
         spec.model = "claude-opus-4-6".into();
         spec.effort = "high".into();
@@ -2217,33 +2305,250 @@ mod tests {
         );
     }
 
+    /// Every restricted spawn path: (mode, gated).
+    const RESTRICTED_PATHS: [(RestrictedMode, bool); 4] = [
+        (RestrictedMode::ClosedBook, false),
+        (RestrictedMode::ClosedBook, true),
+        (RestrictedMode::Planner, false),
+        (RestrictedMode::Planner, true),
+    ];
+
+    /// Spawn one restricted path against a recording fake and return its
+    /// argv, or the spawn error. On error, asserts no provider ran.
+    #[cfg(unix)]
+    async fn spawn_restricted_path(
+        worktree: &std::path::Path,
+        mode: RestrictedMode,
+        gated: bool,
+    ) -> std::io::Result<Vec<String>> {
+        let (fake, args_path) = recording_claude(worktree);
+        let spec = planner_spec(worktree);
+        let spawned = if gated {
+            match AgentProc::spawn_configured_gated(&spec, fake.to_str(), mode, None) {
+                Ok((proc, gate)) => Ok(gate
+                    .release(crate::serve::runner::RunnerProc::Claude(proc))
+                    .await
+                    .unwrap()),
+                Err(e) => Err(e),
+            }
+        } else {
+            AgentProc::spawn_configured(&spec, fake.to_str(), mode, None)
+                .map(crate::serve::runner::RunnerProc::Claude)
+        };
+        match spawned {
+            Ok(proc) => {
+                let args = read_recorded_args(&args_path).await;
+                let _ = proc.kill_and_reap().await;
+                Ok(args)
+            }
+            Err(e) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(!args_path.exists(), "a refused spawn ran a provider");
+                Err(e)
+            }
+        }
+    }
+
     /// `--setting-sources ""` gates Claude's native CLAUDE.md discovery, so a
-    /// restricted spawn must inject it explicitly — but only when the file
-    /// actually exists in the spec's worktree; a missing path would fail CLI
-    /// argument validation for `--append-system-prompt-file`.
+    /// restricted spawn injects it explicitly when present — as bytes read
+    /// through `untrusted_fs`, never as a path into the worktree — and
+    /// injects nothing when absent or empty.
     #[cfg(unix)]
     #[tokio::test]
-    async fn claude_planner_injects_claude_md_only_when_present() {
-        let tmp = tempfile::tempdir().unwrap();
-        let spec = planner_spec(tmp.path());
-        let args = capture_planner_args(tmp.path(), &spec, None).await;
-        assert!(
-            !args.iter().any(|arg| arg == "--append-system-prompt-file"),
-            "planner injected a nonexistent CLAUDE.md: {args:?}"
-        );
+    async fn claude_restricted_injects_claude_md_bytes_only_when_present() {
+        const BODY: &str = "# Repo customizations\nline two\n";
+        for (mode, gated) in RESTRICTED_PATHS {
+            for content in [None, Some(""), Some(BODY)] {
+                let tmp = tempfile::tempdir().unwrap();
+                let claude_md = tmp.path().join("CLAUDE.md");
+                if let Some(content) = content {
+                    std::fs::write(&claude_md, content).unwrap();
+                }
+                let args = spawn_restricted_path(tmp.path(), mode, gated)
+                    .await
+                    .expect("restricted spawn");
+                let context = format!("{mode:?} gated={gated} content={content:?}: {args:?}");
+                assert!(
+                    !args.iter().any(|arg| arg == "--append-system-prompt-file"),
+                    "{context}"
+                );
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg.contains(&*claude_md.to_string_lossy())),
+                    "an argv element names the worktree instruction file: {context}"
+                );
+                if mode == RestrictedMode::ClosedBook {
+                    // The closed-book run receives no worktree path at all.
+                    assert!(
+                        !args
+                            .iter()
+                            .any(|arg| arg.contains(&*tmp.path().to_string_lossy())),
+                        "{context}"
+                    );
+                }
+                // The bare-agent and settings gates are unchanged.
+                assert_eq!(flag_value(&args, "--setting-sources"), "", "{context}");
+                assert!(!args.iter().any(|arg| arg == "--bare"), "{context}");
+                if content == Some(BODY) {
+                    // The recorder prints one argv element per line, so the
+                    // multi-line value follows the flag across lines.
+                    let index = args
+                        .iter()
+                        .position(|arg| arg == "--append-system-prompt")
+                        .unwrap_or_else(|| panic!("instructions not injected: {context}"));
+                    assert_eq!(args[index + 1..index + 3].join("\n") + "\n", BODY);
+                } else {
+                    assert!(
+                        !args.iter().any(|arg| arg == "--append-system-prompt"),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
 
-        let with_claude_md = tempfile::tempdir().unwrap();
-        std::fs::write(
-            with_claude_md.path().join("CLAUDE.md"),
-            "# Repo customizations\n",
-        )
-        .unwrap();
-        let spec_with_md = planner_spec(with_claude_md.path());
-        let args_with_md = capture_planner_args(with_claude_md.path(), &spec_with_md, None).await;
-        let injected = flag_value(&args_with_md, "--append-system-prompt-file");
-        assert_eq!(
-            std::fs::canonicalize(injected).unwrap(),
-            std::fs::canonicalize(with_claude_md.path().join("CLAUDE.md")).unwrap(),
+    /// Regression: a repository may track CLAUDE.md as a symbolic link to
+    /// another tracked file (this repository does: CLAUDE.md ->
+    /// AGENT_GUIDE.md), and the frozen planner view keeps the link. One
+    /// in-tree hop is resolved through `untrusted_fs` and its bytes are
+    /// injected; no argv element names the link or its target path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_restricted_follows_one_in_tree_claude_md_link() {
+        const BODY: &str = "# Agent guide\nshared rules\n";
+        for target in ["AGENT_GUIDE.md", "docs/guide.md"] {
+            for (mode, gated) in RESTRICTED_PATHS {
+                let tmp = tempfile::tempdir().unwrap();
+                let target_path = tmp.path().join(target);
+                std::fs::create_dir_all(target_path.parent().unwrap()).unwrap();
+                std::fs::write(&target_path, BODY).unwrap();
+                std::os::unix::fs::symlink(target, tmp.path().join("CLAUDE.md")).unwrap();
+                let args = spawn_restricted_path(tmp.path(), mode, gated)
+                    .await
+                    .unwrap_or_else(|e| panic!("{target} {mode:?} gated={gated}: {e}"));
+                let context = format!("{target} {mode:?} gated={gated}: {args:?}");
+                let index = args
+                    .iter()
+                    .position(|arg| arg == "--append-system-prompt")
+                    .unwrap_or_else(|| panic!("instructions not injected: {context}"));
+                assert_eq!(
+                    args[index + 1..index + 3].join("\n") + "\n",
+                    BODY,
+                    "{context}"
+                );
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg.contains("CLAUDE.md") || arg.contains(target)),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    /// HARDEN H3: a run-controlled worktree may replace its instruction file
+    /// with a symbolic link to a secret, a hard link to it, a FIFO, a
+    /// directory, or an over-cap file. Every restricted spawn path refuses
+    /// it loudly, spawns nothing, and the secret never reaches an argv
+    /// element or an error message.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_restricted_refuses_hostile_claude_md_without_leaking() {
+        const SENTINEL: &str = "H3-SENTINEL-secret-4b1d";
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, SENTINEL).unwrap();
+
+        type Plant = fn(&std::path::Path, &std::path::Path);
+        let plants: [(&str, Plant); 11] = [
+            ("symlink", |secret, md| {
+                std::os::unix::fs::symlink(secret, md).unwrap()
+            }),
+            ("dangling symlink", |secret, md| {
+                std::os::unix::fs::symlink(secret.with_file_name("missing"), md).unwrap()
+            }),
+            ("dangling relative symlink", |_, md| {
+                std::os::unix::fs::symlink("missing.md", md).unwrap()
+            }),
+            ("dot-dot symlink", |secret, md| {
+                // `../<tmp>/secret` style escape; refused by its `..`.
+                let escape = std::path::Path::new("..").join(
+                    secret
+                        .strip_prefix(md.parent().unwrap().parent().unwrap())
+                        .unwrap_or(secret),
+                );
+                std::os::unix::fs::symlink(escape, md).unwrap()
+            }),
+            ("symlink chain", |secret, md| {
+                let hop = md.with_file_name("hop.md");
+                std::os::unix::fs::symlink(secret, &hop).unwrap();
+                std::os::unix::fs::symlink("hop.md", md).unwrap()
+            }),
+            ("symlink through linked dir", |secret, md| {
+                let dir = md.with_file_name("docs");
+                std::os::unix::fs::symlink(secret.parent().unwrap(), &dir).unwrap();
+                std::os::unix::fs::symlink("docs/secret", md).unwrap()
+            }),
+            ("symlink to hard link", |secret, md| {
+                std::fs::hard_link(secret, md.with_file_name("guide.md")).unwrap();
+                std::os::unix::fs::symlink("guide.md", md).unwrap()
+            }),
+            ("hard link", |secret, md| {
+                std::fs::hard_link(secret, md).unwrap()
+            }),
+            ("fifo", |_, md| {
+                let path = std::ffi::CString::new(md.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            }),
+            ("directory", |_, md| std::fs::create_dir(md).unwrap()),
+            ("over cap", |_, md| {
+                let mut body = SENTINEL.to_string();
+                body.push_str(&"x".repeat(REPO_INSTRUCTIONS_CAP as usize));
+                std::fs::write(md, body).unwrap();
+            }),
+        ];
+        for (name, plant) in plants {
+            for (mode, gated) in RESTRICTED_PATHS {
+                let tmp = tempfile::tempdir().unwrap();
+                plant(&secret, &tmp.path().join("CLAUDE.md"));
+                let error = spawn_restricted_path(tmp.path(), mode, gated)
+                    .await
+                    .expect_err(&format!("{name} {mode:?} gated={gated} must refuse"));
+                let message = error.to_string();
+                assert!(
+                    message.contains("repository instruction file refused"),
+                    "{name}: {message}"
+                );
+                assert!(!message.contains(SENTINEL), "{name}: {message}");
+            }
+        }
+        // The secret itself is untouched.
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), SENTINEL);
+    }
+
+    /// Non-restricted spawns keep their existing discovery: no instruction
+    /// bytes are read or injected, and a hostile file does not fail them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_normal_spawn_does_not_read_claude_md() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "H3-SENTINEL-normal").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&secret, tmp.path().join("CLAUDE.md")).unwrap();
+        let args = spawn_restricted_path(tmp.path(), RestrictedMode::None, false)
+            .await
+            .expect("normal spawn");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("--append-system-prompt")),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg.contains("H3-SENTINEL")),
+            "{args:?}"
         );
     }
 
