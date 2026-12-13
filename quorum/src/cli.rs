@@ -601,7 +601,7 @@ pub enum Command {
         #[arg(long)]
         drain_timeout_secs: Option<u64>,
         /// Owner/name of the daemon's own repo (e.g. "ag2trust/quorum").
-        /// Default: derived from --repo-dir's origin remote via `gh repo view`.
+        /// Default: the configured --repo.
         #[arg(long)]
         self_repo: Option<String>,
         /// Interval between git ls-remote build-staleness checks in seconds (default: 600).

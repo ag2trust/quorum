@@ -2682,9 +2682,8 @@ fn task_close_binds_pr_lookup_to_the_quorum_repo_not_the_cwd() {
         .success();
 
     let args = std::fs::read_to_string(args_file).unwrap();
-    assert!(args.contains("pr view 79"));
     assert!(
-        args.contains("-R test/repo"),
+        args.contains("pr view --repo test/repo 79"),
         "task-close must query the QUORUM_REPO-selected GitHub repository: {args}"
     );
 }

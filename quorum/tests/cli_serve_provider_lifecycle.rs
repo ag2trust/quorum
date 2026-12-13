@@ -861,6 +861,9 @@ impl Case {
             r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$QUORUM_TEST_GH_STATE/calls"
+# GhCommand children carry GIT_DIR at a nonexistent path; the shim's own
+# fixture lookups below target the test repo explicitly.
+unset GIT_DIR GIT_CEILING_DIRECTORIES
 cmd="${1:-} ${2:-}"
 if [ "$cmd" = "auth token" ]; then printf 'shim-token\n'; exit 0; fi
 if [ "$cmd" = "pr create" ]; then
@@ -886,6 +889,7 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
   if [ -f "$QUORUM_TEST_GH_STATE/block-pr-view" ]; then
     : > "$QUORUM_TEST_GH_STATE/started-pr-view"
     while [ ! -f "$QUORUM_TEST_GH_STATE/release-pr-view" ]; do /bin/sleep 0.05; done
