@@ -54,7 +54,9 @@ install_floor() {
     [ -n "$fetched" ] || die "could not download git ${GIT_FLOOR_VERSION}"
     mkdir "$work/src"
     tar -xf "$work/git.tar" -C "$work/src" --strip-components=1
-    make -C "$work/src" -j"$(nproc)" prefix="$prefix" \
+    # C17: GCC 15 defaults to C23, whose <stddef.h> defines an `unreachable()`
+    # macro that breaks git 2.43's reflog.c (`static int unreachable(...)`).
+    make -C "$work/src" -j"$(nproc)" prefix="$prefix" CFLAGS="-O2 -std=gnu17" \
         NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 all install 2>&1 >/dev/null | plain
     "$prefix/bin/git" --version
 }
