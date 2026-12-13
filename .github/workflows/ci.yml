@@ -65,6 +65,33 @@ jobs:
           --test-timeout-secs 210
           --out target/ci-test-timing
 
+  # Every hostile-git suite (quorum/tests/hostile_git_*.rs, discovered by
+  # convention) on the git floor. The `test` job runs the same suites on the
+  # runner's git through `cargo test --workspace`.
+  hostile-git-floor:
+    name: hostile-git-floor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Configure git for test repos
+        run: |
+          git config --global user.email "ci@test.com"
+          git config --global user.name "CI"
+      - name: Install git build dependencies
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install --yes zlib1g-dev libcurl4-openssl-dev
+          libexpat1-dev libssl-dev
+      - name: Build pinned floor git
+        run: scripts/ci-hostile-git-floor.sh install "$RUNNER_TEMP/git-floor"
+      - run: echo "$RUNNER_TEMP/git-floor/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run hostile-git suites on the floor git
+        run: scripts/ci-hostile-git-floor.sh run
+
   shell-tests:
     name: shell-tests
     runs-on: ubuntu-latest
