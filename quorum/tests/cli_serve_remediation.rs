@@ -127,6 +127,8 @@ elif [ "$cmd" = "pr list" ]; then
   printf '[]\n'
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   if [ -n "${QUORUM_TEST_GH_BLOCK_DIR:-}" ]; then
     : > "$QUORUM_TEST_GH_BLOCK_DIR/started"
     IFS= read -r _ < "$QUORUM_TEST_GH_BLOCK_DIR/release"
