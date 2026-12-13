@@ -1854,6 +1854,9 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             let state_dir = db
                 .parent()
                 .ok_or_else(|| QuorumError::Io("quorum.db path has no parent directory".into()))?;
+            quorum_core::git::register_process_empty_dir(quorum_core::git::EmptyDir::ensure(
+                state_dir,
+            )?)?;
             let r_session_base = serve_config::resolve_session_base(
                 file_cfg.session_base.as_deref(),
                 state_dir,

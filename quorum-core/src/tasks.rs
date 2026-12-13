@@ -10,7 +10,7 @@
 
 use crate::db::begin_immediate;
 use crate::error::{QuorumError, Result};
-use crate::git::git_command;
+use crate::git::{process_empty_dir, HardenedGit, LocalGit, ObjectFormat, WorkspaceMode};
 use crate::lifecycle::{Effect, Event, Status, TaskView};
 use crate::runner_state::{
     self, ContinuationSlot, InitialWorkerSession, PendingTurn, ProviderBlock,
@@ -18,6 +18,8 @@ use crate::runner_state::{
 use crate::sweep::SWEEP_LIMIT;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Serialize;
+use std::sync::Mutex;
+use std::time::Duration;
 
 pub const STATUSES: &[&str] = &[
     "open",
@@ -1787,11 +1789,36 @@ pub fn task_pr_reference(conn: &Connection, id: i64) -> Result<Option<i64>> {
 /// Maximum byte length for a task target's local branch name.
 pub const MAX_TARGET_BRANCH_BYTES: usize = 255;
 
+const REF_CHECK_OUTPUT_LIMIT: usize = 64 * 1024;
+const REF_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The local git profile for repository-less `check-ref-format`: cwd is
+/// [`process_empty_dir`] and `--git-dir` its nonexistent `.none`, so no
+/// repository in the process cwd or parent environment is discovered. Rebuilt
+/// only when the process empty directory changes (the daemon registers its own
+/// after config validation may already have used the fallback).
+fn ref_check_git() -> Result<LocalGit> {
+    static GIT: Mutex<Option<LocalGit>> = Mutex::new(None);
+    let empty = process_empty_dir()?;
+    let mut cached = GIT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(git) = cached
+        .as_ref()
+        .filter(|git| git.git_dir() == empty.git_dir())
+    {
+        return Ok(git.clone());
+    }
+    let git = HardenedGit::startup("git", empty.state_dir(), WorkspaceMode::LinkedWorktree)?
+        .local(empty.git_dir(), ObjectFormat::Sha1);
+    *cached = Some(git.clone());
+    Ok(git)
+}
+
 /// Validate a bounded local branch name with Git's ref validator.
 ///
 /// Process arguments are passed directly to Git; branch text is never interpreted
 /// by a shell. The pre-checks reject forms that Git accepts as shorthand or remote
-/// qualifications but which cannot be this task's local target branch.
+/// qualifications but which cannot be this task's local target branch. Git runs
+/// under the local profile from the process empty directory (EMPTY-DIR row E11).
 pub fn validate_target_branch(branch: &str) -> Result<()> {
     if branch.is_empty() {
         return Err(QuorumError::Usage("--base-branch must not be empty".into()));
@@ -1821,10 +1848,13 @@ pub fn validate_target_branch(branch: &str) -> Result<()> {
         ));
     }
 
-    let output = git_command("git")
-        .args(["check-ref-format", "--branch", branch])
-        .output()
-        .map_err(|error| QuorumError::Io(format!("run git check-ref-format: {error}")))?;
+    // `check-ref-format --branch` only accepts the exact `--branch <name>` form,
+    // so the name cannot follow `--end-of-options`; the leading-`-` check
+    // above keeps it from being read as an option.
+    let output = ref_check_git()?
+        .command("check-ref-format")
+        .args(["--branch", branch])
+        .output_bounded(None, REF_CHECK_OUTPUT_LIMIT, REF_CHECK_TIMEOUT)?;
     if !output.status.success() {
         return Err(QuorumError::Usage(format!(
             "invalid --base-branch {branch:?}"
@@ -22711,6 +22741,52 @@ mod tests {
             );
         }
         assert!(validate_target_branch(&"a".repeat(MAX_TARGET_BRANCH_BYTES + 1)).is_err());
+    }
+
+    /// E11: every accept/reject class keeps its result and message now that
+    /// git runs under the local profile from the process empty directory.
+    #[test]
+    fn target_branch_validation_matrix_is_unchanged_under_the_local_profile() {
+        let max = "a".repeat(MAX_TARGET_BRANCH_BYTES);
+        for branch in [
+            "main",
+            "develop",
+            "feature/x-1",
+            "release/2026.12",
+            max.as_str(),
+        ] {
+            validate_target_branch(branch).unwrap_or_else(|e| panic!("{branch:?}: {e}"));
+        }
+        let too_long = "a".repeat(MAX_TARGET_BRANCH_BYTES + 1);
+        for (branch, message) in [
+            ("", "must not be empty"),
+            (too_long.as_str(), "at most"),
+            ("-main", "option-like"),
+            ("--branch", "option-like"),
+            ("@", "without control characters"),
+            ("main\nnext", "without control characters"),
+            ("main\0next", "without control characters"),
+            ("refs/heads/main", "remote-qualified"),
+            ("remotes/origin/main", "remote-qualified"),
+            ("origin/main", "remote-qualified"),
+            ("upstream/main", "remote-qualified"),
+            ("a..b", "invalid --base-branch"),
+            ("main.lock", "invalid --base-branch"),
+            ("bad name", "invalid --base-branch"),
+            ("trailing/", "invalid --base-branch"),
+            ("x~1", "invalid --base-branch"),
+            ("@{-1}", "invalid --base-branch"),
+            ("HEAD", "invalid --base-branch"),
+        ] {
+            match validate_target_branch(branch) {
+                Err(QuorumError::Usage(error)) => {
+                    assert!(error.contains(message), "{branch:?}: {error}")
+                }
+                other => panic!("{branch:?} must be a usage error, got {other:?}"),
+            }
+        }
+        let empty = crate::git::process_empty_dir().unwrap();
+        assert!(std::fs::symlink_metadata(empty.git_dir()).is_err());
     }
 
     #[test]
