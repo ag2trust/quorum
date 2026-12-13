@@ -7,7 +7,7 @@ use super::merge::{self, MergeCommitStatus};
 use super::worktree::{SyncMerge, WorktreeManager};
 use super::{
     log, parse_created_pr_number, parse_initial_pr_list, resolve_pr_target_with_program,
-    run_credentialed_gh_command, validate_initial_pr_target, PrTarget, ServeConfig,
+    run_repo_gh, validate_initial_pr_target, PrTarget, ServeConfig,
 };
 use quorum_core::branch_sync::{self, BranchSync, CiFailureFixOutcome, ConflictJudgmentOutcome};
 use quorum_core::error::{QuorumError, Result};
@@ -1055,14 +1055,19 @@ async fn create_pr(
             "Branch sync: {} → {} (#{})",
             sync.source_branch, sync.target_branch, sync.id
         ),
-        "--body".to_string(),
-        format!("Daemon-owned branch synchronization #{}.", sync.id),
+        // The body streams on stdin, so the argv carries no authored text
+        // beyond the title and `gh pr create` never inspects a branch.
+        "--body-file".to_string(),
+        "-".to_string(),
     ];
     if !config.repo.is_empty() {
         args.push("--repo".to_string());
         args.push(config.repo.clone());
     }
-    let output = run_branch_sync_gh(config, &args, "gh pr create").await?;
+    let body = format!("Daemon-owned branch synchronization #{}.", sync.id);
+    let output =
+        run_branch_sync_gh_with_input(config, &args, Some(body.into_bytes()), "gh pr create")
+            .await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr create failed: {}",
@@ -1089,20 +1094,32 @@ async fn resolve_pr_target(config: &ServeConfig, pr: i64) -> std::result::Result
     .await
 }
 
+/// Run one branch-sync `gh` child through [`super::run_repo_gh`]: the
+/// repository is the argv's `--repo` pair (built from `config.repo`), never
+/// `config.repo_dir`, which is not the child's cwd.
 async fn run_branch_sync_gh(
     config: &ServeConfig,
     args: &[String],
+    label: &str,
+) -> std::result::Result<std::process::Output, String> {
+    run_branch_sync_gh_with_input(config, args, None, label).await
+}
+
+async fn run_branch_sync_gh_with_input(
+    config: &ServeConfig,
+    args: &[String],
+    input: Option<Vec<u8>>,
     label: &str,
 ) -> std::result::Result<std::process::Output, String> {
     let program = config
         .pr_target_program
         .as_deref()
         .unwrap_or(Path::new("gh"));
-    let mut command = tokio::process::Command::new(program);
-    command.args(args).current_dir(&config.repo_dir);
-    run_credentialed_gh_command(
-        command,
+    run_repo_gh(
+        args,
+        input,
         &config.merge_executor.publication_credentials(),
+        program,
         super::PUBLICATION_GH_TIMEOUT,
         label,
     )
@@ -1307,7 +1324,9 @@ mod tests {
             dir.path().join("wt"),
             gh,
         );
-        let args = vec!["pr".to_string(), "list".to_string()];
+        let args = ["pr", "list", "--repo", "owner/repo"]
+            .map(String::from)
+            .to_vec();
         config.merge_executor = Arc::new(super::super::tests::CredentialedExecutor {
             inner: Arc::clone(&config.merge_executor),
             credentials: Arc::new(crate::github_credentials::FakeCredentialSource::token(
@@ -1346,6 +1365,78 @@ mod tests {
             "{error}"
         );
         assert!(!seen.exists());
+    }
+
+    /// E9 and the branch-sync E2 site: every child runs from the empty dir
+    /// for `config.repo`, and a decoy origin in `config.repo_dir` (or the
+    /// test process's own checkout cwd) never redirects it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_sync_gh_runs_in_empty_dir_for_the_configured_repo() {
+        use super::super::tests::{assert_repo_gh_call, decoy_repo_dir, probing_gh_recorder};
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (repo_dir, tripwire) = decoy_repo_dir(&root);
+        let (recorder, gh) = probing_gh_recorder(&root);
+        let db_path = root.join("q.db");
+        let config = sync_test_config(db_path.clone(), repo_dir, root.join("wt"), gh);
+        let sync = sync_at_phase(&db_path, &"a".repeat(40), &"b".repeat(40), "pinned");
+
+        assert_eq!(create_pr(&config, &sync, "sync/1").await.unwrap(), 9);
+        assert_eq!(find_branch_sync_pr(&config, "sync/1").await.unwrap(), None);
+        assert_eq!(
+            resolve_pr_target(&config, 9).await.unwrap().head_sha,
+            "abc123"
+        );
+
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for call in &calls {
+            assert_repo_gh_call(call, "owner/repo");
+        }
+        let create = &calls[0].argv;
+        assert_eq!(create[..2], ["pr", "create"]);
+        for flag in ["--head", "--base", "--title"] {
+            assert!(create.iter().any(|arg| arg == flag), "{create:?}");
+        }
+        assert!(
+            create.windows(2).any(|pair| pair == ["--body-file", "-"]),
+            "{create:?}"
+        );
+        assert!(!create.iter().any(|arg| arg == "--body"), "{create:?}");
+        assert_eq!(
+            calls[0].artifact("stdin"),
+            Some(format!("Daemon-owned branch synchronization #{}.", sync.id))
+        );
+        assert_eq!(calls[1].argv[..2], ["pr", "list"]);
+        assert_eq!(calls[2].argv[..2], ["pr", "view"]);
+        tripwire.assert_empty();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_sync_gh_without_a_repo_fails_before_spawn() {
+        use super::super::tests::probing_gh_recorder;
+        let dir = tempfile::tempdir().unwrap();
+        let (recorder, gh) = probing_gh_recorder(dir.path());
+        let mut config = sync_test_config(
+            dir.path().join("q.db"),
+            dir.path().to_path_buf(),
+            dir.path().join("wt"),
+            gh,
+        );
+        config.repo = String::new();
+        let error = find_branch_sync_pr(&config, "sync/1").await.unwrap_err();
+        assert!(
+            error.starts_with("gh pr list: no GitHub repository"),
+            "{error}"
+        );
+        let error = resolve_pr_target(&config, 9).await.unwrap_err();
+        assert!(
+            error.starts_with("gh pr view: no GitHub repository"),
+            "{error}"
+        );
+        assert!(recorder.calls().is_empty());
     }
 
     struct SyncExecutor {
@@ -2397,10 +2488,9 @@ mod tests {
         );
         let log = gh_log(&gh);
         assert!(
-            log.lines().any(
-                |line| line.starts_with("pr close 42 --comment Branch sync #")
-                    && line.ends_with("--repo owner/repo")
-            ),
+            log.lines()
+                .any(|line| line
+                    .starts_with("pr close --repo owner/repo 42 --comment Branch sync #")),
             "{log}"
         );
     }
@@ -2687,7 +2777,7 @@ mod tests {
         let log = gh_log(&gh);
         assert!(
             log.lines().any(|line| line.starts_with(&format!(
-                "pr close 42 --comment Branch sync #{} failed",
+                "pr close --repo owner/repo 42 --comment Branch sync #{} failed",
                 row.id
             ))),
             "{log}"
