@@ -146,7 +146,10 @@ if [ "$cmd" = "auth token" ]; then printf 'shim-token\n'; exit 0; fi
 if [ "$cmd" = "pr list" ]; then
   printf '[]\n'
 elif [ "$cmd" = "pr view" ]; then
-  pr="$3"
+  # GhCommand argv: `pr view --repo owner/name <pr> ...`; the fake plays
+  # GitHub, so its own git reads ignore the child's nonexistent GIT_DIR.
+  pr=""; for a in "$@"; do case "$a" in ''|*[!0-9]*) ;; *) pr="$a"; break ;; esac; done
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   branch="daemon/origworker-t1"
   sha="${QUORUM_TEST_GH_SHA:-}"
   if [ -z "$sha" ]; then

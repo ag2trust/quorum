@@ -126,7 +126,10 @@ if [ "$cmd" = "pr create" ]; then
 elif [ "$cmd" = "pr list" ]; then
   printf '[]\n'
 elif [ "$cmd" = "pr view" ]; then
-  pr="$3"
+  # GhCommand argv: `pr view --repo owner/name <pr> ...`; the fake plays
+  # GitHub, so its own git reads ignore the child's nonexistent GIT_DIR.
+  pr=""; for a in "$@"; do case "$a" in ''|*[!0-9]*) ;; *) pr="$a"; break ;; esac; done
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   if [ -n "${QUORUM_TEST_GH_BLOCK_DIR:-}" ]; then
     : > "$QUORUM_TEST_GH_BLOCK_DIR/started"
     IFS= read -r _ < "$QUORUM_TEST_GH_BLOCK_DIR/release"

@@ -885,7 +885,10 @@ elif [ "$cmd" = "pr list" ]; then
     printf '[]\n'
   fi
 elif [ "$cmd" = "pr view" ]; then
-  pr="$3"
+  # GhCommand argv: `pr view --repo owner/name <pr> ...`; the fake plays
+  # GitHub, so its own git reads ignore the child's nonexistent GIT_DIR.
+  pr=""; for a in "$@"; do case "$a" in ''|*[!0-9]*) ;; *) pr="$a"; break ;; esac; done
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   if [ -f "$QUORUM_TEST_GH_STATE/block-pr-view" ]; then
     : > "$QUORUM_TEST_GH_STATE/started-pr-view"
     while [ ! -f "$QUORUM_TEST_GH_STATE/release-pr-view" ]; do /bin/sleep 0.05; done
@@ -1572,7 +1575,7 @@ fn parked_rework_publication_retry_parks_when_remote_head_moved() {
     assert_eq!(
         calls
             .lines()
-            .filter(|line| line.starts_with("pr view 10"))
+            .filter(|line| line.starts_with("pr view --repo test/repo 10"))
             .count(),
         1
     );
@@ -1682,7 +1685,9 @@ fn continuation_worker_without_pr_recovers_pre_fix_intent_with_spawn_lease() {
     drop(conn);
 
     let gh_calls = std::fs::read_to_string(case.gh_shim.path().join("state/calls")).unwrap();
-    assert!(gh_calls.lines().any(|line| line.starts_with("pr view 10")));
+    assert!(gh_calls
+        .lines()
+        .any(|line| line.starts_with("pr view --repo test/repo 10")));
     assert!(
         !gh_calls.lines().any(|line| line.starts_with("pr create")
             || (line.starts_with("pr list") && line.contains("--head"))),

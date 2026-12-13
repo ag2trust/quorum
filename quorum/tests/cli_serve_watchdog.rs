@@ -85,7 +85,10 @@ elif [ "$cmd" = "pr list" ]; then
   pr="${head##*-t}"
   if [ -f "$QUORUM_TEST_GH_STATE/$pr" ]; then printf '[{"number":%s,"state":"OPEN"}]\n' "$pr"; else printf '[]\n'; fi
 elif [ "$cmd" = "pr view" ]; then
-  pr="$3"
+  # GhCommand argv: `pr view --repo owner/name <pr> ...`; the fake plays
+  # GitHub, so its own git reads ignore the child's nonexistent GIT_DIR.
+  pr=""; for a in "$@"; do case "$a" in ''|*[!0-9]*) ;; *) pr="$a"; break ;; esac; done
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   if [ -f "$QUORUM_TEST_GH_STATE/$pr" ]; then
     branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   else
@@ -180,7 +183,10 @@ elif [ "$cmd" = "pr list" ]; then
     printf '[]\n'
   fi
 elif [ "$cmd" = "pr view" ]; then
-  pr="$3"
+  # GhCommand argv: `pr view --repo owner/name <pr> ...`; the fake plays
+  # GitHub, so its own git reads ignore the child's nonexistent GIT_DIR.
+  pr=""; for a in "$@"; do case "$a" in ''|*[!0-9]*) ;; *) pr="$a"; break ;; esac; done
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   sha="$(git -C "$QUORUM_TEST_REPO" rev-parse "refs/heads/$branch")"
   printf '{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false,"baseRefName":"main","state":"OPEN"}\n' "$branch" "$sha"
