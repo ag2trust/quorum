@@ -71,6 +71,9 @@ jobs:
   hostile-git-floor:
     name: hostile-git-floor
     runs-on: ubuntu-latest
+    # Plain logs keep failure excerpts readable by escape-rejecting tools.
+    env:
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Configure git for test repos

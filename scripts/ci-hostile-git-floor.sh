@@ -13,7 +13,11 @@ set -euo pipefail
 
 GIT_FLOOR_VERSION=2.43.7
 GIT_FLOOR_SHA256=657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f
-GIT_FLOOR_URL="https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_FLOOR_VERSION}.tar.xz"
+# The sha256 pin, not the host, authenticates the tarball, so any mirror works.
+GIT_FLOOR_URLS=(
+    "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_FLOOR_VERSION}.tar.xz"
+    "https://cdn.kernel.org/pub/software/scm/git/git-${GIT_FLOOR_VERSION}.tar.xz"
+)
 SUITE_GLOB='quorum/tests/hostile_git_*.rs'
 
 die() { echo "ci-hostile-git-floor: $*" >&2; exit 1; }
@@ -23,8 +27,18 @@ install_floor() {
     local work
     work=$(mktemp -d)
     trap 'rm -rf "$work"' RETURN
-    curl --fail --silent --show-error --location --retry 3 \
-        --output "$work/git.tar.xz" "$GIT_FLOOR_URL"
+    local url fetched=
+    for url in "${GIT_FLOOR_URLS[@]}"; do
+        # Connection resets (curl exit 56) are retried only with --retry-all-errors.
+        if curl --fail --silent --show-error --location \
+            --retry 5 --retry-all-errors --retry-delay 2 \
+            --output "$work/git.tar.xz" "$url"; then
+            fetched=1
+            break
+        fi
+        echo "ci-hostile-git-floor: download failed from $url" >&2
+    done
+    [ -n "$fetched" ] || die "could not download git ${GIT_FLOOR_VERSION}"
     echo "${GIT_FLOOR_SHA256}  $work/git.tar.xz" | sha256sum --check --strict -
     mkdir "$work/src"
     tar -xJf "$work/git.tar.xz" -C "$work/src" --strip-components=1
