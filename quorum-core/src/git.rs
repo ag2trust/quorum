@@ -5,7 +5,10 @@
 //! profiles from the sandboxed-workspace specification ("Hardened git
 //! invocation"): a cleared environment, `--git-dir` only, a daemon-owned empty
 //! working directory, a fixed `-c` list, and `--end-of-options` before data.
-//! They are additive; no daemon path uses them yet.
+//! [`EmptyDir`] and [`process_empty_dir`] provide the empty working directory
+//! and nonexistent `GIT_DIR` for repository-less git (EMPTY-DIR rows);
+//! `tasks::validate_target_branch` (E11) is the first caller ported to the
+//! local profile.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -15,7 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::{QuorumError, Result};
@@ -873,26 +876,51 @@ fn spawn_bounded_reader(
 /// Create `path` as an empty directory with mode 0500, or verify an existing
 /// one is a real, empty directory and reset its mode to 0500.
 fn prepare_empty_dir(path: &Path) -> Result<()> {
+    ensure_empty_dir(path, 0o500, true)
+}
+
+/// Create `path` with `mode`, or verify an existing entry. A symlink, a
+/// non-directory, or a non-empty directory is refused. `force` resets the mode
+/// to `mode` every time; otherwise only a mode that grants group/other access
+/// or lacks owner read/search is reset. A concurrent creator is tolerated: the
+/// entry is inspected (never followed) after the create attempt either way.
+fn ensure_empty_dir(path: &Path, mode: u32, force: bool) -> Result<()> {
     let io = |what: &str, error: std::io::Error| {
         QuorumError::Io(format!("{what} {}: {error}", path.display()))
     };
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => std::fs::DirBuilder::new()
-            .mode(0o500)
-            .create(path)
-            .map_err(|error| io("create", error))?,
-        Err(error) => return Err(io("inspect", error)),
-        Ok(meta) if !meta.file_type().is_dir() => {
-            return Err(QuorumError::Io(format!(
-                "{} must be a directory, not a file or symlink",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
+    let mut created = false;
+    match std::fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => created = true,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io("create", error)),
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500))
-        .map_err(|error| io("chmod", error))?;
-    let mut entries = std::fs::read_dir(path).map_err(|error| io("read", error))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|error| io("inspect", error))?;
+    if !meta.file_type().is_dir() {
+        return Err(QuorumError::Io(format!(
+            "{} must be a directory, not a file or symlink",
+            path.display()
+        )));
+    }
+    let current = meta.permissions().mode() & 0o7777;
+    if created || force || current & 0o077 != 0 || current & 0o500 != 0o500 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|error| io("chmod", error))?;
+    }
+    verify_empty_dir(path)
+}
+
+/// Refuse anything at `path` but a real, empty directory.
+fn verify_empty_dir(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| QuorumError::Io(format!("inspect {}: {error}", path.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(QuorumError::Io(format!(
+            "{} must be a directory, not a file or symlink",
+            path.display()
+        )));
+    }
+    let mut entries = std::fs::read_dir(path)
+        .map_err(|error| QuorumError::Io(format!("read {}: {error}", path.display())))?;
     if entries.next().is_some() {
         return Err(QuorumError::Io(format!(
             "{} must be empty; refusing a planted entry",
@@ -900,6 +928,149 @@ fn prepare_empty_dir(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A daemon- or process-owned empty directory, `<state dir>/empty`: the
+/// working directory of repository-less git (EMPTY-DIR rows). Only
+/// [`EmptyDir::ensure`] constructs one, so every value names a directory that
+/// was verified empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmptyDir {
+    state_dir: PathBuf,
+    path: PathBuf,
+}
+
+impl EmptyDir {
+    /// Create `<state_dir>/empty` with mode 0700, or validate an existing one.
+    /// Refuses a relative `state_dir`, and a symlink, non-directory, or
+    /// non-empty directory at `<state_dir>/empty`: a planted entry is never
+    /// reused. An existing private mode (such as the 0500
+    /// [`HardenedGit::startup`] sets on the same path) is kept.
+    pub fn ensure(state_dir: impl Into<PathBuf>) -> Result<Self> {
+        let state_dir = state_dir.into();
+        if !state_dir.is_absolute() {
+            return Err(QuorumError::Io(format!(
+                "empty-directory state dir {} must be absolute",
+                state_dir.display()
+            )));
+        }
+        let path = state_dir.join("empty");
+        ensure_empty_dir(&path, 0o700, false)?;
+        Ok(EmptyDir { state_dir, path })
+    }
+
+    /// The working directory for repository-less git.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The `GIT_DIR` target, `<empty>/.none`. It never exists: the directory
+    /// is verified empty.
+    pub fn git_dir(&self) -> PathBuf {
+        self.path.join(".none")
+    }
+
+    /// The state directory, which is also the `GIT_CEILING_DIRECTORIES` value.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// The `GIT_CEILING_DIRECTORIES` value: `<state dir>`.
+    pub fn ceiling_directories(&self) -> &OsStr {
+        self.state_dir.as_os_str()
+    }
+
+    /// Re-check that the directory is still a real, empty directory, so a
+    /// later-planted entry (including `.none`) is refused rather than used.
+    pub fn verify(&self) -> Result<()> {
+        verify_empty_dir(&self.path)
+    }
+}
+
+static PROCESS_EMPTY_DIR: OnceLock<EmptyDir> = OnceLock::new();
+static FALLBACK_EMPTY_DIR: OnceLock<EmptyDir> = OnceLock::new();
+
+/// Register this process's empty directory (the daemon registers
+/// `<state dir>/empty` at serve startup). Set-once: registering the same
+/// directory again is a no-op, a different one is an error.
+pub fn register_process_empty_dir(dir: EmptyDir) -> Result<()> {
+    let registered = PROCESS_EMPTY_DIR.get_or_init(|| dir.clone());
+    if *registered != dir {
+        return Err(QuorumError::Io(format!(
+            "process empty directory is already registered as {}; refusing {}",
+            registered.path.display(),
+            dir.path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// This process's empty directory, re-verified empty on every call.
+///
+/// Returns the registered directory; when nothing is registered (CLI
+/// processes, unit tests, and the daemon before registration), a lazily
+/// created private directory `<temp dir>/quorum-<uid>-empty-state/empty`,
+/// owned by this user with no group or other access. The fallback never
+/// occupies the registration slot.
+pub fn process_empty_dir() -> Result<&'static EmptyDir> {
+    let dir = match PROCESS_EMPTY_DIR.get() {
+        Some(dir) => dir,
+        None => match FALLBACK_EMPTY_DIR.get() {
+            Some(dir) => dir,
+            None => {
+                let dir = fallback_empty_dir()?;
+                FALLBACK_EMPTY_DIR.get_or_init(|| dir)
+            }
+        },
+    };
+    dir.verify()?;
+    Ok(dir)
+}
+
+/// The per-user fallback state directory under the temporary directory. The
+/// current uid comes from a probe file this process creates, and an existing
+/// state directory must be a real directory owned by that uid with no group or
+/// other access, so another user cannot pre-plant it.
+fn fallback_empty_dir() -> Result<EmptyDir> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let tmp = std::env::temp_dir();
+    if !tmp.is_absolute() {
+        return Err(QuorumError::Io(format!(
+            "temporary directory {} must be absolute",
+            tmp.display()
+        )));
+    }
+    let probe = tmp.join(format!(".quorum-uid-probe-{}", uuid::Uuid::new_v4()));
+    let uid = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .and_then(|file| file.metadata())
+        .map(|meta| meta.uid());
+    let _ = std::fs::remove_file(&probe);
+    let uid =
+        uid.map_err(|error| QuorumError::Io(format!("probe {}: {error}", probe.display())))?;
+    let state_dir = tmp.join(format!("quorum-{uid}-empty-state"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&state_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "create {}: {error}",
+                state_dir.display()
+            )))
+        }
+    }
+    let meta = std::fs::symlink_metadata(&state_dir)
+        .map_err(|error| QuorumError::Io(format!("inspect {}: {error}", state_dir.display())))?;
+    if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(QuorumError::Io(format!(
+            "{} must be a private directory owned by uid {uid}",
+            state_dir.display()
+        )));
+    }
+    EmptyDir::ensure(state_dir)
 }
 
 /// `mktree` entries of one directory: name to (`<mode> <type>`, object name).
@@ -1334,6 +1505,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    #[test]
+    fn empty_dir_is_created_private_and_empty_with_a_nonexistent_git_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let empty = EmptyDir::ensure(state.path()).unwrap();
+        assert_eq!(empty.path(), state.path().join("empty"));
+        assert_eq!(mode(empty.path()), 0o700);
+        assert_eq!(empty.git_dir(), state.path().join("empty/.none"));
+        assert!(std::fs::symlink_metadata(empty.git_dir()).is_err());
+        assert_eq!(empty.ceiling_directories(), state.path().as_os_str());
+        assert_eq!(empty.state_dir(), state.path());
+        // Idempotent; HardenedGit's 0500 on the same path is kept, a mode that
+        // grants group/other access is reset to 0700.
+        assert_eq!(EmptyDir::ensure(state.path()).unwrap(), empty);
+        std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        EmptyDir::ensure(state.path()).unwrap();
+        assert_eq!(mode(empty.path()), 0o500);
+        std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        EmptyDir::ensure(state.path()).unwrap();
+        assert_eq!(mode(empty.path()), 0o700);
+    }
+
+    #[test]
+    fn empty_dir_refuses_symlink_file_nonempty_and_relative_paths() {
+        let symlinked = tempfile::tempdir().unwrap();
+        let target = symlinked.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, symlinked.path().join("empty")).unwrap();
+        EmptyDir::ensure(symlinked.path()).unwrap_err();
+        assert_eq!(mode(&target), 0o755, "symlink target must not be chmodded");
+
+        let file = tempfile::tempdir().unwrap();
+        std::fs::write(file.path().join("empty"), b"").unwrap();
+        EmptyDir::ensure(file.path()).unwrap_err();
+
+        // A repository planted at the empty-directory path is never reused.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("empty/.git")).unwrap();
+        EmptyDir::ensure(repo.path()).unwrap_err();
+
+        let none = tempfile::tempdir().unwrap();
+        let empty = EmptyDir::ensure(none.path()).unwrap();
+        std::fs::create_dir(empty.git_dir()).unwrap();
+        empty.verify().unwrap_err();
+        EmptyDir::ensure(none.path()).unwrap_err();
+
+        EmptyDir::ensure("relative/state").unwrap_err();
+    }
+
+    #[test]
+    fn process_empty_dir_registration_is_set_once() {
+        // The only test that registers: it registers the fallback directory
+        // itself, so other tests in this binary keep a valid empty directory.
+        let fallback = process_empty_dir().unwrap().clone();
+        fallback.verify().unwrap();
+        assert!(std::fs::symlink_metadata(fallback.git_dir()).is_err());
+        assert_eq!(mode(fallback.state_dir()) & 0o077, 0);
+        register_process_empty_dir(fallback.clone()).unwrap();
+        register_process_empty_dir(fallback.clone()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        register_process_empty_dir(EmptyDir::ensure(other.path()).unwrap()).unwrap_err();
+        assert_eq!(process_empty_dir().unwrap(), &fallback);
     }
 
     fn parent_env() -> Vec<(OsString, OsString)> {
