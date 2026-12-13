@@ -909,11 +909,16 @@ fn grok_home_for_child(spec: &GrokSpec) -> std::io::Result<PathBuf> {
         .ok_or_else(|| invalid_input("cannot resolve Grok home for managed MCP config"))?;
         home.join(".grok")
     };
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        spec.worktree.join(path)
-    })
+    // The provider child runs in the managed worktree; a relative home would
+    // load (and seed) run-written provider state (sandboxed-workspace spec,
+    // REMOVE row R19).  Refuse it instead of joining it to the worktree.
+    if !path.is_absolute() {
+        return Err(invalid_input(format!(
+            "Grok home '{}' must be an absolute path",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 fn common_args(
@@ -3317,6 +3322,62 @@ exec sleep 300"#
                 "{error}"
             );
         }
+    }
+
+    /// Plan §5 / REMOVE row R19: a relative provider home is refused rather
+    /// than joined to the managed worktree, where it would load run-written
+    /// provider state.
+    #[test]
+    fn relative_provider_home_is_refused() {
+        use crate::serve::hostile_git::{plant_workspace, Tripwire};
+
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
+        // A run-written provider home inside the workspace.
+        std::fs::create_dir_all(workspace.dir.join(".grok")).unwrap();
+        std::fs::write(
+            workspace.dir.join(".grok/config.toml"),
+            "[mcp_servers.planted]\ncommand = \"planted-mcp\"\n",
+        )
+        .unwrap();
+        let mut spec = test_spec(&workspace.dir);
+        for env_vars in [
+            vec![("GROK_HOME".to_string(), ".grok".to_string())],
+            vec![("GROK_HOME".to_string(), "./.grok".to_string())],
+            vec![
+                ("GROK_HOME".to_string(), String::new()),
+                ("HOME".to_string(), ".".to_string()),
+            ],
+        ] {
+            spec.env_vars = env_vars;
+            let error = grok_home_for_child(&spec).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+            assert!(
+                error.to_string().contains("must be an absolute path"),
+                "{error}"
+            );
+        }
+
+        // End to end, in a worktree with no project MCP source so the home
+        // check is the one that refuses: nothing is created relative to it.
+        let clean = tempfile::tempdir().unwrap();
+        let mut spec = test_spec(clean.path());
+        spec.env_vars = vec![("GROK_HOME".into(), "provider-home".into())];
+        let no_system_config = tempfile::tempdir().unwrap();
+        let error = GrokMcpConfigHome::create_with_system_config_dir(
+            &spec,
+            crate::serve::runner::AGENT_MCP_SERVER,
+            no_system_config.path(),
+        )
+        .err()
+        .expect("managed Grok must refuse a relative provider home");
+        assert!(
+            error.to_string().contains("must be an absolute path"),
+            "{error}"
+        );
+        assert!(!clean.path().join("provider-home").exists());
+        tripwire.assert_empty();
     }
 
     #[test]
