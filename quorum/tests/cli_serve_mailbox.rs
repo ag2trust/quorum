@@ -127,6 +127,8 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   sha="$(git -C "$QUORUM_TEST_REPO" rev-parse "refs/heads/$branch")"
   printf '{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false,"baseRefName":"main","state":"OPEN"}\n' "$branch" "$sha"
