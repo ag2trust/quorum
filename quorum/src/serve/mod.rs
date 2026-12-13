@@ -2150,18 +2150,61 @@ async fn publication_github_token(
         .map_err(|error| format!("{label}: GitHub credential unavailable (gh not run): {error}"))
 }
 
-/// Run one publication-owned `gh` child with `GH_TOKEN` from the daemon
-/// credential source set on that child only. A source failure returns before
-/// the child is spawned; there is no fallback to ambient `gh` auth.
-async fn run_credentialed_gh_command(
-    mut command: tokio::process::Command,
+/// Split the one `--repo owner/name` pair a publication argv names its
+/// repository with from the rest of the argv. [`GhCommand`] fixes the
+/// repository itself (and rejects a caller `--repo`), so the pair is removed
+/// here and handed to its constructor. An argv without the pair names no
+/// repository; there is no fallback to a checkout.
+fn split_gh_repo_arg(args: &[String]) -> std::result::Result<(Option<&str>, Vec<&str>), String> {
+    let mut repo = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--repo" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--repo requires a value".to_string())?;
+            if repo.replace(value.as_str()).is_some() {
+                return Err("--repo given more than once".to_string());
+            }
+        } else {
+            rest.push(arg.as_str());
+        }
+    }
+    Ok((repo, rest))
+}
+
+/// Run one daemon-owned `gh` child built by [`GhCommand`] for the repository
+/// `args` names with `--repo`: cwd is the process empty directory, `GIT_DIR`
+/// never exists, and `GH_TOKEN` comes from `credentials` only. The token is
+/// fetched off the async runtime and before any spawn, so a missing
+/// repository or credential spawns nothing. `input`, when present, is
+/// streamed to the child's stdin (`--body-file -`).
+async fn run_repo_gh(
+    args: &[String],
+    input: Option<Vec<u8>>,
     credentials: &Arc<dyn GithubCredentialSource>,
+    program: &Path,
     timeout: Duration,
     label: &str,
 ) -> std::result::Result<std::process::Output, String> {
-    let token = publication_github_token(credentials, label).await?;
-    token.apply_to_tokio_command(&mut command);
-    run_publication_gh_command(command, timeout, label).await
+    let (repo, rest) = split_gh_repo_arg(args).map_err(|error| format!("{label}: {error}"))?;
+    let gh = GhCommand::new(repo, Arc::clone(credentials))
+        .map_err(|error| format!("{label}: {error}"))?
+        .with_program(program);
+    let rest: Vec<String> = rest.into_iter().map(str::to_string).collect();
+    let command = tokio::task::spawn_blocking(move || gh.std_command(&rest))
+        .await
+        .map_err(|error| format!("{label}: gh command build join: {error}"))?
+        .map_err(|error| format!("{label}: {error}"))?;
+    run_bounded_gh_command_with_input(
+        tokio::process::Command::from(command),
+        input,
+        timeout,
+        PUBLICATION_GH_PIPE_LIMIT,
+    )
+    .await
+    .map_err(|error| error.describe(label, timeout, PUBLICATION_GH_PIPE_LIMIT))
 }
 
 async fn run_publication_gh(
@@ -2173,16 +2216,24 @@ async fn run_publication_gh(
     run_publication_gh_with_program(args, repo_dir, credentials, Path::new("gh"), label).await
 }
 
+/// `repo_dir` is never the child's cwd: the repository comes from the argv's
+/// `--repo` pair only.
 async fn run_publication_gh_with_program(
     args: &[String],
-    repo_dir: &Path,
+    _repo_dir: &Path,
     credentials: &Arc<dyn GithubCredentialSource>,
     program: &Path,
     label: &str,
 ) -> std::result::Result<std::process::Output, String> {
-    let mut command = tokio::process::Command::new(program);
-    command.args(args).current_dir(repo_dir);
-    run_credentialed_gh_command(command, credentials, PUBLICATION_GH_TIMEOUT, label).await
+    run_repo_gh(
+        args,
+        None,
+        credentials,
+        program,
+        PUBLICATION_GH_TIMEOUT,
+        label,
+    )
+    .await
 }
 
 async fn resolve_publication_pr_target(
@@ -2213,18 +2264,17 @@ async fn resolve_publication_pr_target_with_program(
     .await
 }
 
+/// `repo_dir` is never the child's cwd; a `None` `gh_repo` is an error.
 async fn resolve_pr_target_with_program(
     pr: i64,
-    repo_dir: &Path,
+    _repo_dir: &Path,
     gh_repo: Option<&str>,
     credentials: &Arc<dyn GithubCredentialSource>,
     timeout: Duration,
     program: &Path,
 ) -> std::result::Result<PrTarget, String> {
     let args = pr_target_args(pr, gh_repo);
-    let mut command = tokio::process::Command::new(program);
-    command.args(&args).current_dir(repo_dir);
-    let output = run_credentialed_gh_command(command, credentials, timeout, "gh pr view").await?;
+    let output = run_repo_gh(&args, None, credentials, program, timeout, "gh pr view").await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr view failed: {}",
@@ -2246,7 +2296,7 @@ fn parse_created_pr_number(stdout: &[u8]) -> Option<i64> {
 /// Create the initial PR only after the daemon has published and verified the
 /// new daemon-owned branch. Existing PRs never take this path.
 async fn create_initial_pr(
-    repo_dir: &Path,
+    _repo_dir: &Path,
     repo: &str,
     base_branch: &str,
     branch: &str,
@@ -2255,7 +2305,15 @@ async fn create_initial_pr(
     credentials: &Arc<dyn GithubCredentialSource>,
 ) -> std::result::Result<i64, String> {
     let args = initial_pr_args(repo, base_branch, branch, task_id, title);
-    let output = run_publication_gh(&args, repo_dir, credentials, "gh pr create").await?;
+    let output = run_repo_gh(
+        &args,
+        Some(initial_pr_body(task_id).into_bytes()),
+        credentials,
+        Path::new("gh"),
+        PUBLICATION_GH_TIMEOUT,
+        "gh pr create",
+    )
+    .await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr create failed: {}",
@@ -2264,6 +2322,10 @@ async fn create_initial_pr(
     }
     parse_created_pr_number(&output.stdout)
         .ok_or_else(|| "gh pr create succeeded but did not return a pull-request URL".to_string())
+}
+
+fn initial_pr_body(task_id: i64) -> String {
+    format!("Daemon-owned delivery for task #{task_id}.")
 }
 
 fn initial_pr_args(
@@ -2282,8 +2344,10 @@ fn initial_pr_args(
         base_branch.to_string(),
         "--title".to_string(),
         format!("Task #{task_id}: {title}"),
-        "--body".to_string(),
-        format!("Daemon-owned delivery for task #{task_id}."),
+        // The body streams on stdin ([`initial_pr_body`]); `--head`/`--base`
+        // with a body source mean `gh pr create` never inspects a branch.
+        "--body-file".to_string(),
+        "-".to_string(),
     ];
     if !repo.is_empty() {
         args.push("--repo".to_string());
@@ -63287,7 +63351,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             crate::github_credentials::FakeCredentialSource::token("publication-secret"),
         );
         let (gh, seen) = token_recording_gh(dir.path(), "https://github.com/o/r/pull/9");
-        let args = vec!["pr".to_string(), "create".to_string()];
+        let args = ["pr", "create", "--repo", "o/r"].map(String::from).to_vec();
         let output =
             run_publication_gh_with_program(&args, dir.path(), &credentials, &gh, "gh pr create")
                 .await
@@ -63319,7 +63383,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     async fn publication_gh_credential_failure_spawns_no_gh() {
         let dir = tempfile::tempdir().unwrap();
         let (gh, marker) = marker_gh(dir.path());
-        let args = vec!["pr".to_string(), "list".to_string()];
+        let args = ["pr", "list", "--repo", "o/r"].map(String::from).to_vec();
         let error = run_publication_gh_with_program(
             &args,
             dir.path(),
@@ -63361,7 +63425,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let executor: Arc<dyn merge::MergeExecutor> = Arc::new(executor);
 
         let (gh, seen) = token_recording_gh(dir.path(), "https://github.com/o/r/pull/9");
-        let args = vec!["pr".to_string(), "create".to_string()];
+        let args = ["pr", "create", "--repo", "o/r"].map(String::from).to_vec();
         run_publication_gh_with_program(
             &args,
             dir.path(),
@@ -63380,6 +63444,228 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             shared.token().unwrap().expose_secret(),
             "merge-account-secret"
         );
+    }
+
+    // ── GhCommand children for publication / PR target / branch sync ────
+
+    /// A recording fake `gh` whose tail probes git (as `gh` would) for a
+    /// repository and its origin, saves stdin, then answers `pr view`,
+    /// `pr create`, and `pr list`. Returns the recorder and an executable
+    /// wrapper path for the `program` seams.
+    #[cfg(unix)]
+    pub(crate) fn probing_gh_recorder(
+        dir: &Path,
+    ) -> (crate::github_credentials::fake_gh::FakeGhRecorder, PathBuf) {
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail(
+            "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n\
+             git rev-parse --git-dir > \"$call/discover\" 2>&1\n\
+             git config --get remote.origin.url > \"$call/remote\" 2>&1\n\
+             cat > \"$call/stdin\"\n\
+             case \"$1 $2\" in\n\
+             \x20 'pr view') echo '{\"headRefName\":\"daemon/x\",\"headRefOid\":\"abc123\",\"isCrossRepository\":false,\"baseRefName\":\"main\",\"state\":\"OPEN\"}' ;;\n\
+             \x20 'pr create') echo 'https://github.com/o/r/pull/9' ;;\n\
+             \x20 'pr list') echo '[]' ;;\n\
+             esac\nexit 0",
+        );
+        let wrapper = write_fake_gh_script(
+            dir,
+            "recording-gh",
+            &format!(
+                "#!/bin/sh\nexec /bin/sh '{}' \"$@\"\n",
+                recorder.script().display()
+            ),
+        );
+        (recorder, wrapper)
+    }
+
+    /// A repo_dir checkout whose config carries a planted decoy
+    /// `remote.origin.url` (and hooks that trip if anything runs them).
+    #[cfg(unix)]
+    pub(crate) fn decoy_repo_dir(root: &Path) -> (PathBuf, super::hostile_git::Tripwire) {
+        use super::hostile_git::{git, plant_repo_dir, Tripwire};
+        let tripwire = Tripwire::new(root);
+        let repo_dir = root.join("repo");
+        git(root, &["init", "-q", repo_dir.to_str().unwrap()]);
+        plant_repo_dir(&repo_dir.join(".git"), &tripwire);
+        let probe = std::process::Command::new("git")
+            .args(["config", "--get", "remote.origin.url"])
+            .current_dir(&repo_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&probe.stdout).contains("ext::"),
+            "control: the decoy remote must be visible from repo_dir"
+        );
+        (repo_dir, tripwire)
+    }
+
+    /// One GhCommand child: cwd is the empty dir, GIT_DIR is the nonexistent
+    /// path, the repository is `repo` (argv and GH_REPO), and neither the
+    /// repo_dir decoy nor the daemon's own cwd checkout was discovered.
+    #[cfg(unix)]
+    pub(crate) fn assert_repo_gh_call(
+        call: &crate::github_credentials::fake_gh::GhCall,
+        repo: &str,
+    ) {
+        let empty = quorum_core::git::process_empty_dir().unwrap();
+        assert_eq!(call.cwd, std::fs::canonicalize(empty.path()).unwrap());
+        let git_dir = empty.git_dir();
+        assert!(!git_dir.exists(), "GIT_DIR must not exist");
+        assert_eq!(call.env("GIT_DIR"), Some(git_dir.to_str().unwrap()));
+        assert_eq!(call.env("GH_REPO"), Some(repo));
+        assert_eq!(
+            call.argv[2..4],
+            ["--repo".to_string(), repo.to_string()],
+            "{:?}",
+            call.argv
+        );
+        let discover = call.artifact("discover").unwrap();
+        assert!(
+            discover.contains("not a git repository"),
+            "git discovered a repository: {discover}"
+        );
+        let remote = call.artifact("remote").unwrap();
+        assert!(!remote.contains("ext::"), "decoy remote reached: {remote}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_and_pr_target_gh_run_in_empty_dir_for_the_configured_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (repo_dir, tripwire) = decoy_repo_dir(&root);
+        let (recorder, gh) = probing_gh_recorder(&root);
+        let credentials: Arc<dyn GithubCredentialSource> = Arc::new(
+            crate::github_credentials::FakeCredentialSource::token("publication-secret"),
+        );
+
+        // E1 `gh pr create`: --head/--base/--title/--body-file -, body on stdin.
+        let args = initial_pr_args("o/r", "develop", "daemon/worker-t7", 7, "work");
+        let output = run_repo_gh(
+            &args,
+            Some(initial_pr_body(7).into_bytes()),
+            &credentials,
+            &gh,
+            PUBLICATION_GH_TIMEOUT,
+            "gh pr create",
+        )
+        .await
+        .unwrap();
+        assert_eq!(parse_created_pr_number(&output.stdout), Some(9));
+        // E1 `gh pr list` through the publication helper.
+        let list = ["pr", "list", "--head", "daemon/worker-t7", "--repo", "o/r"]
+            .map(String::from)
+            .to_vec();
+        run_publication_gh_with_program(&list, &repo_dir, &credentials, &gh, "gh pr list")
+            .await
+            .unwrap();
+        // E2 `gh pr view`.
+        let target = resolve_pr_target_with_program(
+            9,
+            &repo_dir,
+            Some("o/r"),
+            &credentials,
+            PUBLICATION_GH_TIMEOUT,
+            &gh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.head_sha, "abc123");
+
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for call in &calls {
+            assert_repo_gh_call(call, "o/r");
+            assert_eq!(call.env("GH_TOKEN"), Some("publication-secret"));
+        }
+        assert_eq!(
+            calls[0].argv,
+            [
+                "pr",
+                "create",
+                "--repo",
+                "o/r",
+                "--head",
+                "daemon/worker-t7",
+                "--base",
+                "develop",
+                "--title",
+                "Task #7: work",
+                "--body-file",
+                "-",
+            ]
+        );
+        assert_eq!(
+            calls[0].artifact("stdin").as_deref(),
+            Some("Daemon-owned delivery for task #7.")
+        );
+        assert_eq!(calls[1].argv[..2], ["pr", "list"]);
+        assert_eq!(
+            calls[2].argv,
+            [
+                "pr",
+                "view",
+                "--repo",
+                "o/r",
+                "9",
+                "--json",
+                "headRefName,headRefOid,isCrossRepository,baseRefName,state",
+            ]
+        );
+        tripwire.assert_empty();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_and_pr_target_gh_without_a_repo_fail_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recorder, gh) = probing_gh_recorder(dir.path());
+        let credentials: Arc<dyn GithubCredentialSource> =
+            Arc::new(crate::github_credentials::FakeCredentialSource::token("t"));
+        let error = resolve_pr_target_with_program(
+            9,
+            dir.path(),
+            None,
+            &credentials,
+            PUBLICATION_GH_TIMEOUT,
+            &gh,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.starts_with("gh pr view: no GitHub repository"),
+            "{error}"
+        );
+        let args = initial_pr_args("", "main", "daemon/worker-t7", 7, "work");
+        let error =
+            run_publication_gh_with_program(&args, dir.path(), &credentials, &gh, "gh pr create")
+                .await
+                .unwrap_err();
+        assert!(
+            error.starts_with("gh pr create: no GitHub repository"),
+            "{error}"
+        );
+        assert!(recorder.calls().is_empty(), "no gh child may be spawned");
+    }
+
+    #[test]
+    fn split_gh_repo_arg_takes_exactly_one_repo_pair() {
+        let args = ["pr", "list", "--repo", "o/r", "--limit", "2"].map(String::from);
+        assert_eq!(
+            split_gh_repo_arg(&args).unwrap(),
+            (Some("o/r"), vec!["pr", "list", "--limit", "2"])
+        );
+        let none = ["pr", "list"].map(String::from);
+        assert_eq!(
+            split_gh_repo_arg(&none).unwrap(),
+            (None, vec!["pr", "list"])
+        );
+        let twice = ["pr", "list", "--repo", "a/b", "--repo", "c/d"].map(String::from);
+        assert!(split_gh_repo_arg(&twice).is_err());
+        let dangling = ["pr", "list", "--repo"].map(String::from);
+        assert!(split_gh_repo_arg(&dangling).is_err());
     }
 
     /// Regression guard: every daemon PR-authoring / PR-target / drift /

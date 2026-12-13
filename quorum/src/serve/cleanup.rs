@@ -481,7 +481,15 @@ async fn resolve_cleanup_pr(
     pr: i64,
 ) -> std::result::Result<Option<CleanupPrTarget>, String> {
     let endpoint = format!("repos/{}/pulls/{pr}", config.repo);
-    let args = vec!["api".to_string(), "--include".to_string(), endpoint];
+    // `--repo` names the repository for the GhCommand child (as `GH_REPO`;
+    // `gh api` takes the repository from the endpoint).
+    let args = vec![
+        "api".to_string(),
+        "--include".to_string(),
+        endpoint,
+        "--repo".to_string(),
+        config.repo.clone(),
+    ];
     let out = super::run_publication_gh(
         &args,
         &config.repo_dir,

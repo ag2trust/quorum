@@ -1576,7 +1576,7 @@ fn parked_rework_publication_retry_parks_when_remote_head_moved() {
     assert_eq!(
         calls
             .lines()
-            .filter(|line| line.starts_with("pr view 10"))
+            .filter(|line| line.starts_with("pr view --repo test/repo 10"))
             .count(),
         1
     );
@@ -1686,7 +1686,9 @@ fn continuation_worker_without_pr_recovers_pre_fix_intent_with_spawn_lease() {
     drop(conn);
 
     let gh_calls = std::fs::read_to_string(case.gh_shim.path().join("state/calls")).unwrap();
-    assert!(gh_calls.lines().any(|line| line.starts_with("pr view 10")));
+    assert!(gh_calls
+        .lines()
+        .any(|line| line.starts_with("pr view --repo test/repo 10")));
     assert!(
         !gh_calls.lines().any(|line| line.starts_with("pr create")
             || (line.starts_with("pr list") && line.contains("--head"))),
