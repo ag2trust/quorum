@@ -34,6 +34,73 @@ pub mod grok_agent;
 #[cfg(all(test, unix))]
 #[path = "../../tests/support/hostile_git.rs"]
 mod hostile_git;
+
+/// Shared assertions for the daemon's ported `gh` call sites: the fake gh
+/// records the call, then asks git (as gh would) for a repository and its
+/// `remote.origin.url`, so a decoy remote reaching the child is observable.
+#[cfg(all(test, unix))]
+pub(crate) mod gh_port_support {
+    use crate::github_credentials::fake_gh::{FakeGhRecorder, GhCall};
+    use std::path::{Path, PathBuf};
+
+    /// A recorder whose calls probe git discovery before running `tail`.
+    pub(crate) fn probing_recorder(tail: &str) -> FakeGhRecorder {
+        FakeGhRecorder::with_tail(&format!(
+            "( export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n\
+             git rev-parse --git-dir > \"$call/discover\" 2>&1\n\
+             git config --get remote.origin.url > \"$call/remote\" 2>&1\n\
+             echo $? > \"$call/remote-status\" )\n{tail}"
+        ))
+    }
+
+    /// A git repository at `root/name` carrying the hostile repo-dir plant,
+    /// including a decoy `ext::` `remote.origin.url`.
+    pub(crate) fn decoy_repo(
+        root: &Path,
+        name: &str,
+        tripwire: &super::hostile_git::Tripwire,
+    ) -> PathBuf {
+        use super::hostile_git::{git, plant_repo_dir};
+        let dir = root.join(name);
+        git(root, &["init", "-q", dir.to_str().unwrap()]);
+        plant_repo_dir(&dir.join(".git"), tripwire);
+        dir
+    }
+
+    /// The call ran from the empty directory with the nonexistent `GIT_DIR`,
+    /// targeted `repo` (`GH_REPO` always, `--repo` except on `gh api`), got
+    /// `token` only via `GH_TOKEN`, and git found no repository or remote.
+    pub(crate) fn assert_hardened_call(call: &GhCall, repo: &str, token: &str) {
+        let empty = quorum_core::git::process_empty_dir().unwrap();
+        assert_eq!(call.cwd, std::fs::canonicalize(empty.path()).unwrap());
+        let git_dir = empty.git_dir();
+        assert_eq!(call.env("GIT_DIR"), Some(git_dir.to_str().unwrap()));
+        assert!(!git_dir.exists(), "GIT_DIR must not exist");
+        assert_eq!(call.env("GH_REPO"), Some(repo), "{:?}", call.argv);
+        if call.argv.first().map(String::as_str) != Some("api") {
+            let at = call.argv.iter().position(|arg| arg == "--repo");
+            assert_eq!(
+                at.and_then(|at| call.argv.get(at + 1)).map(String::as_str),
+                Some(repo),
+                "{:?}",
+                call.argv
+            );
+        }
+        assert_eq!(call.env("GH_TOKEN"), Some(token));
+        assert!(!call.argv.iter().any(|arg| arg.contains(token)));
+        if let Some(discover) = call.artifact("discover") {
+            assert!(
+                discover.contains("not a git repository"),
+                "git discovered a repository: {discover}"
+            );
+            assert_ne!(call.artifact("remote-status").unwrap().trim(), "0");
+            let remote = call.artifact("remote").unwrap();
+            assert!(!remote.contains("ext::"), "decoy remote reached: {remote}");
+            assert!(!remote.contains("github.com"), "a remote reached: {remote}");
+        }
+    }
+}
+
 pub mod merge;
 pub mod merged_continuation;
 pub mod names;
@@ -82,7 +149,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::github_credentials::{GithubCredentialSource, GithubToken};
+use crate::github_credentials::{
+    GhCommand, GithubCredentialError, GithubCredentialSource, GithubToken,
+};
 use std::time::Duration;
 
 fn load_graph_review_context(db_path: &Path, task_id: i64) -> Result<Option<String>> {
@@ -6664,25 +6733,39 @@ fn run_drift_check(
     run_drift_check_with_program(db_path, repo, credentials, Path::new("gh"))
 }
 
+/// A credential source that yields one token already fetched from the
+/// daemon's [`GithubCredentialSource`], so a caller holding only a borrowed
+/// source can still build a [`GhCommand`] child.
+struct FetchedToken(GithubToken);
+
+impl GithubCredentialSource for FetchedToken {
+    fn token(&self) -> std::result::Result<GithubToken, GithubCredentialError> {
+        Ok(self.0.clone())
+    }
+}
+
 fn run_drift_check_with_program(
     db_path: &std::path::Path,
     repo: &str,
     credentials: &dyn GithubCredentialSource,
     program: &Path,
 ) -> Result<()> {
+    // Credential fetch → spawn: the token is fetched once, here, before the
+    // child is built; a source failure returns before `gh` spawns.
     let token = credentials.token().map_err(|error| {
         QuorumError::Io(format!(
             "gh pr list: GitHub credential unavailable (gh not run): {error}"
         ))
     })?;
-    let mut command = std::process::Command::new(program);
-    token.apply_to_command(&mut command);
-    let output = command
-        .args([
+    // GhCommand runs the child from the empty directory with `--repo` and
+    // `GH_REPO` for the configured repository, never the daemon's cwd.
+    let gh = GhCommand::new(Some(repo), Arc::new(FetchedToken(token)))
+        .map_err(|error| QuorumError::Io(format!("gh pr list: {error}")))?
+        .with_program(program);
+    let output = gh
+        .std_command(&[
             "pr",
             "list",
-            "--repo",
-            repo,
             "--json",
             "number,title,headRefName",
             "--state",
@@ -6690,7 +6773,7 @@ fn run_drift_check_with_program(
             "--limit",
             "100",
         ])
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .map_err(|error| QuorumError::Io(format!("gh pr list: {error}")))?
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .map_err(|e| QuorumError::Io(format!("gh pr list: {e}")))?;
@@ -63332,6 +63415,50 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         run_drift_check_with_program(&db, "o/r", &source, &gh).unwrap();
         assert_eq!(std::fs::read_to_string(seen).unwrap(), "drift-secret");
         assert_eq!(source.calls(), 1);
+    }
+
+    /// E3: the drift listing runs from the empty directory with `--repo` and
+    /// `GH_REPO` for the configured repository and the nonexistent `GIT_DIR`,
+    /// not the daemon cwd (here the test's own checkout, plus a planted decoy
+    /// repository alongside).
+    #[cfg(unix)]
+    #[test]
+    fn drift_check_gh_is_hardened_and_ignores_decoy_remotes() {
+        use super::gh_port_support::{assert_hardened_call, decoy_repo, probing_recorder};
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tripwire = super::hostile_git::Tripwire::new(&root);
+        decoy_repo(&root, "repo", &tripwire);
+        let db = root.join("drift.db");
+        drop(quorum_core::db::open(&db).unwrap());
+        let recorder = probing_recorder("echo '[]'");
+        let program = recorder.script().to_path_buf();
+        let body = std::fs::read_to_string(&program).unwrap();
+        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let source = crate::github_credentials::FakeCredentialSource::token("drift-e3");
+        run_drift_check_with_program(&db, "configured/repo", &source, &program).unwrap();
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].argv,
+            [
+                "pr",
+                "list",
+                "--repo",
+                "configured/repo",
+                "--json",
+                "number,title,headRefName",
+                "--state",
+                "open",
+                "--limit",
+                "100"
+            ]
+        );
+        assert_hardened_call(&calls[0], "configured/repo", "drift-e3");
+        assert_eq!(source.calls(), 1);
+        tripwire.assert_empty();
     }
 
     #[cfg(unix)]

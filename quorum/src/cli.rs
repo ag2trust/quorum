@@ -711,7 +711,8 @@ pub enum Command {
         /// PR number to interpret.
         #[arg(long)]
         pr: i64,
-        /// GitHub repo slug (owner/name). Uses `gh` default if omitted.
+        /// GitHub repo slug (owner/name). Required for the GitHub fetch: gh is
+        /// never run from a checkout, so an omitted slug fails loudly.
         #[arg(long)]
         repo: Option<String>,
         /// Task ID to associate findings with.
