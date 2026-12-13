@@ -74,6 +74,9 @@ jobs:
     # Plain logs keep failure excerpts readable by escape-rejecting tools.
     env:
       CARGO_TERM_COLOR: never
+      RUSTUP_TERM_COLOR: never
+      NO_COLOR: "1"
+      TERM: dumb
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Configure git for test repos
@@ -82,8 +85,9 @@ jobs:
           git config --global user.name "CI"
       - name: Install git build dependencies
         run: >-
-          sudo apt-get update &&
-          sudo apt-get install --yes zlib1g-dev libcurl4-openssl-dev
+          sudo apt-get -o Acquire::Retries=5 update &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5
+          install --yes --no-install-recommends zlib1g-dev libcurl4-openssl-dev
           libexpat1-dev libssl-dev
       - name: Build pinned floor git
         run: scripts/ci-hostile-git-floor.sh install "$RUNNER_TEMP/git-floor"

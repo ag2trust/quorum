@@ -24,6 +24,11 @@ SUITE_GLOB='quorum/tests/hostile_git_*.rs'
 
 die() { echo "ci-hostile-git-floor: $*" >&2; exit 1; }
 
+# Render ESC and other C0 controls (except tab/newline) visibly, so hostile test
+# data or a coloured tool cannot put terminal escapes into the job log; log
+# readers that reject escape sequences would otherwise hide the failure.
+plain() { LC_ALL=C sed -e 's/\x1b/<ESC>/g' -e 's/[\x01-\x08\x0b-\x1a\x1c-\x1f\x7f]/<CTL>/g'; }
+
 install_floor() {
     local prefix=${1:?usage: install <prefix>}
     local work
@@ -50,7 +55,7 @@ install_floor() {
     mkdir "$work/src"
     tar -xf "$work/git.tar" -C "$work/src" --strip-components=1
     make -C "$work/src" -j"$(nproc)" prefix="$prefix" \
-        NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 all install >/dev/null
+        NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 all install 2>&1 >/dev/null | plain
     "$prefix/bin/git" --version
 }
 
@@ -74,7 +79,7 @@ run_suites() {
     for suite in "${suites[@]}"; do
         name=$(basename "$suite" .rs)
         echo "::group::$name"
-        cargo test --package quorum --test "$name"
+        cargo test --color never --package quorum --test "$name" -- --color never 2>&1 | plain
         echo "::endgroup::"
     done
 }
