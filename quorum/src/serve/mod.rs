@@ -57152,7 +57152,12 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             Arc::new(
                 crate::github_credentials_command::CommandCredentialSource::new(
-                    vec![path.to_str().unwrap().to_string(), "--flag".into()],
+                    // Through `sh`: no ETXTBSY from a concurrent fork.
+                    vec![
+                        "/bin/sh".into(),
+                        path.to_str().unwrap().to_string(),
+                        "--flag".into(),
+                    ],
                     Duration::from_secs(5),
                 ),
             )

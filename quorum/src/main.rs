@@ -2749,7 +2749,13 @@ mod tests {
         std::fs::set_permissions(&issuer, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (merge, publication) = super::serve_github_credentials(
             Some(crate::serve_config::GithubCredentialCommandConfig {
-                argv: vec![issuer.to_str().unwrap().to_string(), "--flag".into()],
+                // Through `sh` so a concurrent fork holding the fresh
+                // script's write fd cannot cause ETXTBSY.
+                argv: vec![
+                    "/bin/sh".into(),
+                    issuer.to_str().unwrap().to_string(),
+                    "--flag".into(),
+                ],
                 timeout: std::time::Duration::from_secs(5),
             }),
             None,
