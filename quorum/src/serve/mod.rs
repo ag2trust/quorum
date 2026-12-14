@@ -150,7 +150,7 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::github_credentials::{
-    GhCommand, GithubCredentialError, GithubCredentialSource, GithubToken,
+    GhCommand, GithubCredentialError, GithubCredentialSource, GithubOperation, GithubToken,
 };
 use std::time::Duration;
 
@@ -2145,7 +2145,7 @@ async fn publication_github_token(
     label: &str,
 ) -> std::result::Result<GithubToken, String> {
     let source = Arc::clone(credentials);
-    tokio::task::spawn_blocking(move || source.token())
+    tokio::task::spawn_blocking(move || source.token(GithubOperation::Api))
         .await
         .map_err(|error| format!("{label}: GitHub credential lookup join: {error}"))?
         .map_err(|error| format!("{label}: GitHub credential unavailable (gh not run): {error}"))
@@ -6923,7 +6923,10 @@ fn run_drift_check(
 struct FetchedToken(GithubToken);
 
 impl GithubCredentialSource for FetchedToken {
-    fn token(&self) -> std::result::Result<GithubToken, GithubCredentialError> {
+    fn token(
+        &self,
+        _op: GithubOperation,
+    ) -> std::result::Result<GithubToken, GithubCredentialError> {
         Ok(self.0.clone())
     }
 }
@@ -6936,7 +6939,7 @@ fn run_drift_check_with_program(
 ) -> Result<()> {
     // Credential fetch → spawn: the token is fetched once, here, before the
     // child is built; a source failure returns before `gh` spawns.
-    let token = credentials.token().map_err(|error| {
+    let token = credentials.token(GithubOperation::Api).map_err(|error| {
         QuorumError::Io(format!(
             "gh pr list: GitHub credential unavailable (gh not run): {error}"
         ))
@@ -63828,7 +63831,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
         let shared = executor.github_credentials();
         assert_eq!(
-            shared.token().unwrap().expose_secret(),
+            shared.token(GithubOperation::Api).unwrap().expose_secret(),
             "merge-account-secret"
         );
     }

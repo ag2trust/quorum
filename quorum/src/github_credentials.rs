@@ -101,11 +101,41 @@ impl fmt::Display for GithubCredentialError {
 
 impl std::error::Error for GithubCredentialError {}
 
+/// The kind of GitHub operation a token is requested for, so a credential
+/// source can scope or classify the token it returns. `wire_name` is the
+/// value an external credential source would see for the operation.
+///
+/// `Read` and `Push` are not yet requested by any call site in this crate
+/// (every `gh`/API caller asks for `Api`); they exist for a future
+/// command-based credential source that distinguishes git clone/push from
+/// API calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Read/Push: no git clone/push call site yet asks for a token
+pub enum GithubOperation {
+    /// A read-only git operation (e.g. clone/fetch).
+    Read,
+    /// A git push.
+    Push,
+    /// A GitHub API/`gh` call.
+    Api,
+}
+
+#[allow(dead_code)] // wire_name: consumed by a future command-based credential source
+impl GithubOperation {
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Read => "clone",
+            Self::Push => "push",
+            Self::Api => "pr",
+        }
+    }
+}
+
 /// Supplies the GitHub token for the daemon's configured repository, one
 /// operation at a time. Implementations must bound any fetch and must never
 /// put the token into an error.
 pub trait GithubCredentialSource: Send + Sync {
-    fn token(&self) -> Result<GithubToken, GithubCredentialError>;
+    fn token(&self, op: GithubOperation) -> Result<GithubToken, GithubCredentialError>;
 }
 
 /// The local default credential source, replaceable by any other
@@ -250,7 +280,7 @@ impl LocalDefaultCredentialSource {
 }
 
 impl GithubCredentialSource for LocalDefaultCredentialSource {
-    fn token(&self) -> Result<GithubToken, GithubCredentialError> {
+    fn token(&self, _op: GithubOperation) -> Result<GithubToken, GithubCredentialError> {
         match &self.token_file {
             Some(path) => Self::read_token_file(path),
             None => self.lookup_gh_token(),
@@ -258,11 +288,12 @@ impl GithubCredentialSource for LocalDefaultCredentialSource {
     }
 }
 
-/// Test-only source: a fixed token or a forced failure, counting calls.
+/// Test-only source: a fixed token or a forced failure, recording the
+/// operation requested on every call.
 #[cfg(test)]
 pub struct FakeCredentialSource {
     outcome: Result<GithubToken, GithubCredentialError>,
-    calls: std::sync::atomic::AtomicUsize,
+    operations: std::sync::Mutex<Vec<GithubOperation>>,
 }
 
 #[cfg(test)]
@@ -270,26 +301,31 @@ impl FakeCredentialSource {
     pub fn token(secret: &str) -> Self {
         Self {
             outcome: Ok(GithubToken::new(secret.to_string())),
-            calls: Default::default(),
+            operations: Default::default(),
         }
     }
 
     pub fn failing(error: GithubCredentialError) -> Self {
         Self {
             outcome: Err(error),
-            calls: Default::default(),
+            operations: Default::default(),
         }
     }
 
     pub fn calls(&self) -> usize {
-        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        self.operations.lock().unwrap().len()
+    }
+
+    /// Every operation requested so far, in call order.
+    pub fn operations(&self) -> Vec<GithubOperation> {
+        self.operations.lock().unwrap().clone()
     }
 }
 
 #[cfg(test)]
 impl GithubCredentialSource for FakeCredentialSource {
-    fn token(&self) -> Result<GithubToken, GithubCredentialError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    fn token(&self, op: GithubOperation) -> Result<GithubToken, GithubCredentialError> {
+        self.operations.lock().unwrap().push(op);
         self.outcome.clone()
     }
 }
@@ -465,7 +501,7 @@ impl GhCommand {
             })?;
         // Last fallible step: the token is fetched only for a child that
         // will be built, and a source failure returns before any spawn.
-        let token = self.credentials.token()?;
+        let token = self.credentials.token(GithubOperation::Api)?;
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(&self.leading_args)
             .args(argv)
@@ -794,6 +830,11 @@ mod gh_command_tests {
         gh.tokio_command(&["pr", "list"]).unwrap();
         assert_eq!(source.calls(), 2, "fetched per build, never cached");
         assert!(recorder.calls().is_empty(), "building spawns nothing");
+        assert_eq!(
+            source.operations(),
+            [GithubOperation::Api, GithubOperation::Api],
+            "every GhCommand child requests Api"
+        );
     }
 
     #[test]
@@ -1144,11 +1185,17 @@ mod tests {
         let path = dir.path().join("token");
         std::fs::write(&path, "  first-token \n").unwrap();
         let source = LocalDefaultCredentialSource::new(Some(path.clone()));
-        assert_eq!(source.token().unwrap().expose_secret(), "first-token");
+        assert_eq!(
+            source.token(GithubOperation::Api).unwrap().expose_secret(),
+            "first-token"
+        );
 
         // Rotation is observed on the next call; nothing is cached.
         std::fs::write(&path, "second-token\n").unwrap();
-        assert_eq!(source.token().unwrap().expose_secret(), "second-token");
+        assert_eq!(
+            source.token(GithubOperation::Api).unwrap().expose_secret(),
+            "second-token"
+        );
     }
 
     #[test]
@@ -1160,7 +1207,7 @@ mod tests {
             LocalDefaultCredentialSource::new(Some(PathBuf::from("/nonexistent/path/token")))
                 .with_gh_script(gh, Duration::from_secs(5));
         assert!(matches!(
-            source.token(),
+            source.token(GithubOperation::Api),
             Err(GithubCredentialError::TokenFileUnreadable { .. })
         ));
     }
@@ -1172,7 +1219,7 @@ mod tests {
         std::fs::write(&path, " \n\t\n").unwrap();
         let source = LocalDefaultCredentialSource::new(Some(path));
         assert!(matches!(
-            source.token(),
+            source.token(GithubOperation::Api),
             Err(GithubCredentialError::TokenFileEmpty { .. })
         ));
     }
@@ -1190,7 +1237,10 @@ mod tests {
         );
         let source =
             LocalDefaultCredentialSource::new(None).with_gh_script(gh, Duration::from_secs(5));
-        assert_eq!(source.token().unwrap().expose_secret(), SECRET);
+        assert_eq!(
+            source.token(GithubOperation::Api).unwrap().expose_secret(),
+            SECRET
+        );
     }
 
     #[test]
@@ -1199,7 +1249,7 @@ mod tests {
         let gh = fake_gh(dir.path(), "echo 'no oauth token found' >&2\nexit 1");
         let source =
             LocalDefaultCredentialSource::new(None).with_gh_script(gh, Duration::from_secs(5));
-        match source.token() {
+        match source.token(GithubOperation::Api) {
             Err(GithubCredentialError::LookupFailed { reason }) => {
                 assert!(reason.contains("no oauth token found"), "{reason}")
             }
@@ -1214,7 +1264,7 @@ mod tests {
         let source =
             LocalDefaultCredentialSource::new(None).with_gh_script(gh, Duration::from_secs(5));
         assert!(matches!(
-            source.token(),
+            source.token(GithubOperation::Api),
             Err(GithubCredentialError::LookupFailed { .. })
         ));
     }
@@ -1224,7 +1274,7 @@ mod tests {
         let source = LocalDefaultCredentialSource::new(None)
             .with_gh_program(PathBuf::from("/nonexistent/bin/gh"), Duration::from_secs(5));
         assert!(matches!(
-            source.token(),
+            source.token(GithubOperation::Api),
             Err(GithubCredentialError::LookupFailed { .. })
         ));
     }
@@ -1237,7 +1287,7 @@ mod tests {
         let source = LocalDefaultCredentialSource::new(None).with_gh_script(gh, timeout);
         let started = Instant::now();
         assert_eq!(
-            source.token(),
+            source.token(GithubOperation::Api),
             Err(GithubCredentialError::LookupTimedOut { timeout })
         );
         assert!(
@@ -1267,7 +1317,7 @@ mod tests {
         let gh = fake_gh(dir.path(), &format!("echo {SECRET}\nexit 1"));
         let source =
             LocalDefaultCredentialSource::new(None).with_gh_script(gh, Duration::from_secs(5));
-        let error = source.token().unwrap_err();
+        let error = source.token(GithubOperation::Api).unwrap_err();
         for rendered in [error.to_string(), format!("{error:?}")] {
             assert!(!rendered.contains(SECRET), "{rendered}");
         }
@@ -1303,12 +1353,24 @@ mod tests {
     #[test]
     fn fake_source_counts_calls_and_can_fail() {
         let ok = FakeCredentialSource::token(SECRET);
-        assert_eq!(ok.token().unwrap().expose_secret(), SECRET);
+        assert_eq!(
+            ok.token(GithubOperation::Api).unwrap().expose_secret(),
+            SECRET
+        );
         assert_eq!(ok.calls(), 1);
+        assert_eq!(ok.operations(), [GithubOperation::Api]);
         let failing = FakeCredentialSource::failing(GithubCredentialError::LookupTimedOut {
             timeout: Duration::from_secs(1),
         });
-        assert!(failing.token().is_err());
+        assert!(failing.token(GithubOperation::Push).is_err());
         assert_eq!(failing.calls(), 1);
+        assert_eq!(failing.operations(), [GithubOperation::Push]);
+    }
+
+    #[test]
+    fn operation_wire_names_are_stable() {
+        assert_eq!(GithubOperation::Read.wire_name(), "clone");
+        assert_eq!(GithubOperation::Push.wire_name(), "push");
+        assert_eq!(GithubOperation::Api.wire_name(), "pr");
     }
 }
