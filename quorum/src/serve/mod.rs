@@ -448,6 +448,7 @@ const CLAIM_SKIP_LOG_CAPACITY: usize = 64;
 const PUBLICATION_GH_TIMEOUT: Duration = Duration::from_secs(30);
 const PUBLICATION_GH_PIPE_LIMIT: usize = 1024 * 1024;
 const SELF_UPDATE_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+const SELF_UPDATE_GIT_OUTPUT_LIMIT: usize = 1024 * 1024;
 /// One error row is enough for an operator to diagnose a failed provision;
 /// keep it safely below every downstream status/rendering limit.
 const MAX_PROVISIONING_CAUSE_BYTES: usize = 2048;
@@ -6727,42 +6728,161 @@ fn build_staleness_decision(build_sha: &str, remote_sha: &str) -> BuildStaleness
     }
 }
 
-/// Snapshot the sha of origin's self-update branch via a bounded `git ls-remote`.
-/// This runs outside DB work; inability to reach origin is an operational
-/// warning, not a daemon failure.
-fn poll_origin_self_update_sha(
-    repo_dir: &std::path::Path,
-    self_update_branch: &str,
-) -> Result<String> {
-    let refspec = format!("refs/heads/{}", self_update_branch);
-    let mut child = quorum_core::git::git_command("git")
-        .args(["ls-remote", "origin", &refspec])
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| QuorumError::Io(format!("git ls-remote spawn: {error}")))?;
-    let deadline = std::time::Instant::now() + SELF_UPDATE_REMOTE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+/// Where the self-update staleness poll gets its explicit remote URL.
+enum SelfUpdateUrlSource {
+    /// Default (`self_update_source_dir` is `repo_dir`): the configured
+    /// identity (`self_repo`, else `repo`), resolved by
+    /// `gh repo view <owner/name> --json url`. `repo_dir`'s remote is never read.
+    Identity(crate::github_credentials::GhCommand),
+    /// An operator-configured `self_update_source_dir` distinct from
+    /// `repo_dir` (the supervisor's own checkout): its `remote.origin.url`.
+    Checkout(PathBuf),
+}
+
+/// Choose the URL source. Paths are compared canonically when both resolve,
+/// so a second spelling of `repo_dir` still takes the identity path.
+fn self_update_url_source(
+    repo_dir: &Path,
+    self_update_source_dir: &Path,
+    identity: &str,
+    credentials: Arc<dyn GithubCredentialSource>,
+) -> Result<SelfUpdateUrlSource> {
+    let same = match (
+        std::fs::canonicalize(repo_dir),
+        std::fs::canonicalize(self_update_source_dir),
+    ) {
+        (Ok(repo), Ok(source)) => repo == source,
+        _ => repo_dir == self_update_source_dir,
+    };
+    if !same {
+        return Ok(SelfUpdateUrlSource::Checkout(
+            self_update_source_dir.to_path_buf(),
+        ));
+    }
+    crate::github_credentials::GhCommand::new(Some(identity), credentials)
+        .map(SelfUpdateUrlSource::Identity)
+        .map_err(|error| QuorumError::Io(format!("self-update identity {identity:?}: {error}")))
+}
+
+/// Resolve the self-update URL once, when the serve loop starts. Runs outside
+/// every DB transaction. The URL is validated with the transport profile's
+/// scheme rules so an unusable URL disables the poll at startup, loudly.
+async fn resolve_self_update_url(source: SelfUpdateUrlSource) -> Result<String> {
+    let url = match source {
+        SelfUpdateUrlSource::Identity(gh) => {
+            // Building the child fetches the token, which may run a bounded
+            // `gh auth token`; keep that off the async runtime.
+            let command = tokio::task::spawn_blocking(move || {
+                gh.std_command(&["repo", "view", "--json", "url"])
+            })
+            .await
+            .map_err(|error| QuorumError::Io(format!("gh repo view join: {error}")))?
+            .map_err(|error| QuorumError::Io(format!("gh repo view: {error}")))?;
+            let output = run_publication_gh_command(
+                tokio::process::Command::from(command),
+                PUBLICATION_GH_TIMEOUT,
+                "gh repo view",
+            )
+            .await
+            .map_err(QuorumError::Io)?;
+            if !output.status.success() {
                 return Err(QuorumError::Io(format!(
-                    "git ls-remote timed out after {}s",
-                    SELF_UPDATE_REMOTE_TIMEOUT.as_secs()
+                    "gh repo view failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(error) => return Err(QuorumError::Io(format!("git ls-remote wait: {error}"))),
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .ok()
+                .and_then(|value| value.get("url")?.as_str().map(str::to_string))
+                .ok_or_else(|| QuorumError::Io("gh repo view returned no url".into()))?
         }
+        SelfUpdateUrlSource::Checkout(dir) => {
+            tokio::task::spawn_blocking(move || read_checkout_origin_url(&dir))
+                .await
+                .map_err(|error| QuorumError::Io(format!("git config join: {error}")))??
+        }
+    };
+    quorum_core::git::remote_url_scheme(&url)?;
+    Ok(url)
+}
+
+/// `remote.origin.url` of the checkout at `dir`, read under the local profile
+/// with `git config --file <dir>/.git/config` from the process empty
+/// directory. Only that one file is read: no includes, and no repository
+/// discovery from the daemon's cwd.
+fn read_checkout_origin_url(dir: &Path) -> Result<String> {
+    let empty = quorum_core::git::process_empty_dir()?;
+    let config_file = dir.join(".git").join("config");
+    let output = quorum_core::git::HardenedGit::startup(
+        "git",
+        empty.state_dir(),
+        quorum_core::git::WorkspaceMode::LinkedWorktree,
+    )?
+    .local(empty.git_dir(), quorum_core::git::ObjectFormat::Sha1)
+    .command("config")
+    .arg("--file")
+    .arg(&config_file)
+    .args(["--get", "remote.origin.url"])
+    .output_bounded(
+        None,
+        SELF_UPDATE_GIT_OUTPUT_LIMIT,
+        SELF_UPDATE_REMOTE_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(QuorumError::Io(format!(
+            "git config --file {} --get remote.origin.url failed (exit {:?}): {}",
+            config_file.display(),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| QuorumError::Io(format!("git ls-remote output: {error}")))?;
+    let url = String::from_utf8(output.stdout)
+        .map_err(|_| QuorumError::Io("remote.origin.url is not UTF-8".into()))?;
+    let url = url.trim_end_matches('\n');
+    // A checkout cloned from a local path records the bare path, which git
+    // reads as the `file` transport; name that transport explicitly. Any
+    // other form (relative paths included) is left for scheme validation.
+    Ok(if url.starts_with('/') {
+        format!("file://{url}")
+    } else {
+        url.to_string()
+    })
+}
+
+/// The transport-profile `ls-remote <url> refs/heads/<branch>` child: cwd is
+/// the process empty directory and `--git-dir` its nonexistent `.none`, so no
+/// repository (and no `remote.origin.*`) is discovered or consulted.
+fn self_update_ls_remote_command(
+    remote_url: &str,
+    self_update_branch: &str,
+) -> Result<quorum_core::git::GitCommand> {
+    let empty = quorum_core::git::process_empty_dir()?;
+    let refspec = format!("refs/heads/{self_update_branch}");
+    quorum_core::git::HardenedGit::startup(
+        "git",
+        empty.state_dir(),
+        quorum_core::git::WorkspaceMode::LinkedWorktree,
+    )?
+    .transport(
+        empty.git_dir(),
+        quorum_core::git::ObjectFormat::Sha1,
+        remote_url,
+        quorum_core::git::TransportConfig::Inherit,
+    )?
+    .command("ls-remote")
+    .data(remote_url)
+    .ref_name(&refspec)
+}
+
+/// Snapshot the sha of the self-update branch at `remote_url` via a bounded
+/// `git ls-remote`. This runs outside DB work; inability to reach the remote
+/// is an operational warning, not a daemon failure.
+fn poll_origin_self_update_sha(remote_url: &str, self_update_branch: &str) -> Result<String> {
+    let output = self_update_ls_remote_command(remote_url, self_update_branch)?.output_bounded(
+        None,
+        SELF_UPDATE_GIT_OUTPUT_LIMIT,
+        SELF_UPDATE_REMOTE_TIMEOUT,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(QuorumError::Io(format!(
@@ -14551,6 +14671,39 @@ async fn tick_loop_owning_doctor(
     let mut profile_cooldown = ProfileCooldown::new();
     let mut reviewer_slot_queue = ReviewerSlotQueue::default();
     let mut drain_state = DrainState::new();
+    // The build-staleness poll's explicit remote URL, resolved once here and
+    // owned by the loop. `None` disables the poll, loudly.
+    let self_update_url: Option<String> = if config.self_update_drain {
+        let source = self_update_url_source(
+            &config.repo_dir,
+            &config.self_update_source_dir,
+            config.self_repo.as_deref().unwrap_or(&config.repo),
+            config.merge_executor.publication_credentials(),
+        );
+        let resolved = match source {
+            Ok(source) => resolve_self_update_url(source).await,
+            Err(error) => Err(error),
+        };
+        match resolved {
+            Ok(url) => {
+                log(&format!(
+                    "self-update-drain: build staleness poll targets {url} branch={}",
+                    config.self_update_branch
+                ));
+                Some(url)
+            }
+            Err(error) => {
+                log(&format!(
+                    "WARN: self-update-drain build staleness poll disabled: cannot resolve the \
+                     self-update remote URL (source_dir={}): {error}",
+                    config.self_update_source_dir.display()
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut lifetime_roster = LifetimeRoster::new();
     let mut last_drift_check: Option<std::time::Instant> = None;
     let mut last_publication_ref_reconcile: Option<std::time::Instant> = None;
@@ -14961,16 +15114,17 @@ async fn tick_loop_owning_doctor(
 
         // Trigger B: periodically compare the executable's build SHA to origin.
         // The network operation is deliberately outside all database transactions.
-        if drain_request.is_none()
-            && config.self_update_drain
-            && !drain_state.draining
-            && drain_state.should_poll_sha(config.sha_poll_interval_secs)
-        {
+        if let Some(self_update_url) = self_update_url.as_ref().filter(|_| {
+            drain_request.is_none()
+                && config.self_update_drain
+                && !drain_state.draining
+                && drain_state.should_poll_sha(config.sha_poll_interval_secs)
+        }) {
             drain_state.last_sha_poll = Some(std::time::Instant::now());
-            let self_update_source_dir = config.self_update_source_dir.clone();
+            let self_update_url = self_update_url.clone();
             let self_update_branch = config.self_update_branch.clone();
             match tokio::task::spawn_blocking(move || {
-                poll_origin_self_update_sha(&self_update_source_dir, &self_update_branch)
+                poll_origin_self_update_sha(&self_update_url, &self_update_branch)
             })
                 .await
             {
@@ -56830,8 +56984,241 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[test]
     fn origin_poll_failure_is_nonfatal_result() {
-        let repo = tempfile::tempdir().unwrap();
-        assert!(poll_origin_self_update_sha(repo.path(), "main").is_err());
+        let root = tempfile::tempdir().unwrap();
+        let missing = super::hostile_git::file_url(&root.path().join("missing.git"));
+        assert!(poll_origin_self_update_sha(&missing, "main").is_err());
+    }
+
+    /// A repository with one commit on `main`; returns `(file URL, sha)`.
+    fn self_update_upstream(root: &Path) -> (String, String) {
+        use super::hostile_git::{file_url, git};
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "-b", "main"]);
+        git(
+            &upstream,
+            &["commit", "-q", "--allow-empty", "-m", "upstream"],
+        );
+        let sha = git(&upstream, &["rev-parse", "HEAD"]);
+        (file_url(&upstream), sha)
+    }
+
+    fn self_update_credentials() -> Arc<dyn GithubCredentialSource> {
+        Arc::new(crate::github_credentials::FakeCredentialSource::token(
+            "ghp_selfupdatesecret",
+        ))
+    }
+
+    /// E4: the ls-remote child is the transport profile with the explicit URL
+    /// as data (never `origin`), cwd the empty directory, and `--git-dir` its
+    /// nonexistent `.none`.
+    #[test]
+    fn self_update_ls_remote_uses_transport_profile_and_explicit_url() {
+        let root = tempfile::tempdir().unwrap();
+        let (url, sha) = self_update_upstream(root.path());
+        let empty = quorum_core::git::process_empty_dir().unwrap();
+        let command = self_update_ls_remote_command(&url, "main").unwrap();
+        assert_eq!(command.current_dir(), empty.path());
+        assert!(!empty.git_dir().exists());
+        let argv: Vec<String> = command
+            .argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv.first().map(String::as_str),
+            Some(format!("--git-dir={}", empty.git_dir().display()).as_str())
+        );
+        assert!(
+            argv.contains(&"protocol.allow=never".to_string()),
+            "{argv:?}"
+        );
+        assert_eq!(
+            argv[argv.len() - 4..],
+            [
+                "ls-remote",
+                "--end-of-options",
+                url.as_str(),
+                "refs/heads/main"
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "origin"), "{argv:?}");
+        assert_eq!(poll_origin_self_update_sha(&url, "main").unwrap(), sha);
+        // Option-like or malformed branch text never reaches git.
+        assert!(self_update_ls_remote_command(&url, "main..x").is_err());
+    }
+
+    /// The default identity is `self_repo` when set, otherwise `repo`; a
+    /// `self_update_source_dir` naming `repo_dir` (even by another spelling)
+    /// takes the identity path.
+    #[test]
+    fn self_update_url_source_defaults_to_configured_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let identity = |self_repo: Option<&str>, source_dir: &Path| match self_update_url_source(
+            &repo_dir,
+            source_dir,
+            self_repo.unwrap_or("owner/managed"),
+            self_update_credentials(),
+        )
+        .unwrap()
+        {
+            SelfUpdateUrlSource::Identity(gh) => gh.repo().as_str().to_string(),
+            SelfUpdateUrlSource::Checkout(dir) => panic!("checkout {}", dir.display()),
+        };
+        assert_eq!(identity(Some("owner/quorum"), &repo_dir), "owner/quorum");
+        assert_eq!(identity(None, &repo_dir), "owner/managed");
+        assert_eq!(identity(None, &repo_dir.join(".")), "owner/managed");
+        assert!(
+            self_update_url_source(&repo_dir, &repo_dir, "", self_update_credentials()).is_err()
+        );
+    }
+
+    /// An operator-configured `self_update_source_dir` distinct from
+    /// `repo_dir` supplies the URL through `git config --file`; the hostile
+    /// `repo_dir` (with its decoy `remote.origin.url`) is never read.
+    #[tokio::test]
+    async fn self_update_url_from_distinct_source_dir_ignores_repo_dir() {
+        use super::hostile_git::{git, plant_workspace, Tripwire};
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
+        let (url, sha) = self_update_upstream(root.path());
+        let supervisor = root.path().join("supervisor");
+        std::fs::create_dir_all(&supervisor).unwrap();
+        git(&supervisor, &["init", "-q", "-b", "main"]);
+        git(&supervisor, &["remote", "add", "origin", &url]);
+
+        let source = self_update_url_source(
+            &workspace.dir,
+            &supervisor,
+            "owner/name",
+            self_update_credentials(),
+        )
+        .unwrap();
+        assert!(matches!(&source, SelfUpdateUrlSource::Checkout(dir) if *dir == supervisor));
+        let resolved = resolve_self_update_url(source).await.unwrap();
+        assert_eq!(resolved, url);
+        assert_eq!(poll_origin_self_update_sha(&resolved, "main").unwrap(), sha);
+
+        // A checkout cloned from a local path records the bare path; it is
+        // named as the `file` transport.
+        let path_clone = root.path().join("path-clone");
+        std::fs::create_dir_all(&path_clone).unwrap();
+        git(&path_clone, &["init", "-q"]);
+        let upstream = root.path().join("upstream");
+        git(
+            &path_clone,
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+        );
+        assert_eq!(
+            resolve_self_update_url(SelfUpdateUrlSource::Checkout(path_clone))
+                .await
+                .unwrap(),
+            url
+        );
+
+        // A checkout without `remote.origin.url` resolves nothing.
+        let bare = root.path().join("no-origin");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "-q"]);
+        assert!(resolve_self_update_url(SelfUpdateUrlSource::Checkout(bare))
+            .await
+            .is_err());
+        tripwire.assert_empty();
+    }
+
+    const SELF_UPDATE_DECOY_ROOT: &str = "QUORUM_TEST_SELF_UPDATE_DECOY_ROOT";
+    const SELF_UPDATE_DECOY_GH: &str = "QUORUM_TEST_SELF_UPDATE_DECOY_GH";
+
+    /// E4 decoy: with hostile `remote.origin.url` decoys in both `repo_dir`
+    /// and the daemon's cwd, the default-configuration poll targets the URL
+    /// derived from the configured identity and no planted command fires.
+    #[cfg(unix)]
+    #[test]
+    fn self_update_poll_ignores_repo_dir_and_cwd_origin_decoys() {
+        use super::hostile_git::{git, plant_repo_dir, plant_workspace, Tripwire};
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        plant_workspace(&root.path().join("workspace"), &tripwire);
+        let cwd = root.path().join("daemon-cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        git(&cwd, &["init", "-q", "-b", "main"]);
+        plant_repo_dir(&cwd.join(".git"), &tripwire);
+        let (url, sha) = self_update_upstream(root.path());
+        std::fs::write(root.path().join("expected-sha"), &sha).unwrap();
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail(&format!(
+            "printf '%s\\n' '{{\"url\":\"{url}\"}}'"
+        ));
+
+        // Re-exec so the child's cwd is the planted checkout without moving
+        // this process's cwd under concurrently running tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "serve::tests::self_update_poll_decoy_child",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .current_dir(&cwd)
+            .env(SELF_UPDATE_DECOY_ROOT, root.path())
+            .env(SELF_UPDATE_DECOY_GH, recorder.script())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "decoy child failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].argv,
+            ["repo", "view", "owner/quorum", "--json", "url"]
+        );
+        tripwire.assert_empty();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "child process for self_update_poll_ignores_repo_dir_and_cwd_origin_decoys"]
+    async fn self_update_poll_decoy_child() {
+        let root = PathBuf::from(std::env::var_os(SELF_UPDATE_DECOY_ROOT).unwrap());
+        let gh_script = PathBuf::from(std::env::var_os(SELF_UPDATE_DECOY_GH).unwrap());
+        assert_eq!(
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            std::fs::canonicalize(root.join("daemon-cwd")).unwrap()
+        );
+        let repo_dir = root.join("workspace");
+        let source = self_update_url_source(
+            &repo_dir,
+            &repo_dir,
+            "owner/quorum",
+            self_update_credentials(),
+        )
+        .unwrap();
+        let SelfUpdateUrlSource::Identity(gh) = source else {
+            panic!("default configuration must resolve through the identity");
+        };
+        let url =
+            resolve_self_update_url(SelfUpdateUrlSource::Identity(gh.with_gh_script(gh_script)))
+                .await
+                .unwrap();
+        assert_eq!(url, super::hostile_git::file_url(&root.join("upstream")));
+        let expected = std::fs::read_to_string(root.join("expected-sha")).unwrap();
+        let remote_sha =
+            tokio::task::spawn_blocking(move || poll_origin_self_update_sha(&url, "main"))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(remote_sha, expected);
+        assert_eq!(
+            build_staleness_decision(&expected[..8], &remote_sha),
+            BuildStalenessDecision::Current
+        );
     }
 
     #[test]

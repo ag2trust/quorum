@@ -177,6 +177,9 @@ elif [ "$cmd" = "pr view" ]; then
   sha="$(git -C "$QUORUM_TEST_REPO" ls-remote origin "refs/heads/$branch" | awk 'NR == 1 { print $1 }')"
   test -n "$sha"
   printf '{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false,"baseRefName":"main","state":"OPEN"}\n' "$branch" "$sha"
+elif [ "$cmd" = "repo view" ]; then
+  # The self-update staleness poll's explicit URL for the configured identity.
+  printf '{"url":"file://%s"}\n' "$QUORUM_TEST_REPO"
 elif [ "${1:-} ${2:-}" = "api --paginate" ]; then
   # The daemon's pending-review probe: the publisher holds no draft.
   case "${3:-}" in
@@ -194,18 +197,32 @@ fi
         let real_git =
             String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout).unwrap();
         let git_path = gh_shim.path().join("git");
+        // The hardened transport profile clears the child environment, so the
+        // ls-remote state file is baked into the shim rather than read from it.
+        let ls_remote_state = extra_env
+            .iter()
+            .find(|(key, _)| *key == "QUORUM_TEST_LS_REMOTE_STATE")
+            .map(|(_, value)| value.display().to_string())
+            .unwrap_or_default();
         std::fs::write(
             &git_path,
             format!(
                 "#!/bin/sh\n\
+                 QUORUM_TEST_LS_REMOTE_STATE='{ls_remote_state}'\n\
                  if [ \"${{1:-}}\" = -c ] && [ \"${{2:-}}\" = core.fsmonitor=false ]; then\n\
                    shift 2\n\
                  fi\n\
-                 if [ \"${{1:-}}\" = ls-remote ] && [ \"${{2:-}}\" = origin ] && \
-                    [ \"${{3:-}}\" = refs/heads/main ] && \
-                    [ -n \"${{QUORUM_TEST_LS_REMOTE_STATE:-}}\" ]; then\n\
-                   cat \"$QUORUM_TEST_LS_REMOTE_STATE\"\n\
-                   exit 0\n\
+                 if [ -n \"$QUORUM_TEST_LS_REMOTE_STATE\" ]; then\n\
+                   ls_remote=0; get_url=0; last=\n\
+                   for arg in \"$@\"; do\n\
+                     case \"$arg\" in ls-remote) ls_remote=1 ;; --get-url) get_url=1 ;; esac\n\
+                     last=\"$arg\"\n\
+                   done\n\
+                   # The self-update poll: ls-remote <explicit url> refs/heads/main.\n\
+                   if [ $ls_remote = 1 ] && [ $get_url = 0 ] && [ \"$last\" = refs/heads/main ]; then\n\
+                     cat \"$QUORUM_TEST_LS_REMOTE_STATE\"\n\
+                     exit 0\n\
+                   fi\n\
                  fi\n\
                  exec '{}' \"$@\"\n",
                 real_git.trim()
