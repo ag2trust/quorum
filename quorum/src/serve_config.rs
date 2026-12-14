@@ -280,6 +280,22 @@ declare_serve_file_config! {
     /// merges create. Unset falls back to the host's global git identity,
     /// captured once at startup. Restart-only.
     commit_identity: Option<CommitIdentityFileConfig>,
+    /// Workspace git model: `"linked-worktree"` (default) or `"clone"`.
+    /// `"clone"` is refused unless the hidden test-only
+    /// `--incomplete-clone-mode` flag is set. Restart-only.
+    workspace_mode: Option<String>,
+    /// Clone mode: path of the daemon-private bare repository. Absolute.
+    /// Default: `<state dir>/repository.git`. Restart-only.
+    private_repo: Option<String>,
+    /// Clone mode: the only URL fetched from and pushed to. Unset derives it
+    /// once from `<repo_dir>/.git/config`. Restart-only.
+    remote_url: Option<String>,
+    /// Clone mode: git configuration visible to transport against
+    /// `remote_url`: `"inherit"` (default) or `"hermetic"`. Restart-only.
+    git_transport_config: Option<String>,
+    /// `[workspace_limits]`: clone-mode resource bounds. Parsed and carried
+    /// only; enforcement lands with the import/export slices. Restart-only.
+    workspace_limits: Option<WorkspaceLimitsFileConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +391,11 @@ const SERVE_FILE_CONFIG_KEY_REGISTRY: &[(&str, ConfigKeyDisposition)] = &[
     ("orchestrator_mcp_listen", ConfigKeyDisposition::Runtime),
     ("external_runner", ConfigKeyDisposition::RestartOnly),
     ("commit_identity", ConfigKeyDisposition::RestartOnly),
+    ("workspace_mode", ConfigKeyDisposition::RestartOnly),
+    ("private_repo", ConfigKeyDisposition::RestartOnly),
+    ("remote_url", ConfigKeyDisposition::RestartOnly),
+    ("git_transport_config", ConfigKeyDisposition::RestartOnly),
+    ("workspace_limits", ConfigKeyDisposition::RestartOnly),
     #[cfg(test)]
     ("test_only_unconsumed", ConfigKeyDisposition::Deprecated),
 ];
@@ -634,6 +655,133 @@ impl Default for GrokResolvedConfig {
 pub struct CommitIdentityFileConfig {
     pub name: String,
     pub email: String,
+}
+
+/// `[workspace_limits]` in serve config. Unknown keys are refused.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceLimitsFileConfig {
+    pub max_objects: Option<u64>,
+    pub max_inflated_bytes: Option<u64>,
+    pub max_export_bytes: Option<u64>,
+    /// fsck message IDs ignored on transport fetches from `remote_url` only.
+    pub git_fsck_ignore: Option<Vec<String>>,
+}
+
+/// Default `[workspace_limits].max_objects` (technical spec, "Configuration surface").
+pub const DEFAULT_WORKSPACE_MAX_OBJECTS: u64 = 100_000;
+/// Default `[workspace_limits].max_inflated_bytes`: 1 GiB.
+pub const DEFAULT_WORKSPACE_MAX_INFLATED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default `[workspace_limits].max_export_bytes`: 256 MiB.
+pub const DEFAULT_WORKSPACE_MAX_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Resolved `[workspace_limits]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceLimits {
+    pub max_objects: u64,
+    pub max_inflated_bytes: u64,
+    pub max_export_bytes: u64,
+    pub git_fsck_ignore: Vec<String>,
+}
+
+/// Resolved workspace settings. `remote_url` is validated when set; the
+/// clone-mode startup derives it when unset. `private_repo` is `None` when
+/// unset; the caller defaults it to `<state dir>/repository.git`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSettings {
+    pub mode: quorum_core::git::WorkspaceMode,
+    pub private_repo: Option<std::path::PathBuf>,
+    pub remote_url: Option<quorum_core::private_repo::RemoteUrl>,
+    pub transport_config: quorum_core::git::TransportConfig,
+    pub limits: WorkspaceLimits,
+}
+
+/// Default private repository directory name inside the state directory.
+pub const PRIVATE_REPO_DIR_NAME: &str = "repository.git";
+
+/// Resolve and validate the workspace keys. Every refusal is a usage error
+/// (exit 2). A config with none of the keys resolves to linked-worktree mode
+/// with default limits.
+pub fn resolve_workspace(cfg: &ServeFileConfig) -> Result<WorkspaceSettings> {
+    use quorum_core::git::{TransportConfig, WorkspaceMode};
+    let mode = match cfg.workspace_mode.as_deref() {
+        None | Some("linked-worktree") => WorkspaceMode::LinkedWorktree,
+        Some("clone") => WorkspaceMode::Clone,
+        Some(other) => {
+            return Err(QuorumError::Usage(format!(
+                "workspace_mode must be \"linked-worktree\" or \"clone\", got \"{other}\""
+            )))
+        }
+    };
+    let transport_config = match cfg.git_transport_config.as_deref() {
+        None | Some("inherit") => TransportConfig::Inherit,
+        Some("hermetic") => TransportConfig::Hermetic,
+        Some(other) => {
+            return Err(QuorumError::Usage(format!(
+                "git_transport_config must be \"inherit\" or \"hermetic\", got \"{other}\""
+            )))
+        }
+    };
+    let private_repo = match cfg.private_repo.as_deref() {
+        None => None,
+        Some(value) => {
+            let path = std::path::PathBuf::from(value);
+            if !path.is_absolute() {
+                return Err(QuorumError::Usage(format!(
+                    "private_repo must be an absolute path, got \"{value}\""
+                )));
+            }
+            Some(path)
+        }
+    };
+    let remote_url = cfg
+        .remote_url
+        .as_deref()
+        .map(quorum_core::private_repo::validate_remote_url)
+        .transpose()?;
+    let file = cfg.workspace_limits.clone().unwrap_or_default();
+    let positive = |key: &str, value: Option<u64>, default: u64| -> Result<u64> {
+        match value {
+            Some(0) => Err(QuorumError::Usage(format!(
+                "workspace_limits.{key} must be greater than 0"
+            ))),
+            Some(value) => Ok(value),
+            None => Ok(default),
+        }
+    };
+    let git_fsck_ignore = file.git_fsck_ignore.unwrap_or_default();
+    for id in &git_fsck_ignore {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(QuorumError::Usage(format!(
+                "workspace_limits.git_fsck_ignore entry \"{id}\" is not an fsck message ID \
+                 (ASCII letters and digits only)"
+            )));
+        }
+    }
+    Ok(WorkspaceSettings {
+        mode,
+        private_repo,
+        remote_url,
+        transport_config,
+        limits: WorkspaceLimits {
+            max_objects: positive(
+                "max_objects",
+                file.max_objects,
+                DEFAULT_WORKSPACE_MAX_OBJECTS,
+            )?,
+            max_inflated_bytes: positive(
+                "max_inflated_bytes",
+                file.max_inflated_bytes,
+                DEFAULT_WORKSPACE_MAX_INFLATED_BYTES,
+            )?,
+            max_export_bytes: positive(
+                "max_export_bytes",
+                file.max_export_bytes,
+                DEFAULT_WORKSPACE_MAX_EXPORT_BYTES,
+            )?,
+            git_fsck_ignore,
+        },
+    })
 }
 
 /// Where the resolved daemon commit identity came from.
@@ -944,6 +1092,7 @@ pub fn load(path: &Path, explicit: bool) -> Result<ServeFileConfig> {
                     CommitIdentitySource::File,
                 )?;
             }
+            resolve_workspace(&cfg)?;
             warn_for_deprecated_keys(&s)?;
             Ok(cfg)
         }
@@ -1103,6 +1252,11 @@ fn restart_only_key_changed(
     match key {
         "session_base" => running.session_base != candidate.session_base,
         "commit_identity" => running.commit_identity != candidate.commit_identity,
+        "workspace_mode" => running.workspace_mode != candidate.workspace_mode,
+        "private_repo" => running.private_repo != candidate.private_repo,
+        "remote_url" => running.remote_url != candidate.remote_url,
+        "git_transport_config" => running.git_transport_config != candidate.git_transport_config,
+        "workspace_limits" => running.workspace_limits != candidate.workspace_limits,
         "external_runner" => {
             let filled =
                 |cfg: &ServeFileConfig| cfg.external_runner.as_ref().map(|f| f.with_defaults());
@@ -2748,6 +2902,76 @@ primary = 100
         let err = reload(&mut running, &path).unwrap_err();
         assert!(err.to_string().contains("commit_identity"), "{err}");
         assert_eq!(running.commit_identity.unwrap().name, "a");
+    }
+
+    #[test]
+    fn workspace_keys_default_to_linked_worktree_and_parse_every_key() {
+        let defaults = resolve_workspace(&ServeFileConfig::default()).unwrap();
+        assert_eq!(
+            defaults.mode,
+            quorum_core::git::WorkspaceMode::LinkedWorktree
+        );
+        assert_eq!(defaults.private_repo, None);
+        assert_eq!(defaults.remote_url, None);
+        assert_eq!(
+            defaults.transport_config,
+            quorum_core::git::TransportConfig::Inherit
+        );
+        assert_eq!(
+            defaults.limits,
+            WorkspaceLimits {
+                max_objects: DEFAULT_WORKSPACE_MAX_OBJECTS,
+                max_inflated_bytes: DEFAULT_WORKSPACE_MAX_INFLATED_BYTES,
+                max_export_bytes: DEFAULT_WORKSPACE_MAX_EXPORT_BYTES,
+                git_fsck_ignore: Vec::new(),
+            }
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        let write = |mode: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "workspace_mode = \"{mode}\"\nprivate_repo = \"/srv/p.git\"\n\
+                     remote_url = \"git@example.test:o/r.git\"\n\
+                     git_transport_config = \"hermetic\"\n{VALID_ROUTING}\n\
+                     [workspace_limits]\nmax_objects = 1\nmax_inflated_bytes = 2\n\
+                     max_export_bytes = 3\ngit_fsck_ignore = [\"missingEmail\"]\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("clone");
+        let mut running = load(&path, true).unwrap();
+        let settings = resolve_workspace(&running).unwrap();
+        assert_eq!(settings.mode, quorum_core::git::WorkspaceMode::Clone);
+        assert_eq!(
+            settings.private_repo.as_deref(),
+            Some(std::path::Path::new("/srv/p.git"))
+        );
+        assert_eq!(
+            settings.remote_url.unwrap().as_str(),
+            "git@example.test:o/r.git"
+        );
+        assert_eq!(
+            settings.transport_config,
+            quorum_core::git::TransportConfig::Hermetic
+        );
+        assert_eq!(
+            settings.limits,
+            WorkspaceLimits {
+                max_objects: 1,
+                max_inflated_bytes: 2,
+                max_export_bytes: 3,
+                git_fsck_ignore: vec!["missingEmail".into()],
+            }
+        );
+
+        write("linked-worktree");
+        let err = reload(&mut running, &path).unwrap_err();
+        assert!(err.to_string().contains("workspace_mode"), "{err}");
+        assert_eq!(running.workspace_mode.as_deref(), Some("clone"));
     }
 
     fn no_host() -> Result<(Option<String>, Option<String>)> {

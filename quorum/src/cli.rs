@@ -539,6 +539,11 @@ pub enum Command {
         /// PR number. stdout: "conflicting" => PR has conflicts; anything else => mergeable.
         #[arg(long, hide = true)]
         merge_mergeability_cmd: Option<String>,
+        /// Test-only gate for the incomplete clone workspace mode. Without it,
+        /// `workspace_mode = "clone"` is refused (exit 2). Removed once clone
+        /// mode is complete.
+        #[arg(long, hide = true)]
+        incomplete_clone_mode: bool,
         /// Seconds to wait for required status checks before merging (default: 900).
         #[arg(long)]
         merge_checks_timeout_secs: Option<u64>,
