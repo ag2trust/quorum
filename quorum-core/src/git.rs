@@ -1539,6 +1539,10 @@ mod tests {
             "quorum/src/github_credentials.rs",
             ".current_dir(empty.path())",
         ),
+        (
+            "quorum/src/github_credentials_command.rs",
+            ".current_dir(empty.path())",
+        ),
     ];
 
     /// Reports every `-C` argument or `current_dir` call in the production
