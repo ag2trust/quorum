@@ -14677,6 +14677,9 @@ async fn tick_loop_owning_doctor(
     // The build-staleness poll's explicit remote URL, resolved once here and
     // owned by the loop. `None` disables the poll, loudly.
     let self_update_url: Option<String> = if config.self_update_drain {
+        // The `gh repo view` token comes from the daemon's selected publication
+        // source (`GithubOperation::Api`): the configured credential command
+        // when set, else the local default. No other source is consulted.
         let source = self_update_url_source(
             &config.repo_dir,
             &config.self_update_source_dir,
@@ -57130,6 +57133,81 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             .await
             .is_err());
         tripwire.assert_empty();
+    }
+
+    /// With a credential command selected, the startup `gh repo view` lookup
+    /// takes its token from the command (argv plus exactly `pr`); a failing
+    /// command fails the lookup before any `gh` child is spawned, and the
+    /// error never carries the command's stdout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_update_url_lookup_takes_token_from_credential_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let issuer = |name: &str, body: &str| -> Arc<dyn GithubCredentialSource> {
+            let path = root.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Arc::new(
+                crate::github_credentials_command::CommandCredentialSource::new(
+                    // Through `sh`: no ETXTBSY from a concurrent fork.
+                    vec![
+                        "/bin/sh".into(),
+                        path.to_str().unwrap().to_string(),
+                        "--flag".into(),
+                    ],
+                    Duration::from_secs(5),
+                ),
+            )
+        };
+        let log = root.path().join("issuer-calls");
+        let ok = issuer(
+            "issuer-ok",
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\necho cmd-lookup-secret",
+                log.display()
+            ),
+        );
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail(
+            "printf '%s\\n' '{\"url\":\"https://github.com/owner/quorum.git\"}'",
+        );
+        let SelfUpdateUrlSource::Identity(gh) =
+            self_update_url_source(&repo_dir, &repo_dir, "owner/quorum", ok).unwrap()
+        else {
+            panic!("default configuration must resolve through the identity");
+        };
+        let url = resolve_self_update_url(SelfUpdateUrlSource::Identity(recorder.install(gh)))
+            .await
+            .unwrap();
+        assert_eq!(url, "https://github.com/owner/quorum.git");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "--flag pr\n");
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].env("GH_TOKEN"), Some("cmd-lookup-secret"));
+        assert!(!calls[0]
+            .argv
+            .iter()
+            .any(|arg| arg.contains("cmd-lookup-secret")));
+
+        let failing = issuer(
+            "issuer-fail",
+            "echo cmd-failing-secret\necho issuer refused >&2\nexit 1",
+        );
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::new();
+        let SelfUpdateUrlSource::Identity(gh) =
+            self_update_url_source(&repo_dir, &repo_dir, "owner/quorum", failing).unwrap()
+        else {
+            panic!("default configuration must resolve through the identity");
+        };
+        let error = resolve_self_update_url(SelfUpdateUrlSource::Identity(recorder.install(gh)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("issuer refused"), "{error}");
+        assert!(!error.contains("cmd-failing-secret"), "{error}");
+        assert!(recorder.calls().is_empty(), "no gh child may be spawned");
     }
 
     const SELF_UPDATE_DECOY_ROOT: &str = "QUORUM_TEST_SELF_UPDATE_DECOY_ROOT";
