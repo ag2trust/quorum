@@ -23,12 +23,16 @@
 #      assignment, token-shaped value, or Quorum database path. Every managed
 #      role reads only this file (or an operator-owned equivalent outside the
 #      image); it must never carry GitHub or daemon-home authority.
+#   7. The shipped git is at or above GIT_FLOOR (the HardenedGit floor in
+#      quorum-core/src/git.rs); an unparseable `git --version` also fails.
 #
 # Diagnostics name the offending class and location, never a matched value.
 # Exit codes: 0 verified · 1 forbidden/missing content · 2 usage.
 set -eu
 
 CONTEXT_LIMIT_KIB=32768
+GIT_FLOOR_MAJOR=2
+GIT_FLOOR_MINOR=43
 
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || {
   printf 'usage: %s IMAGE [CONTEXT_DIR]\n' "$0" >&2
@@ -170,9 +174,28 @@ else
   fi
 fi
 
+# 7. Git floor.
+if ! git_output="$(docker run --rm --platform linux/amd64 --network none \
+  --entrypoint git "$image" --version 2>"$work/git.err")"; then
+  fail "git --version could not run: $(head -c 400 "$work/git.err")"
+else
+  git_version="$(printf '%s\n' "$git_output" \
+    | sed -n 's/^git version \([0-9][0-9]*\.[0-9][0-9]*\)\([.][0-9][0-9]*\)*\([^0-9].*\)\{0,1\}$/\1/p' \
+    | head -n 1)"
+  git_major="${git_version%%.*}"
+  git_minor="${git_version#*.}"
+  if [ -z "$git_version" ]; then
+    fail "unparseable git --version output: $(printf '%s' "$git_output" | head -c 80)"
+  elif [ "$git_major" -lt "$GIT_FLOOR_MAJOR" ] || {
+    [ "$git_major" -eq "$GIT_FLOOR_MAJOR" ] && [ "$git_minor" -lt "$GIT_FLOOR_MINOR" ]
+  }; then
+    fail "git $git_version is below the $GIT_FLOOR_MAJOR.$GIT_FLOOR_MINOR floor"
+  fi
+fi
+
 if [ "$failures" -ne 0 ]; then
   printf 'content-verify: %s failure(s) for %s\n' "$failures" "$image" >&2
   exit 1
 fi
-printf 'content-verify: labels, licenses, forbidden data and build context (%s KiB) verified\n' \
-  "$size_kib"
+printf 'content-verify: labels, licenses, forbidden data, build context (%s KiB) and git %s >= %s.%s verified\n' \
+  "$size_kib" "$git_version" "$GIT_FLOOR_MAJOR" "$GIT_FLOOR_MINOR"

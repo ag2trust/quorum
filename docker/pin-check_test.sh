@@ -44,15 +44,15 @@ mutate() {
 
 expect 0 '' 'current Dockerfile is pinned' -- --dockerfile "$base"
 
-mutate from-tag 's|^FROM debian:bookworm-slim@sha256:[0-9a-f]*|FROM debian:bookworm-slim|'
-expect 1 'FROM is not pinned by @sha256 digest: debian:bookworm-slim' \
+mutate from-tag 's|^FROM debian:trixie-slim@sha256:[0-9a-f]*|FROM debian:trixie-slim|'
+expect 1 'FROM is not pinned by @sha256 digest: debian:trixie-slim' \
   'FROM without digest' -- --dockerfile "$tmp/from-tag"
 
 mutate from-short 's|^\(FROM rust:[^@]*@sha256:\)[0-9a-f]*|\1abc123|'
 expect 1 'FROM is not pinned by @sha256 digest: rust:' \
   'FROM with truncated digest' -- --dockerfile "$tmp/from-short"
 
-mutate from-var 's|^FROM debian:bookworm-slim@sha256:[0-9a-f]*$|ARG BASE=debian\nFROM ${BASE}|'
+mutate from-var 's|^FROM debian:trixie-slim@sha256:[0-9a-f]*$|ARG BASE=debian\nFROM ${BASE}|'
 expect 1 'FROM uses a variable image reference' \
   'FROM via build arg' -- --dockerfile "$tmp/from-var"
 
@@ -104,7 +104,7 @@ mutate apt-noarg 's|^ARG GH_VERSION=.*|ARG GH_VERSION|'
 expect 1 'apt package gh pin ${GH_VERSION} has no nonempty ARG default' \
   'apt pin without ARG default' -- --dockerfile "$tmp/apt-noarg"
 
-mutate apt-ca 's|ca-certificates=20230311+deb12u1 curl|ca-certificates curl|'
+mutate apt-ca 's|ca-certificates=20250419+deb13u1 curl|ca-certificates curl|'
 expect 1 'apt package ca-certificates is not version-pinned' \
   'unpinned ca-certificates' -- --dockerfile "$tmp/apt-ca"
 
