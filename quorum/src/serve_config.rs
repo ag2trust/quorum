@@ -207,6 +207,13 @@ declare_serve_file_config! {
     #[cfg(test)]
     collector_effort: Option<String>,
     merge_token_file: Option<String>,
+    /// Argv of an external command the daemon runs to obtain a GitHub token,
+    /// in place of `merge_token_file`. Mutually exclusive with it: the
+    /// command serves publication and merge alike (one-identity mode).
+    github_credential_command: Option<Vec<String>>,
+    /// Timeout for `github_credential_command`. Unset defaults to 20;
+    /// meaningless without a command, but still bounds-checked.
+    github_credential_timeout_secs: Option<u64>,
     no_bare_agent: Option<bool>,
     max_turn_tokens: Option<i64>,
     max_task_tokens: Option<i64>,
@@ -342,6 +349,11 @@ const SERVE_FILE_CONFIG_KEY_REGISTRY: &[(&str, ConfigKeyDisposition)] = &[
     #[cfg(test)]
     ("collector_effort", ConfigKeyDisposition::Runtime),
     ("merge_token_file", ConfigKeyDisposition::Runtime),
+    ("github_credential_command", ConfigKeyDisposition::Runtime),
+    (
+        "github_credential_timeout_secs",
+        ConfigKeyDisposition::Runtime,
+    ),
     ("no_bare_agent", ConfigKeyDisposition::Runtime),
     ("max_turn_tokens", ConfigKeyDisposition::Runtime),
     ("max_task_tokens", ConfigKeyDisposition::Runtime),
@@ -1069,6 +1081,70 @@ pub fn resolve_grok_adapter(file: Option<&GrokFileConfig>) -> Result<GrokResolve
     Ok(resolved)
 }
 
+/// Default `github_credential_timeout_secs` when unset.
+pub const DEFAULT_GITHUB_CREDENTIAL_TIMEOUT_SECS: u64 = 20;
+/// Inclusive bounds accepted for `github_credential_timeout_secs`.
+const GITHUB_CREDENTIAL_TIMEOUT_SECS_RANGE: std::ops::RangeInclusive<u64> = 1..=60;
+
+/// Validated `github_credential_command` argv and timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubCredentialCommandConfig {
+    pub argv: Vec<String>,
+    pub timeout: std::time::Duration,
+}
+
+/// Resolve and validate `github_credential_command` /
+/// `github_credential_timeout_secs`. `merge_token_file` is the value
+/// resolved from CLI flag or config file, by whichever caller already
+/// combined the two; this function only checks it against
+/// `github_credential_command`, since the command and the token file are two
+/// ways to configure the same one-identity GitHub credential and cannot both
+/// be set. `github_credential_timeout_secs` is bounds-checked whenever it is
+/// present, even without a command, so a typo is caught at config load
+/// instead of silently doing nothing. Returns `None` when no command is
+/// configured; every refusal is a usage error (exit 2).
+pub fn resolve_github_credential_command(
+    cfg: &ServeFileConfig,
+    merge_token_file: Option<&str>,
+) -> Result<Option<GithubCredentialCommandConfig>> {
+    let timeout_secs = match cfg.github_credential_timeout_secs {
+        Some(secs) => {
+            if !GITHUB_CREDENTIAL_TIMEOUT_SECS_RANGE.contains(&secs) {
+                return Err(QuorumError::Usage(format!(
+                    "github_credential_timeout_secs must be between 1 and 60, got {secs}"
+                )));
+            }
+            secs
+        }
+        None => DEFAULT_GITHUB_CREDENTIAL_TIMEOUT_SECS,
+    };
+    let Some(argv) = cfg.github_credential_command.as_ref() else {
+        return Ok(None);
+    };
+    if argv.is_empty() {
+        return Err(QuorumError::Usage(
+            "github_credential_command must not be empty".into(),
+        ));
+    }
+    if !Path::new(&argv[0]).is_absolute() {
+        return Err(QuorumError::Usage(format!(
+            "github_credential_command[0] must be an absolute path, got \"{}\"",
+            argv[0]
+        )));
+    }
+    if merge_token_file.is_some() {
+        return Err(QuorumError::Usage(
+            "github_credential_command cannot be combined with merge_token_file: one \
+             identity serves publication and merge alike"
+                .into(),
+        ));
+    }
+    Ok(Some(GithubCredentialCommandConfig {
+        argv: argv.clone(),
+        timeout: std::time::Duration::from_secs(timeout_secs),
+    }))
+}
+
 /// Load serve config from `path`. Malformed / unknown keys → exit 2.
 /// When `explicit` is true (user passed --config), missing file → exit 2.
 /// When false (auto-discovered default path), missing file → built-in defaults.
@@ -1085,6 +1161,7 @@ pub fn load(path: &Path, explicit: bool) -> Result<ServeFileConfig> {
             validate_sync_pairs(&cfg.sync_pairs)?;
             resolve_resource_monitor_config(&cfg)?;
             resolve_external_runner(&cfg)?;
+            resolve_github_credential_command(&cfg, cfg.merge_token_file.as_deref())?;
             if let Some(identity) = &cfg.commit_identity {
                 validate_commit_identity(
                     &identity.name,
@@ -4680,6 +4757,178 @@ worktree_base = "/tmp/wt"
         .unwrap_err();
         assert!(err.to_string().contains("restart-only"), "{err}");
         assert!(running.external_runner.is_none());
+    }
+
+    #[test]
+    fn github_credential_command_absent_parses_exactly_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = load(&write_serve_config(dir.path(), ""), true).unwrap();
+        assert!(cfg.github_credential_command.is_none());
+        assert!(cfg.github_credential_timeout_secs.is_none());
+        assert!(resolve_github_credential_command(&cfg, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn github_credential_command_parses_with_default_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = load(
+            &write_serve_config(
+                dir.path(),
+                "github_credential_command = [\"/usr/local/bin/gh-cred\", \"--format=json\"]\n",
+            ),
+            true,
+        )
+        .unwrap();
+        let resolved = resolve_github_credential_command(&cfg, None)
+            .unwrap()
+            .expect("command configured");
+        assert_eq!(
+            resolved.argv,
+            vec![
+                "/usr/local/bin/gh-cred".to_string(),
+                "--format=json".to_string()
+            ]
+        );
+        assert_eq!(
+            resolved.timeout,
+            std::time::Duration::from_secs(DEFAULT_GITHUB_CREDENTIAL_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn github_credential_timeout_secs_accepts_its_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        for secs in [1u64, 60] {
+            let cfg = load(
+                &write_serve_config(
+                    dir.path(),
+                    &format!(
+                        "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n\
+                         github_credential_timeout_secs = {secs}\n"
+                    ),
+                ),
+                true,
+            )
+            .unwrap();
+            let resolved = resolve_github_credential_command(&cfg, None)
+                .unwrap()
+                .expect("command configured");
+            assert_eq!(resolved.timeout, std::time::Duration::from_secs(secs));
+        }
+    }
+
+    #[test]
+    fn github_credential_timeout_secs_outside_bounds_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for secs in [0u64, 61] {
+            let err = load(
+                &write_serve_config(
+                    dir.path(),
+                    &format!(
+                        "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n\
+                         github_credential_timeout_secs = {secs}\n"
+                    ),
+                ),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{secs}: {err}");
+            assert!(
+                err.to_string().contains("github_credential_timeout_secs"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_credential_timeout_secs_without_a_command_is_still_bounds_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        // Documented behavior: the key is dead config without a command, but
+        // an out-of-range value is still refused at load, exactly like a
+        // misconfigured command would be.
+        let err = load(
+            &write_serve_config(dir.path(), "github_credential_timeout_secs = 0\n"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_timeout_secs"),
+            "{err}"
+        );
+
+        let cfg = load(
+            &write_serve_config(dir.path(), "github_credential_timeout_secs = 30\n"),
+            true,
+        )
+        .unwrap();
+        assert!(resolve_github_credential_command(&cfg, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn github_credential_command_empty_array_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load(
+            &write_serve_config(dir.path(), "github_credential_command = []\n"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_command"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn github_credential_command_relative_argv0_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load(
+            &write_serve_config(dir.path(), "github_credential_command = [\"gh-cred\"]\n"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_command"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn github_credential_command_with_merge_token_file_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // The combination is refused at load when merge_token_file comes
+        // from the config file.
+        let err = load(
+            &write_serve_config(
+                dir.path(),
+                "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n\
+                 merge_token_file = \"/srv/token\"\n",
+            ),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("merge_token_file"), "{err}");
+
+        // The resolver also refuses the combination when merge_token_file is
+        // resolved from the CLI flag instead of the config file.
+        let cfg = load(
+            &write_serve_config(
+                dir.path(),
+                "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n",
+            ),
+            true,
+        )
+        .unwrap();
+        let err = resolve_github_credential_command(&cfg, Some("/cli/token")).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("merge_token_file"), "{err}");
     }
 
     /// The external declaration fixture without the lines starting with any
