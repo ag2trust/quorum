@@ -477,7 +477,7 @@ mod tests {
             "sleep 300 &\necho $! > \"$call/child.tmp\"; mv \"$call/child.tmp\" \"$call/child\"\n\
              echo $$ > \"$call/leader\"\nexec sleep 300",
         );
-        let timeout = Duration::from_secs(2);
+        let timeout = Duration::from_secs(1);
         let started = Instant::now();
         let reason = reason(issuer.source_with(&[], timeout).token(GithubOperation::Api));
         assert!(
