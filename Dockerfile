@@ -28,25 +28,37 @@ RUN curl --fail --location --show-error \
       --output /opt/codex/NOTICE \
     && rm /tmp/codex.tar.gz
 
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS gh-fetcher
+# `gh api --allow-escape-sequences` (job-log fetch, quorum/src/serve/merge.rs
+# and repository_service.rs) needs gh >= 2.97.0. Debian trixie/sid packages
+# `gh` only up to 2.46.0, so `gh` ships from the upstream release .deb,
+# sha256-verified below, instead of apt.
+ARG GH_VERSION=2.107.0
+ARG GH_SHA256=eef63efde703127117947baa68b4b21d29b3959a839a5ff131bcbad5e1967ba2
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates=20250419+deb13u1 curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl --fail --location --show-error \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb" \
+      --output /tmp/gh.deb \
+    && printf '%s  %s\n' "${GH_SHA256}" /tmp/gh.deb | sha256sum --check --strict \
+    && dpkg-deb --extract /tmp/gh.deb /opt/gh \
+    && rm /tmp/gh.deb
+
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG GIT_VERSION=1:2.47.3-0+deb13u1
-# `gh api --allow-escape-sequences` (job-log fetch, quorum/src/serve/merge.rs
-# and repository_service.rs) needs gh >= 2.97.0. Debian trixie/sid package
-# `gh` only up to 2.46.0-{3,4}, so this apt-pinned build cannot reach that
-# version; raise this pin once a newer `gh` is packaged or sourced another way.
-ARG GH_VERSION=2.46.0-3
 ARG TINI_VERSION=0.19.0-3+b8
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
       ca-certificates=20250419+deb13u1 \
       git="${GIT_VERSION}" \
-      gh="${GH_VERSION}" \
       openssh-client \
       tini="${TINI_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=quorum-builder /src/target/release/quorum /usr/local/bin/quorum
 COPY --from=codex-fetcher /opt/codex /opt/codex
+COPY --from=gh-fetcher /opt/gh/usr/bin/gh /usr/bin/gh
 COPY LICENSE /usr/share/doc/quorum/LICENSE
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/health.sh /usr/local/bin/quorum-health
