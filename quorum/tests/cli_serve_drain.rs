@@ -1918,7 +1918,11 @@ fn credential_command_config_conflicts_exit_2() {
     let token_arg = token_file.to_string_lossy().to_string();
 
     for (merge_cmd, extra, needle) in [
-        ("", vec!["--merge-token-file", token_arg.as_str()], "merge_token_file"),
+        (
+            "",
+            vec!["--merge-token-file", token_arg.as_str()],
+            "merge_token_file",
+        ),
         ("true", vec![], "--merge-cmd"),
     ] {
         let mut handle = ServeHandle::start(

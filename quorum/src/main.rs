@@ -2704,12 +2704,11 @@ fn serve_github_credentials(
 ) -> (SharedGithubCredentials, SharedGithubCredentials) {
     match command {
         Some(command) => {
-            let source: SharedGithubCredentials = std::sync::Arc::new(
-                github_credentials_command::CommandCredentialSource::new(
+            let source: SharedGithubCredentials =
+                std::sync::Arc::new(github_credentials_command::CommandCredentialSource::new(
                     command.argv,
                     command.timeout,
-                ),
-            );
+                ));
             (std::sync::Arc::clone(&source), source)
         }
         None => (
