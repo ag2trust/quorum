@@ -13,6 +13,7 @@ mod config;
 mod coordinator;
 mod external_runner_spec;
 mod github_credentials;
+mod github_credentials_command;
 mod graph_blocker;
 mod input;
 mod orchestrator_mcp;

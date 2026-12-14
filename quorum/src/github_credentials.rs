@@ -75,6 +75,11 @@ pub enum GithubCredentialError {
     LookupFailed { reason: String },
     /// `gh auth token` did not finish within its bound and was killed.
     LookupTimedOut { timeout: Duration },
+    /// The operator-configured credential command could not run, failed,
+    /// timed out, or printed no well-formed token. `reason` quotes at most a
+    /// bounded stderr excerpt, never stdout.
+    #[allow(dead_code)] // the command source is not yet wired into serve
+    CommandFailed { reason: String },
 }
 
 impl fmt::Display for GithubCredentialError {
@@ -95,6 +100,9 @@ impl fmt::Display for GithubCredentialError {
                 f,
                 "GitHub token lookup (gh auth token) timed out after {timeout:?}"
             ),
+            Self::CommandFailed { reason } => {
+                write!(f, "GitHub credential command failed: {reason}")
+            }
         }
     }
 }
