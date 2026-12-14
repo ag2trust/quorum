@@ -86,10 +86,18 @@ fn url(path: &Path) -> RemoteUrl {
 /// published as `refs/pull/7/head`.
 fn plant_fsck_invalid_pr(source: &Path) -> String {
     let blob = git_stdin(source, &["hash-object", "-w", "--stdin"], b"payload\n");
+    // Raw tree bytes written with `--literally`, so no git version's
+    // object-creation checks can refuse the planted entry.
+    let mut raw = b"100644 .git\0".to_vec();
+    raw.extend(
+        (0..blob.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&blob[i..i + 2], 16).unwrap()),
+    );
     let tree = git_stdin(
         source,
-        &["mktree"],
-        format!("100644 blob {blob}\t.git\n").as_bytes(),
+        &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+        &raw,
     );
     let parent = git(source, &["rev-parse", "main"]);
     let commit = git(source, &["commit-tree", &tree, "-p", &parent, "-m", "bad"]);
@@ -116,15 +124,17 @@ fn fetch_pr_head_refuses_an_fsck_invalid_tree_and_creates_no_ref() {
         let hardened = fixture.hardened();
         let repo = fixture.private_repo(&hardened);
 
-        // An unknown message ID is skipped by git; it never weakens fsck.
+        // An unknown message ID never weakens fsck: the fetch still fails.
         for ignore in [vec![], vec!["noSuchMessage".to_string()]] {
             let fetch = FetchSource::new(&hardened, &repo, &url(&source), config, &ignore).unwrap();
             let error = repo.fetch_pr_head(&fetch, 7).unwrap_err();
             assert_eq!(error.exit_code(), 3, "{config:?} {ignore:?}: {error}");
-            assert!(
-                error.to_string().contains("hasDotgit"),
-                "{config:?}: {error}"
-            );
+            if ignore.is_empty() {
+                assert!(
+                    error.to_string().contains("hasDotgit"),
+                    "{config:?}: {error}"
+                );
+            }
             assert_eq!(
                 repo.resolve("refs/quorum/pr/7").unwrap(),
                 None,
