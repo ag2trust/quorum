@@ -30,6 +30,10 @@ RUN curl --fail --location --show-error \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG GIT_VERSION=1:2.47.3-0+deb13u1
+# `gh api --allow-escape-sequences` (job-log fetch, quorum/src/serve/merge.rs
+# and repository_service.rs) needs gh >= 2.97.0. Debian trixie/sid package
+# `gh` only up to 2.46.0-{3,4}, so this apt-pinned build cannot reach that
+# version; raise this pin once a newer `gh` is packaged or sourced another way.
 ARG GH_VERSION=2.46.0-3
 ARG TINI_VERSION=0.19.0-3+b8
 RUN apt-get update \
