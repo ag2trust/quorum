@@ -5,13 +5,15 @@
 //! `docs/2026-11-12-sandboxed-workspace-implementation-plan.md`. This module
 //! carries `remote_url` validation and derivation ([`url`]), and
 //! [`PrivateRepo`]: create, startup verification ([`verify`]), `resolve`, and
-//! `is_ancestor`. Fetch operations land in a later slice.
+//! `is_ancestor`, and the hardened transport fetches ([`fetch`]).
 //!
-//! Every git process on the private repository runs through the hardened
-//! [`LocalGit`] profile (cleared environment, `--git-dir` only, no repository
-//! or global configuration beyond the repository itself, the empty hooks
-//! directory) and under the repository's manager mutex.
+//! Every local git process on the private repository runs through the
+//! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
+//! repository or global configuration beyond the repository itself, the
+//! empty hooks directory); fetches run through the transport profile. Every
+//! command runs under the repository's manager mutex.
 
+pub mod fetch;
 pub mod url;
 pub mod verify;
 
@@ -25,6 +27,7 @@ use std::time::Duration;
 use crate::error::{QuorumError, Result};
 use crate::git::{validate_sha, GitCommand, HardenedGit, LocalGit, ObjectFormat};
 
+pub use fetch::FetchSource;
 pub use url::{derive_remote_url, validate_remote_url, RemoteScheme, RemoteUrl};
 pub use verify::VerifyPaths;
 
@@ -159,14 +162,21 @@ impl PrivateRepo {
     pub fn resolve(&self, rev: &str) -> Result<Option<String>> {
         check_rev(rev)?;
         let guard = self.guard();
+        let oid = self.resolve_locked(&guard, &format!("{rev}^{{object}}"))?;
+        drop(guard);
+        Ok(oid)
+    }
+
+    /// `rev-parse --verify --quiet <rev>` under a held manager mutex: the
+    /// object id, or `None` if `rev` names no object.
+    fn resolve_locked(&self, guard: &MutexGuard<'_, ()>, rev: &str) -> Result<Option<String>> {
         let output = self.run(
-            &guard,
+            guard,
             self.git
                 .command("rev-parse")
                 .args(["--verify", "--quiet"])
-                .data(format!("{rev}^{{object}}")),
+                .data(rev),
         )?;
-        drop(guard);
         match output.status.code() {
             Some(0) => {}
             Some(1) => return Ok(None),

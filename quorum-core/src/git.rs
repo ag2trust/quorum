@@ -196,6 +196,23 @@ pub fn validate_ref_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate one `git_fsck_ignore` entry: an fsck message ID such as
+/// `missingEmail` (ASCII letters and digits, at most 64 bytes). `skipList`
+/// names a file, not a message, and is refused. Git skips an unknown ID with
+/// a warning, so a typo never disables a check.
+pub fn validate_fsck_msg_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        || id.eq_ignore_ascii_case("skipList")
+    {
+        return Err(QuorumError::Usage(format!(
+            "git_fsck_ignore: invalid fsck message ID {id:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate `remote_url` and return the protocol scheme it uses.
 ///
 /// Accepts `https://`, `ssh://`, scp-like `user@host:path`, and `file://`.
@@ -471,13 +488,18 @@ impl HardenedGit {
         attr_source: &str,
         scheme: &str,
         config: Option<TransportConfig>,
+        extra_config: Vec<String>,
     ) -> GitCommand {
         let inherit = config == Some(TransportConfig::Inherit);
         let mut command = self.base_command(attr_source, scheme, inherit);
         let mut git_dir_arg = OsString::from("--git-dir=");
         git_dir_arg.push(git_dir);
         command.argv.push(git_dir_arg);
-        for setting in self.config_args(scheme, inherit) {
+        for setting in self
+            .config_args(scheme, inherit)
+            .into_iter()
+            .chain(extra_config)
+        {
             command.argv.push("-c".into());
             command.argv.push(setting.into());
         }
@@ -572,7 +594,7 @@ impl LocalGit {
 
     fn with_attr_source(&self, sub: &'static str, attr_source: &str) -> GitCommand {
         self.ctx
-            .repo_command(&self.git_dir, sub, attr_source, "file", None)
+            .repo_command(&self.git_dir, sub, attr_source, "file", None, Vec::new())
     }
 }
 
@@ -599,12 +621,30 @@ impl TransportGit {
 
     /// `git <sub>` under the transport profile.
     pub fn command(&self, sub: &'static str) -> GitCommand {
+        self.with_config(sub, Vec::new())
+    }
+
+    /// `git fetch` under the transport profile, with `-c
+    /// fetch.fsck.<id>=ignore` appended to the command-line configuration
+    /// for each `git_fsck_ignore` message ID. Each ID is validated first
+    /// ([`validate_fsck_msg_id`]); the fixed list keeps fetch-time fsck on.
+    pub fn fetch(&self, fsck_ignore: &[String]) -> Result<GitCommand> {
+        let mut extra = Vec::with_capacity(fsck_ignore.len());
+        for id in fsck_ignore {
+            validate_fsck_msg_id(id)?;
+            extra.push(format!("fetch.fsck.{id}=ignore"));
+        }
+        Ok(self.with_config("fetch", extra))
+    }
+
+    fn with_config(&self, sub: &'static str, extra_config: Vec<String>) -> GitCommand {
         self.ctx.repo_command(
             &self.git_dir,
             sub,
             self.format.empty_tree(),
             self.scheme,
             Some(self.config),
+            extra_config,
         )
     }
 
@@ -1792,6 +1832,44 @@ mod tests {
         expected.push("push".into());
         assert_eq!(strings(command.argv()), expected);
         assert_eq!(env_strings(&command), hermetic_env("https"));
+    }
+
+    #[test]
+    fn transport_fetch_appends_fsck_ignores_after_the_fixed_list() {
+        let ignore = vec!["missingEmail".to_string(), "hasDotgit".to_string()];
+        let command = transport(TransportConfig::Hermetic).fetch(&ignore).unwrap();
+        let mut expected = expected_config("https", true);
+        expected.extend([
+            "-c".to_string(),
+            "fetch.fsck.missingEmail=ignore".into(),
+            "-c".into(),
+            "fetch.fsck.hasDotgit=ignore".into(),
+            "fetch".into(),
+        ]);
+        assert_eq!(strings(command.argv()), expected);
+        assert_eq!(env_strings(&command), hermetic_env("https"));
+
+        let mut plain = expected_config("https", true);
+        plain.push("fetch".into());
+        let command = transport(TransportConfig::Hermetic).fetch(&[]).unwrap();
+        assert_eq!(strings(command.argv()), plain);
+
+        for bad in [
+            "",
+            "skipList",
+            "SKIPLIST",
+            "a=b",
+            "a.b",
+            "a b",
+            "-c",
+            "missing\nEmail",
+            &"x".repeat(65),
+        ] {
+            let error = transport(TransportConfig::Inherit)
+                .fetch(&[bad.to_string()])
+                .unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{bad:?}: {error}");
+        }
     }
 
     #[test]
