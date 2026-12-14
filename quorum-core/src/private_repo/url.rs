@@ -408,7 +408,7 @@ fn parse_value(b: &[u8], mut i: usize) -> Result<(String, usize)> {
             comment = true;
             continue;
         }
-        out.extend(std::iter::repeat(b' ').take(pending_spaces));
+        out.extend(std::iter::repeat_n(b' ', pending_spaces));
         pending_spaces = 0;
         match c {
             b'\\' => {
