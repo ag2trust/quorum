@@ -3,6 +3,9 @@
 //! Verifies: Trigger A (self-repo merge → drain → exit 75), negative path
 //! (other-repo merge does NOT trigger drain), drain timeout path,
 //! queued tasks survive restart, and T3: drain timeout with merge-in-progress.
+//! Also: with `github_credential_command` configured, the startup repository
+//! lookup, publication, and merge `gh` calls take their token from the
+//! command, with no `gh auth token` fallback.
 
 mod common;
 
@@ -92,6 +95,7 @@ struct ServeHandle {
     child: std::process::Child,
     rx: mpsc::Receiver<String>,
     lines: Vec<String>,
+    gh_state: std::path::PathBuf,
     _sentinel: Option<tempfile::TempDir>,
     _gh_shim: Option<tempfile::TempDir>,
 }
@@ -141,7 +145,13 @@ impl ServeHandle {
             r#"#!/bin/sh
 set -eu
 cmd="${1:-} ${2:-}"
-if [ "$cmd" = "auth token" ]; then printf 'shim-token\n'; exit 0; fi
+if [ "$cmd" = "auth token" ]; then
+  : > "$QUORUM_TEST_GH_STATE/auth-token-invoked"
+  printf 'shim-token\n'
+  exit 0
+fi
+# Which token each gh child received (credential-source call-site evidence).
+printf '%s\t%s\n' "$cmd" "${GH_TOKEN:-}" >> "$QUORUM_TEST_GH_STATE/gh-tokens"
 if [ "$cmd" = "pr create" ]; then
   shift 2
   head=""
@@ -235,14 +245,15 @@ fi
             &wt_base.to_string_lossy(),
             "--names-file",
             &names.to_string_lossy(),
-            "--agent-bin",
-            &fake_agent.to_string_lossy(),
             "--exit-when-gone",
             &sentinel_path,
         ]
         .into_iter()
         .map(|s| s.to_string())
         .collect();
+        if !extra_args.contains(&"--agent-bin") {
+            args.extend(["--agent-bin".to_string(), fake_agent.display().to_string()]);
+        }
         if !merge_cmd.is_empty() {
             args.extend(["--merge-cmd".to_string(), merge_cmd.to_string()]);
         }
@@ -279,6 +290,7 @@ fi
             child,
             rx,
             lines: Vec::new(),
+            gh_state,
             _sentinel: Some(sentinel),
             _gh_shim: Some(gh_shim),
         }
@@ -333,6 +345,22 @@ fi
             libc::kill(self.child.id() as libc::pid_t, libc::SIGINT);
         }
         let _ = self.child.wait();
+    }
+
+    /// [`Self::stop`], then every stderr line the daemon wrote, plus the gh
+    /// shim directory (holding `gh_state`) kept alive for inspection.
+    fn stop_and_collect(mut self) -> (Vec<String>, Option<tempfile::TempDir>) {
+        // Signal only a child not yet reaped, so the pid cannot be reused.
+        if self.child.try_wait().ok().flatten().is_none() {
+            unsafe {
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGINT);
+            }
+            let _ = self.child.wait();
+        }
+        while let Ok(line) = self.rx.recv_timeout(Duration::from_secs(5)) {
+            self.lines.push(line);
+        }
+        (std::mem::take(&mut self.lines), self._gh_shim.take())
     }
 }
 
@@ -1637,4 +1665,277 @@ fn pending_checks_timeout_without_drain_enters_merge_wait() {
     );
 
     handle.stop();
+}
+
+// ── github_credential_command wiring ─────────────────────────────────────
+
+/// Extra argv the credential command is configured with.
+const ISSUER_FLAG: &str = "--issuer-flag";
+
+/// Write an issuer script that records each invocation's arguments (one line,
+/// space-joined) to `<dir>/issuer-calls`, then runs `tail`.
+#[cfg(unix)]
+fn write_issuer(dir: &std::path::Path, name: &str, tail: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{tail}\n",
+            dir.join("issuer-calls").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Every recorded issuer invocation; each must be the configured argv plus
+/// exactly `pr`.
+fn assert_issuer_calls_end_with_pr(dir: &std::path::Path) -> usize {
+    let calls = std::fs::read_to_string(dir.join("issuer-calls")).unwrap_or_default();
+    let expected = format!("{ISSUER_FLAG} pr");
+    for call in calls.lines() {
+        assert_eq!(call, expected, "issuer argv: {calls:?}");
+    }
+    calls.lines().count()
+}
+
+/// Prepend the credential command to the scaffolded serve config (top-level
+/// keys must precede its tables).
+fn configure_credential_command(home: &std::path::Path, issuer: &std::path::Path) {
+    let path = home.join("serve").join("test__repo.toml");
+    let scaffold = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "github_credential_command = [\"{}\", \"{ISSUER_FLAG}\"]\n\
+             github_credential_timeout_secs = 10\n{scaffold}",
+            issuer.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// Assert `needle` appears in no file below `root` (logs, DB, worktrees).
+fn assert_absent_from_tree(root: &std::path::Path, needle: &str) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                assert!(
+                    !bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_bytes()),
+                    "token leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+fn init_fixture(home: &std::path::Path, repo_dir: &std::path::Path) -> std::path::PathBuf {
+    init_git_repo(repo_dir);
+    let names_file = write_names_file(home);
+    let status = Command::new(cargo_bin("quorum"))
+        .env("QUORUM_HOME", home)
+        .env("QUORUM_REPO", "test/repo")
+        .arg("init")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    names_file
+}
+
+/// With `github_credential_command` configured, the startup repository
+/// lookup, PR publication, and merge `gh` children all get the command's
+/// token (argv plus exactly `pr`), `gh auth token` is never run even though
+/// the shim on PATH would answer it, and the token reaches no log, DB row,
+/// daemon output, or agent environment.
+#[cfg(unix)]
+#[test]
+fn credential_command_serves_startup_lookup_publication_and_merge() {
+    const TOKEN: &str = "cmd-issued-token-7f3a91";
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let names_file = init_fixture(home.path(), repo_dir.path());
+    let issuer = write_issuer(tools.path(), "issuer", &format!("echo {TOKEN}"));
+    configure_credential_command(home.path(), &issuer);
+    let agent_env = tools.path().join("agent-env");
+    let wrapper = tools.path().join("agent-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nenv >> '{}'\nexec '{}' \"$@\"\n",
+            agent_env.display(),
+            cargo_bin("fake-agent").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    seed_task_with_refs(
+        home.path(),
+        "Credential command task",
+        r#"{"repo":"test/repo"}"#,
+    );
+
+    let wrapper_arg = wrapper.to_string_lossy().to_string();
+    let mut handle = ServeHandle::start(
+        home.path(),
+        repo_dir.path(),
+        wt_base.path(),
+        &names_file,
+        "",
+        &[
+            "--self-update-drain",
+            "--self-repo",
+            "test-owner/test-repo",
+            "--self-update-branch",
+            "main",
+            "--agent-bin",
+            &wrapper_arg,
+        ],
+    );
+    assert!(
+        handle.wait_for("build staleness poll targets", 15),
+        "startup repository lookup did not resolve: {:?}",
+        handle.lines
+    );
+    complete_successful_merge(&mut handle, home.path());
+    let gh_state = handle.gh_state.clone();
+    let (lines, _gh_shim) = handle.stop_and_collect();
+
+    assert!(assert_issuer_calls_end_with_pr(tools.path()) >= 3);
+    let gh_tokens = std::fs::read_to_string(gh_state.join("gh-tokens")).unwrap();
+    for call in ["repo view", "pr create", "pr merge"] {
+        assert!(
+            gh_tokens.contains(&format!("{call}\t{TOKEN}\n")),
+            "{call} did not get the command token: {gh_tokens}"
+        );
+    }
+    for line in gh_tokens.lines() {
+        assert!(
+            line.ends_with(&format!("\t{TOKEN}")),
+            "gh child without the command token: {line}"
+        );
+    }
+    assert!(
+        !gh_state.join("auth-token-invoked").exists(),
+        "gh auth token must never run with a credential command configured"
+    );
+    for line in &lines {
+        assert!(!line.contains(TOKEN), "token in daemon output: {line}");
+    }
+    let env_dump = std::fs::read_to_string(&agent_env).unwrap();
+    assert!(!env_dump.is_empty(), "agent wrapper never ran");
+    assert!(!env_dump.contains(TOKEN), "token in an agent environment");
+    assert_absent_from_tree(home.path(), TOKEN);
+    assert_absent_from_tree(wt_base.path(), TOKEN);
+}
+
+/// Fail closed: a failing credential command fails the startup repository
+/// lookup even though a working `gh auth token` is on PATH; no token file or
+/// ambient `gh` auth is tried, no `gh repo view` child runs, and the command's
+/// stdout never reaches the daemon's output or files.
+#[cfg(unix)]
+#[test]
+fn failing_credential_command_fails_closed_without_gh_auth_fallback() {
+    const SECRET: &str = "cmd-stdout-secret-55c1";
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let names_file = init_fixture(home.path(), repo_dir.path());
+    let issuer = write_issuer(
+        tools.path(),
+        "issuer",
+        &format!("echo {SECRET}\necho issuer refused >&2\nexit 1"),
+    );
+    configure_credential_command(home.path(), &issuer);
+
+    let mut handle = ServeHandle::start(
+        home.path(),
+        repo_dir.path(),
+        wt_base.path(),
+        &names_file,
+        "",
+        &["--self-update-drain", "--self-repo", "test-owner/test-repo"],
+    );
+    assert!(
+        handle.wait_for("build staleness poll disabled", 15),
+        "failing command must fail the startup lookup: {:?}",
+        handle.lines
+    );
+    let failure = handle.lines.last().unwrap().clone();
+    assert!(failure.contains("issuer refused"), "{failure}");
+    let gh_state = handle.gh_state.clone();
+    let (lines, _gh_shim) = handle.stop_and_collect();
+    assert!(gh_state.is_dir(), "gh shim state must outlive the daemon");
+
+    assert!(assert_issuer_calls_end_with_pr(tools.path()) >= 1);
+    assert!(
+        !gh_state.join("auth-token-invoked").exists(),
+        "no fallback to gh auth token"
+    );
+    let gh_tokens = std::fs::read_to_string(gh_state.join("gh-tokens")).unwrap_or_default();
+    assert!(
+        !gh_tokens.contains("repo view"),
+        "the lookup must not spawn gh without a token: {gh_tokens}"
+    );
+    for line in &lines {
+        assert!(!line.contains(SECRET), "command stdout in output: {line}");
+    }
+    assert_absent_from_tree(home.path(), SECRET);
+}
+
+/// The command and a merge token file (flag or file) are two ways to set the
+/// one GitHub identity; combining them, or the command with the `--merge-cmd`
+/// test executor (which has no credential source), is exit 2 at startup.
+#[cfg(unix)]
+#[test]
+fn credential_command_config_conflicts_exit_2() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let names_file = init_fixture(home.path(), repo_dir.path());
+    let issuer = write_issuer(tools.path(), "issuer", "echo unused");
+    configure_credential_command(home.path(), &issuer);
+    let token_file = tools.path().join("merge-token");
+    std::fs::write(&token_file, "merge-token\n").unwrap();
+    let token_arg = token_file.to_string_lossy().to_string();
+
+    for (merge_cmd, extra, needle) in [
+        ("", vec!["--merge-token-file", token_arg.as_str()], "merge_token_file"),
+        ("true", vec![], "--merge-cmd"),
+    ] {
+        let mut handle = ServeHandle::start(
+            home.path(),
+            repo_dir.path(),
+            wt_base.path(),
+            &names_file,
+            merge_cmd,
+            &extra,
+        );
+        let status = handle.wait_exit(15).expect("serve did not exit");
+        let (lines, _) = handle.stop_and_collect();
+        assert_eq!(status.code(), Some(2), "{needle}: {lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains(needle)),
+            "{needle}: {lines:?}"
+        );
+    }
+    assert_eq!(assert_issuer_calls_end_with_pr(tools.path()), 0);
 }
