@@ -1479,6 +1479,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             merge_cmd,
             merge_checks_cmd,
             merge_mergeability_cmd,
+            incomplete_clone_mode,
             merge_checks_timeout_secs,
             merge_checks_poll_secs,
             no_bare_agent,
@@ -1576,6 +1577,16 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             // Routing is a coherent hard cutover: even an absent default file
             // must fail before the daemon can claim work.
             serve_config::validate_model_routing(&file_cfg)?;
+            // Clone workspace mode is incomplete: reachable only behind the
+            // hidden test-only gate. Linked-worktree stays the default.
+            let workspace = serve_config::resolve_workspace(&file_cfg)?;
+            if workspace.mode == quorum_core::git::WorkspaceMode::Clone && !incomplete_clone_mode {
+                return Err(QuorumError::Usage(
+                    "workspace_mode = \"clone\" is not available yet; use the default \
+                     \"linked-worktree\""
+                        .into(),
+                ));
+            }
 
             let r_repo_dir = resolve_str(repo_dir.as_deref(), file_cfg.repo_dir.as_deref(), "");
             if r_repo_dir.value.is_empty() {
@@ -1851,6 +1862,15 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                             .join("logs")
                     }),
             );
+            if workspace.mode == quorum_core::git::WorkspaceMode::Clone {
+                clone_mode_startup(
+                    &workspace,
+                    state_dir,
+                    std::path::Path::new(&r_repo_dir.value),
+                    std::path::Path::new(&r_wt.value),
+                    resolved_log_dir.as_deref().unwrap_or(state_dir),
+                )?;
+            }
             let resolved_self_repo = if r_self_update.value {
                 r_self_repo
                     .value
@@ -2586,6 +2606,67 @@ fn main() {
         }
     }
 }
+
+/// Clone-mode startup (behind `--incomplete-clone-mode`): resolve the remote
+/// URL (configured or derived from `<repo_dir>/.git/config`; a rejection is
+/// exit 2), create the private repository when absent, and verify it. A
+/// tampered or misplaced private repository is exit 3.
+fn clone_mode_startup(
+    workspace: &serve_config::WorkspaceSettings,
+    state_dir: &std::path::Path,
+    repo_dir: &std::path::Path,
+    worktree_base: &std::path::Path,
+    log_dir: &std::path::Path,
+) -> Result<()> {
+    use quorum_core::git::{HardenedGit, ObjectFormat, WorkspaceMode};
+    use quorum_core::private_repo::{derive_remote_url, PrivateRepo, VerifyPaths};
+
+    let (remote_url, remote_source) = match &workspace.remote_url {
+        Some(url) => (url.clone(), "serve config"),
+        None => (derive_remote_url(repo_dir)?, "derived from repo_dir"),
+    };
+    eprintln!(
+        "quorum serve: clone workspace mode (incomplete, test-only): remote_url {} ({remote_source})",
+        remote_url.as_str()
+    );
+    let hardened = HardenedGit::startup("git", state_dir, WorkspaceMode::Clone)?;
+    let path = workspace
+        .private_repo
+        .clone()
+        .unwrap_or_else(|| state_dir.join(serve_config::PRIVATE_REPO_DIR_NAME));
+    let repo = match std::fs::symlink_metadata(&path) {
+        Ok(_) => PrivateRepo::open(&hardened, &path, ObjectFormat::Sha1),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let repo = PrivateRepo::create(&hardened, &path, ObjectFormat::Sha1)?;
+            eprintln!(
+                "quorum serve: created private repository {}",
+                path.display()
+            );
+            repo
+        }
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "inspect private repository {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    repo.verify(&VerifyPaths {
+        repo_dir: repo_dir.to_path_buf(),
+        worktree_base: worktree_base.to_path_buf(),
+        log_dir: log_dir.to_path_buf(),
+        staging_dir: worktree_base.join(CLONE_STAGING_DIR_NAME),
+    })?;
+    eprintln!(
+        "quorum serve: verified private repository {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Staging directory for clone-mode workspaces, inside `worktree_base` so the
+/// no-replace handover rename stays on one filesystem.
+const CLONE_STAGING_DIR_NAME: &str = ".staging";
 
 #[cfg(test)]
 mod tests {
