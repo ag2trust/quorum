@@ -14531,7 +14531,7 @@ async fn tick_loop_owning_doctor(
             &config.repo_dir,
             &config.self_update_source_dir,
             config.self_repo.as_deref().unwrap_or(&config.repo),
-            config.merge_executor.github_credentials(),
+            config.merge_executor.publication_credentials(),
         );
         let resolved = match source {
             Ok(source) => resolve_self_update_url(source).await,
