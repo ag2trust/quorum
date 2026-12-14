@@ -117,6 +117,19 @@ impl ServeHandle {
         merge_cmd: &str,
         extra_args: &[&str],
     ) -> Self {
+        Self::start_with_env(home, repo, wt_base, names, merge_cmd, extra_args, &[])
+    }
+
+    /// [`Self::start`] with extra daemon environment variables.
+    fn start_with_env(
+        home: &std::path::Path,
+        repo: &std::path::Path,
+        wt_base: &std::path::Path,
+        names: &std::path::Path,
+        merge_cmd: &str,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let sentinel = tempfile::tempdir().unwrap();
         let sentinel_path = sentinel.path().to_string_lossy().to_string();
         let gh_shim = tempfile::tempdir().unwrap();
@@ -178,7 +191,14 @@ elif [ "$cmd" = "pr view" ]; then
 elif [ "$cmd" = "pr review" ] || [ "$cmd" = "pr merge" ]; then
   exit 0
 elif [ "$cmd" = "repo view" ]; then
-  printf '{"defaultBranchRef":{"name":"main"}}\n'
+  case " $* " in
+    *" --json url "*)
+      # The self-update staleness poll's explicit URL for the configured
+      # identity: the fixture repository unless a test overrides it.
+      printf '{"url":"%s"}\n' "${QUORUM_TEST_SELF_UPDATE_URL:-file://$QUORUM_TEST_REPO}"
+      ;;
+    *) printf '{"defaultBranchRef":{"name":"main"}}\n' ;;
+  esac
 elif [ "${1:-} ${2:-}" = "api --paginate" ]; then
   # The daemon's pending-review probe: the publisher holds no draft.
   case "${3:-}" in
@@ -237,6 +257,7 @@ fi
             .env("QUORUM_TEST_GH_STATE", &gh_state)
             .env("QUORUM_TEST_REPO", repo)
             .env("QUORUM_TEST_GH_BASE", gh_base)
+            .envs(extra_env.iter().copied())
             .args(&args)
             .stderr(Stdio::piped())
             .stdout(Stdio::null())
@@ -1134,7 +1155,7 @@ fn build_sha_advance_drains_and_exits_75() {
 }
 
 /// A failed staleness check is explicitly non-fatal so offline supervisors do
-/// not enter a restart loop.
+/// not enter a restart loop. The configured identity's URL is unreachable.
 #[test]
 fn unreachable_origin_logs_warning_and_daemon_keeps_running() {
     let home = tempfile::tempdir().unwrap();
@@ -1142,11 +1163,6 @@ fn unreachable_origin_logs_warning_and_daemon_keeps_running() {
     let wt_base = tempfile::tempdir().unwrap();
 
     init_git_repo(repo_dir.path());
-    let d = repo_dir.path().to_string_lossy().to_string();
-    Command::new("git")
-        .args(["-C", &d, "remote", "set-url", "origin", "/does/not/exist"])
-        .status()
-        .unwrap();
     let names_file = write_names_file(home.path());
     Command::new(cargo_bin("quorum"))
         .env("QUORUM_HOME", home.path())
@@ -1155,13 +1171,14 @@ fn unreachable_origin_logs_warning_and_daemon_keeps_running() {
         .status()
         .unwrap();
 
-    let mut handle = ServeHandle::start(
+    let mut handle = ServeHandle::start_with_env(
         home.path(),
         repo_dir.path(),
         wt_base.path(),
         &names_file,
         "true",
         &["--self-update-drain"],
+        &[("QUORUM_TEST_SELF_UPDATE_URL", "file:///does/not/exist")],
     );
 
     assert!(

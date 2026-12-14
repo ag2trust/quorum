@@ -6705,7 +6705,15 @@ fn read_checkout_origin_url(dir: &Path) -> Result<String> {
     }
     let url = String::from_utf8(output.stdout)
         .map_err(|_| QuorumError::Io("remote.origin.url is not UTF-8".into()))?;
-    Ok(url.trim_end_matches('\n').to_string())
+    let url = url.trim_end_matches('\n');
+    // A checkout cloned from a local path records the bare path, which git
+    // reads as the `file` transport; name that transport explicitly. Any
+    // other form (relative paths included) is left for scheme validation.
+    Ok(if url.starts_with('/') {
+        format!("file://{url}")
+    } else {
+        url.to_string()
+    })
 }
 
 /// The transport-profile `ls-remote <url> refs/heads/<branch>` child: cwd is
@@ -56946,6 +56954,23 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let resolved = resolve_self_update_url(source).await.unwrap();
         assert_eq!(resolved, url);
         assert_eq!(poll_origin_self_update_sha(&resolved, "main").unwrap(), sha);
+
+        // A checkout cloned from a local path records the bare path; it is
+        // named as the `file` transport.
+        let path_clone = root.path().join("path-clone");
+        std::fs::create_dir_all(&path_clone).unwrap();
+        git(&path_clone, &["init", "-q"]);
+        let upstream = root.path().join("upstream");
+        git(
+            &path_clone,
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+        );
+        assert_eq!(
+            resolve_self_update_url(SelfUpdateUrlSource::Checkout(path_clone))
+                .await
+                .unwrap(),
+            url
+        );
 
         // A checkout without `remote.origin.url` resolves nothing.
         let bare = root.path().join("no-origin");
