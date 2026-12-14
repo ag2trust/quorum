@@ -2715,7 +2715,9 @@ impl MergeExecutor for CommandMergeExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github_credentials::{FakeCredentialSource, GithubCredentialError, GithubToken};
+    use crate::github_credentials::{
+        FakeCredentialSource, GithubCredentialError, GithubOperation, GithubToken,
+    };
 
     fn checks_snapshot(head: &str, conclusion: &str) -> String {
         format!(
@@ -3694,7 +3696,10 @@ mod tests {
         const SECRET: &str = "ghs_shared_source";
         let (source, exec) = fake_exec(SECRET);
         let shared = MergeExecutor::github_credentials(&exec);
-        assert_eq!(shared.token().unwrap().expose_secret(), SECRET);
+        assert_eq!(
+            shared.token(GithubOperation::Api).unwrap().expose_secret(),
+            SECRET
+        );
         assert_eq!(
             source.calls(),
             1,
@@ -3710,7 +3715,7 @@ mod tests {
         };
         let default: Arc<dyn GithubCredentialSource> = command.github_credentials();
         assert_eq!(
-            default.token().unwrap().expose_secret(),
+            default.token(GithubOperation::Api).unwrap().expose_secret(),
             "test-fixture-token"
         );
     }
@@ -5659,10 +5664,13 @@ exit "$code"
     }
 
     impl GithubCredentialSource for CountdownSource {
-        fn token(&self) -> std::result::Result<GithubToken, GithubCredentialError> {
+        fn token(
+            &self,
+            op: GithubOperation,
+        ) -> std::result::Result<GithubToken, GithubCredentialError> {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n < self.ok {
-                FakeCredentialSource::token(MERGE_SECRET).token()
+                FakeCredentialSource::token(MERGE_SECRET).token(op)
             } else {
                 Err(GithubCredentialError::LookupTimedOut {
                     timeout: Duration::from_secs(10),
