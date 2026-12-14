@@ -40,6 +40,7 @@ pub mod perf;
 pub mod pinned;
 pub mod planner_submissions;
 pub mod pr_targets;
+pub mod private_repo;
 pub mod provision_attempts;
 pub mod recover_refs;
 pub mod review_anchor;
