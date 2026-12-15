@@ -2642,13 +2642,16 @@ impl MergeExecutor for CommandMergeExecutor {
         // query, so use the immutable repository object the fixture exposes
         // as its simulated merge witness. Production uses GhMergeExecutor and
         // must still obtain GitHub's real mergeCommit above.
-        let output = quorum_core::git::git_command("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(repo_dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()?;
+        let output = super::worktree::git_non_checkout_command(
+            "git",
+            super::worktree::repository_object_format(Some(repo_dir)),
+        )
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -2679,13 +2682,16 @@ impl MergeExecutor for CommandMergeExecutor {
     }
 
     fn head_sha(&self, _pr: i64, repo_dir: &Path) -> Option<String> {
-        let output = quorum_core::git::git_command("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(repo_dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()?;
+        let output = super::worktree::git_non_checkout_command(
+            "git",
+            super::worktree::repository_object_format(Some(repo_dir)),
+        )
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()?;
         if output.status.success() {
             Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
         } else {

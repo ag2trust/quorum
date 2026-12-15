@@ -1,6 +1,6 @@
 //! Serialized git worktree operations for agent isolation.
 
-use quorum_core::git::git_command;
+use quorum_core::git::{git_command, set_empty_attr_source, ObjectFormat};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,6 +16,57 @@ const GIT_PIPE_LIMIT: usize = 1024 * 1024;
 // the complete error within the serving layer's provisioning-cause bound.
 const PUSH_REJECTION_MAX_BYTES: usize = 2048;
 
+/// `git rev-parse --show-object-format`, in `dir` or else the current
+/// directory. This probe reads no attributes and is the one non-checkout
+/// command that runs without `GIT_ATTR_SOURCE`: the empty tree to set depends
+/// on its answer.
+pub(crate) fn object_format_probe(git_bin: &Path, dir: Option<&Path>) -> std::process::Command {
+    let mut probe = git_command(git_bin);
+    if let Some(dir) = dir {
+        probe.arg("-C").arg(dir);
+    }
+    probe
+        .args(["rev-parse", "--show-object-format"])
+        .stdin(Stdio::null());
+    probe
+}
+
+/// Object format from an [`object_format_probe`] result. Anything but a
+/// successful `sha256` answer is SHA-1. That fallback is fail-safe: outside a
+/// repository there are no repository attributes, and a SHA-1 empty tree in a
+/// SHA-256 repository makes git refuse (`bad --attr-source`) the moment it
+/// would read attributes, never read the repository's own.
+fn probed_object_format(output: Option<&std::process::Output>) -> ObjectFormat {
+    match output {
+        Some(output) if output.status.success() && output.stdout == b"sha256\n" => {
+            ObjectFormat::Sha256
+        }
+        _ => ObjectFormat::Sha1,
+    }
+}
+
+/// Object format of the repository at `dir` (the current directory when
+/// `None`), for `GIT_ATTR_SOURCE` on synchronous non-checkout call sites.
+pub(crate) fn repository_object_format(dir: Option<&Path>) -> ObjectFormat {
+    let output = object_format_probe(Path::new("git"), dir)
+        .stderr(Stdio::null())
+        .output()
+        .ok();
+    probed_object_format(output.as_ref())
+}
+
+/// The shared hardened `git_command` plus `GIT_ATTR_SOURCE` = the empty tree
+/// of `format`, for a command that does not check out files: repository
+/// `.gitattributes` cannot attach filters, drivers, or textconv to it.
+pub(crate) fn git_non_checkout_command(
+    git_bin: impl AsRef<std::ffi::OsStr>,
+    format: ObjectFormat,
+) -> std::process::Command {
+    let mut command = git_command(git_bin);
+    set_empty_attr_source(&mut command, format);
+    command
+}
+
 mod recover;
 pub(crate) use recover::{daemon_attribution, recover_ref_task_id, RECOVER_REFS_PER_TASK};
 pub use recover::{RecoverIdentity, RecoverRef, RecoverResume, ReleaseError};
@@ -26,6 +77,10 @@ pub struct WorktreeManager {
     fetch_timeout: Duration,
     local_timeout: Duration,
     commit_identity: Option<CommitIdentity>,
+    /// Object format of the managed repository (and so of its worktrees),
+    /// which selects the empty tree non-checkout commands use as
+    /// `GIT_ATTR_SOURCE`.
+    object_format: ObjectFormat,
 }
 
 /// Author/committer identity the daemon applies to the commits its own git
@@ -387,7 +442,15 @@ pub(crate) async fn is_strict_ancestor(
     if ancestor == descendant {
         return Ok(false);
     }
-    let mut cmd = Command::from(git_command(Path::new("git")));
+    let probe = run_git(
+        Command::from(object_format_probe(Path::new("git"), Some(repo_dir))),
+        DEFAULT_LOCAL_TIMEOUT,
+        "git rev-parse --show-object-format",
+    )
+    .await
+    .ok();
+    let format = probed_object_format(probe.as_ref());
+    let mut cmd = Command::from(git_non_checkout_command("git", format));
     cmd.arg("-C")
         .arg(repo_dir)
         .args(["merge-base", "--is-ancestor", ancestor, descendant]);
@@ -417,6 +480,7 @@ impl WorktreeManager {
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             local_timeout: DEFAULT_LOCAL_TIMEOUT,
             commit_identity: None,
+            object_format: ObjectFormat::Sha1,
         }
     }
 
@@ -426,6 +490,17 @@ impl WorktreeManager {
     pub fn with_commit_identity(mut self, identity: CommitIdentity) -> Self {
         self.commit_identity = Some(identity);
         self
+    }
+
+    /// Set the managed repository's object format. Without it the manager
+    /// assumes SHA-1.
+    pub fn with_object_format(mut self, format: ObjectFormat) -> Self {
+        self.object_format = format;
+        self
+    }
+
+    pub(crate) fn object_format(&self) -> ObjectFormat {
+        self.object_format
     }
 
     #[cfg(test)]
@@ -440,25 +515,39 @@ impl WorktreeManager {
             fetch_timeout,
             local_timeout,
             commit_identity: None,
+            object_format: ObjectFormat::Sha1,
         }
     }
 
-    /// Base git command for every daemon invocation.
+    /// Base git command for every daemon invocation that does not check out
+    /// files: the shared hardened constructor with `GIT_ATTR_SOURCE` set to
+    /// the repository's empty tree.
     fn git_base(&self) -> Command {
-        Command::from(git_command(&self.git_bin))
+        Command::from(git_non_checkout_command(&self.git_bin, self.object_format))
     }
 
+    /// Non-checkout git command in `repo_dir`.
     fn git_cmd(&self, repo_dir: &Path) -> Command {
         let mut cmd = self.git_base();
         cmd.arg("-C").arg(repo_dir);
         cmd
     }
 
-    /// Git command for an operation that may create a commit. The configured
-    /// identity is passed through the author/committer environment, which
-    /// takes precedence over both ambient config and inherited daemon env.
+    /// Git command that checks out files (`worktree add`, a merge that
+    /// updates a worktree). No `GIT_ATTR_SOURCE`: the checkout must honor the
+    /// tree's own attributes (`eol`, `text`).
+    fn git_checkout_cmd(&self, repo_dir: &Path) -> Command {
+        let mut cmd = Command::from(git_command(&self.git_bin));
+        cmd.arg("-C").arg(repo_dir);
+        cmd
+    }
+
+    /// Git command for a merge that updates a worktree and may create a
+    /// commit, so a checkout command. The configured identity is passed
+    /// through the author/committer environment, which takes precedence over
+    /// both ambient config and inherited daemon env.
     fn git_commit_cmd(&self, repo_dir: &Path) -> Command {
-        let mut cmd = self.git_cmd(repo_dir);
+        let mut cmd = self.git_checkout_cmd(repo_dir);
         if let Some(identity) = &self.commit_identity {
             cmd.env("GIT_AUTHOR_NAME", &identity.name)
                 .env("GIT_AUTHOR_EMAIL", &identity.email)
@@ -770,7 +859,7 @@ impl WorktreeManager {
                 ));
             }
             // Reuse existing branch — preserves commits from a prior incarnation
-            let mut cmd = self.git_cmd(repo_dir);
+            let mut cmd = self.git_checkout_cmd(repo_dir);
             cmd.args(["worktree", "add"]);
             cmd.arg(&wt_path).arg(branch);
             let add = run_git(cmd, self.local_timeout, "git worktree add (reuse branch)").await?;
@@ -781,7 +870,7 @@ impl WorktreeManager {
                 ));
             }
         } else {
-            let mut cmd = self.git_cmd(repo_dir);
+            let mut cmd = self.git_checkout_cmd(repo_dir);
             cmd.args(["worktree", "add", "-b", branch]);
             cmd.arg(&wt_path).arg(base_ref);
             let add = run_git(cmd, self.local_timeout, "git worktree add").await?;
@@ -834,7 +923,7 @@ impl WorktreeManager {
             let _ = run_git(del_cmd, self.local_timeout, "git branch -D (stale)").await;
         }
 
-        let mut add_cmd = self.git_cmd(repo_dir);
+        let mut add_cmd = self.git_checkout_cmd(repo_dir);
         add_cmd.args(["worktree", "add", "-b", branch]);
         add_cmd.arg(&wt_path).arg(&base_ref);
         let add = run_git(add_cmd, self.local_timeout, "git worktree add").await?;
@@ -1361,7 +1450,7 @@ impl WorktreeManager {
                     "branch collision: '{branch}' already checked out in worktree '{existing}'"
                 ));
             }
-            let mut add = self.git_cmd(repo_dir);
+            let mut add = self.git_checkout_cmd(repo_dir);
             add.args(["worktree", "add"]);
             add.arg(worktree_dir).arg(branch);
             let added = run_git(
@@ -1380,7 +1469,7 @@ impl WorktreeManager {
         }
 
         let base = create_at.expect("create_at checked above");
-        let mut add = self.git_cmd(repo_dir);
+        let mut add = self.git_checkout_cmd(repo_dir);
         add.args(["worktree", "add", "-b", branch]);
         add.arg(worktree_dir).arg(base);
         let added = run_git(add, self.local_timeout, "git worktree add branch sync").await?;
@@ -1483,7 +1572,7 @@ impl WorktreeManager {
             let _ = run_git(del_cmd, self.local_timeout, "git branch -D (stale)").await;
         }
 
-        let mut add_cmd = self.git_cmd(repo_dir);
+        let mut add_cmd = self.git_checkout_cmd(repo_dir);
         add_cmd.args(["worktree", "add", "-b", branch]);
         add_cmd.arg(&wt_path).arg(&base_ref);
         let add = run_git(add_cmd, self.local_timeout, "git worktree add").await?;
@@ -2774,6 +2863,129 @@ mod tests {
             "git commit failed: {}",
             String::from_utf8_lossy(&commit.stderr)
         );
+    }
+
+    fn attr_source(cmd: &Command) -> Option<std::ffi::OsString> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "GIT_ATTR_SOURCE")
+            .and_then(|(_, value)| value.map(|value| value.to_os_string()))
+    }
+
+    #[test]
+    fn non_checkout_commands_carry_the_empty_attr_source_and_checkouts_do_not() {
+        let dir = Path::new("/repo");
+        for (format, empty_tree) in [
+            (ObjectFormat::Sha1, quorum_core::git::EMPTY_TREE_SHA1),
+            (ObjectFormat::Sha256, quorum_core::git::EMPTY_TREE_SHA256),
+        ] {
+            let mgr = WorktreeManager::new().with_object_format(format);
+            assert_eq!(mgr.object_format(), format);
+            for (label, cmd) in [("git_base", mgr.git_base()), ("git_cmd", mgr.git_cmd(dir))] {
+                assert_eq!(
+                    attr_source(&cmd).as_deref(),
+                    Some(std::ffi::OsStr::new(empty_tree)),
+                    "{label} {format:?}"
+                );
+            }
+            for (label, cmd) in [
+                ("git_checkout_cmd", mgr.git_checkout_cmd(dir)),
+                ("git_commit_cmd", mgr.git_commit_cmd(dir)),
+            ] {
+                assert_eq!(attr_source(&cmd), None, "{label} {format:?}");
+            }
+            let free = Command::from(git_non_checkout_command("git", format));
+            assert_eq!(
+                attr_source(&free).as_deref(),
+                Some(std::ffi::OsStr::new(empty_tree))
+            );
+        }
+        assert_eq!(
+            WorktreeManager::new().object_format(),
+            ObjectFormat::Sha1,
+            "an unconfigured manager assumes SHA-1"
+        );
+    }
+
+    #[test]
+    fn repository_object_format_probes_the_repository() {
+        let sha1 = tempfile::tempdir().unwrap();
+        init_git_repo(sha1.path());
+        assert_eq!(
+            repository_object_format(Some(sha1.path())),
+            ObjectFormat::Sha1
+        );
+
+        let sha256 = tempfile::tempdir().unwrap();
+        let init = StdCommand::new("git")
+            .args(["init", "-q", "--object-format=sha256"])
+            .arg(sha256.path())
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        assert_eq!(
+            repository_object_format(Some(sha256.path())),
+            ObjectFormat::Sha256
+        );
+
+        // Not a repository: SHA-1, the fail-safe fallback.
+        let plain = tempfile::tempdir().unwrap();
+        let missing = plain.path().join("missing");
+        assert_eq!(repository_object_format(Some(&missing)), ObjectFormat::Sha1);
+    }
+
+    /// A repository `.gitattributes` filter whose clean program creates a
+    /// tripwire file fires for a checkout-classified command (the control)
+    /// and never for the daemon's non-checkout `status`/`diff` probes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn planted_gitattributes_filter_never_fires_for_non_checkout_commands() {
+        let repo = tempfile::tempdir().unwrap();
+        init_git_repo(repo.path());
+        let trip_dir = tempfile::tempdir().unwrap();
+        let tripwire = trip_dir.path().join("fired");
+        let git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        std::fs::write(repo.path().join("file.txt"), "one\n").unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-q", "-m", "file"]);
+        std::fs::write(repo.path().join(".gitattributes"), "* filter=trip\n").unwrap();
+        git(&["add", ".gitattributes"]);
+        git(&["commit", "-q", "-m", "attributes"]);
+        let clean = format!("touch '{}'; cat", tripwire.display());
+        git(&["config", "filter.trip.clean", &clean]);
+        // Content changes, so status and diff must hash the file.
+        std::fs::write(repo.path().join("file.txt"), "two!\n").unwrap();
+
+        let mgr =
+            WorktreeManager::new().with_object_format(repository_object_format(Some(repo.path())));
+        for args in [&["status", "--porcelain"][..], &["diff", "--name-only"][..]] {
+            let mut cmd = mgr.git_cmd(repo.path());
+            cmd.args(args);
+            let out = run_git(cmd, DEFAULT_LOCAL_TIMEOUT, "probe").await.unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("file.txt"),
+                "{args:?}: {out:?}"
+            );
+            assert!(!tripwire.exists(), "{args:?} fired the planted filter");
+        }
+
+        // Control: without GIT_ATTR_SOURCE the same probe runs the filter.
+        let mut control = mgr.git_checkout_cmd(repo.path());
+        control.args(["status", "--porcelain"]);
+        let out = run_git(control, DEFAULT_LOCAL_TIMEOUT, "control")
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(tripwire.exists(), "control must fire the planted filter");
     }
 
     #[cfg(unix)]

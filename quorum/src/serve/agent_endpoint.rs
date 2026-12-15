@@ -446,6 +446,8 @@ const REVIEW_HEAD_TIMEOUT: Duration = Duration::from_secs(3);
 /// and the head from the daemon's Repository Service.
 pub struct RepositoryReviewEvidence {
     repo_dir: PathBuf,
+    /// Selects the `GIT_ATTR_SOURCE` empty tree of the launch diff.
+    object_format: quorum_core::git::ObjectFormat,
     target: Option<RepositoryTarget>,
     service: Arc<dyn RepositoryService>,
 }
@@ -456,6 +458,7 @@ impl RepositoryReviewEvidence {
     pub fn new(repo_dir: &Path, repository: &str, service: Arc<dyn RepositoryService>) -> Self {
         Self {
             repo_dir: repo_dir.to_path_buf(),
+            object_format: super::worktree::repository_object_format(Some(repo_dir)),
             target: RepositoryTarget::new(repo_dir.to_path_buf(), Some(repository)).ok(),
             service,
         }
@@ -475,7 +478,9 @@ impl ReviewEvidence for RepositoryReviewEvidence {
             // GitHub's pull request diff: merge base to head, three lines of
             // context, unmerged hunks, and default prefixes. Repository
             // configuration that would change any of those is overridden.
-            let mut command = tokio::process::Command::from(quorum_core::git::git_command("git"));
+            let mut command = tokio::process::Command::from(
+                super::worktree::git_non_checkout_command("git", self.object_format),
+            );
             command
                 .arg("-C")
                 .arg(&self.repo_dir)
