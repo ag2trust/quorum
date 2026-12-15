@@ -164,6 +164,70 @@ pub fn classify_writable_deliverable_path_blocking(
     }
 }
 
+/// Clone-mode counterpart of [`classify_writable_deliverable_path_blocking`].
+///
+/// In clone mode `repo_dir`'s working tree is stale and agent-writable, so the
+/// path is classified against the frozen commit's tree in the daemon's private
+/// repository instead: after the same lexical check against `repo_root`, each
+/// path component is looked up with one `ls-tree`. A symlink (`120000`) or
+/// gitlink (`160000`) component is refused, as is a regular file used as a
+/// directory or any other mode. The first missing component makes the rest a
+/// new path, which is permitted. Git failures are fail-closed. Nothing on the
+/// filesystem under `repo_root` is consulted. Runs blocking git processes;
+/// async callers must isolate it on a blocking thread behind a timeout.
+pub fn classify_frozen_writable_deliverable_path_blocking(
+    repo_root: &Path,
+    private_repo: &crate::private_repo::PrivateRepo,
+    frozen_commit: &str,
+    declared_path: &str,
+) -> WritableDeliverablePath {
+    use crate::private_repo::TreeEntry;
+
+    if writable_deliverable_is_lexically_external(repo_root, declared_path) {
+        return WritableDeliverablePath::Escaping;
+    }
+    let Some(components) = frozen_tree_components(repo_root, declared_path) else {
+        return WritableDeliverablePath::Escaping;
+    };
+    let mut tree = frozen_commit.to_owned();
+    for (index, component) in components.iter().enumerate() {
+        let is_last = index + 1 == components.len();
+        match private_repo.tree_entry(&tree, component) {
+            Ok(None) => return WritableDeliverablePath::Permitted,
+            Ok(Some(entry)) if entry.mode == TreeEntry::TREE => tree = entry.oid,
+            Ok(Some(entry)) if is_last && entry.is_regular_file() => {
+                return WritableDeliverablePath::Permitted
+            }
+            // Symlink, gitlink, a file used as a directory, or an unknown mode.
+            Ok(Some(_)) | Err(_) => return WritableDeliverablePath::Escaping,
+        }
+    }
+    WritableDeliverablePath::Permitted
+}
+
+/// The in-repository components of a lexically internal deliverable path:
+/// relative paths as written, absolute paths with the absolute `repo_root`
+/// prefix removed. `None` for anything other than normal UTF-8 components.
+fn frozen_tree_components(repo_root: &Path, declared_path: &str) -> Option<Vec<String>> {
+    let path = Path::new(declared_path);
+    let relative = if path.is_absolute() {
+        let root = lexical_normalize(&std::path::absolute(repo_root).ok()?);
+        lexical_normalize(path)
+            .strip_prefix(&root)
+            .ok()?
+            .to_path_buf()
+    } else {
+        lexical_normalize(path)
+    };
+    relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => name.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
 fn resolve_with_nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     resolve_with_nearest_existing_ancestor_inner(path, 0)
 }
