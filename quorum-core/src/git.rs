@@ -23,14 +23,46 @@ use std::time::{Duration, Instant};
 
 use crate::error::{QuorumError, Result};
 
-/// Construct a Git command with filesystem monitoring disabled.
+/// Command-line configuration every [`git_command`] carries, in order.
 ///
-/// A repository-local fsmonitor daemon can be hung or misconfigured. Disabling
-/// it for Quorum-owned Git probes keeps daemon and CLI operations bounded.
+/// - `core.fsmonitor=false`: a repository-local fsmonitor daemon can be hung or
+///   misconfigured, so Quorum-owned git stays bounded.
+/// - `core.hooksPath=/dev/null`: no repository, worktree, or operator hook
+///   runs. A literal empty value resolves hooks to `/<hook>` at the filesystem
+///   root; `/dev/null/<hook>` can never exist.
+/// - `protocol.allow=never` plus explicit allows for `file` and the transport
+///   schemes [`remote_url_scheme`] accepts (`https`, `ssh`). `ext` and `fd`
+///   stay refused.
+/// - Signing and signature-verification programs set to `false`, so no
+///   configured gpg/ssh/x509 program runs.
+pub const GIT_COMMAND_CONFIG: &[&str] = &[
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "protocol.allow=never",
+    "protocol.file.allow=always",
+    "protocol.https.allow=always",
+    "protocol.ssh.allow=always",
+    "gpg.program=false",
+    "gpg.ssh.program=false",
+    "gpg.x509.program=false",
+];
+
+/// Construct a Git command with the shared [`GIT_COMMAND_CONFIG`] overrides:
+/// filesystem monitoring and hooks disabled, the protocol allowlist, and
+/// signing programs set to `false`. Applies in every workspace mode.
 pub fn git_command(bin: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(bin);
-    command.args(["-c", "core.fsmonitor=false"]);
+    for setting in GIT_COMMAND_CONFIG {
+        command.arg("-c").arg(setting);
+    }
     command
+}
+
+/// Set `GIT_ATTR_SOURCE` on `command` to the empty tree of `format`, so git
+/// reads no `.gitattributes` from the working tree or index. For callers that
+/// do not check out files; a checkout needs the tree's own attributes.
+pub fn set_empty_attr_source(command: &mut Command, format: ObjectFormat) -> &mut Command {
+    command.env("GIT_ATTR_SOURCE", format.empty_tree())
 }
 
 /// Lowest git release the hardened constructor supports. `GIT_ATTR_SOURCE`
@@ -1513,12 +1545,167 @@ mod tests {
     }
 
     #[test]
-    fn disables_fsmonitor_before_git_subcommands() {
+    fn git_command_disables_hooks_signing_and_unlisted_protocols() {
         let command = git_command("git");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            ["-c", "core.fsmonitor=false"]
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "protocol.ssh.allow=always",
+                "-c",
+                "gpg.program=false",
+                "-c",
+                "gpg.ssh.program=false",
+                "-c",
+                "gpg.x509.program=false",
+            ]
         );
+        // Every scheme `remote_url_scheme` accepts is allowed; nothing else is.
+        for url in [
+            "https://example.invalid/r.git",
+            "ssh://git@example.invalid/r.git",
+            "git@example.invalid:r.git",
+            "file:///srv/r.git",
+        ] {
+            let scheme = remote_url_scheme(url).unwrap();
+            let allow = format!("protocol.{scheme}.allow=always");
+            assert!(GIT_COMMAND_CONFIG.contains(&allow.as_str()), "{allow}");
+        }
+        assert!(!GIT_COMMAND_CONFIG
+            .iter()
+            .any(|setting| setting.starts_with("protocol.ext.")
+                || setting.starts_with("protocol.fd.")));
+    }
+
+    /// Real git: a planted hook, an `ext::` remote, and a configured signing
+    /// program are all refused through `git_command`.
+    #[cfg(unix)]
+    #[test]
+    fn git_command_runs_no_hook_signer_or_ext_transport() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let tripwire = tmp.path().join("tripwire");
+        let run = |args: &[&str]| {
+            let mut command = git_command("git");
+            command
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+            command.output().unwrap()
+        };
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let script = tmp.path().join("plant");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n",
+                tripwire.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hooks = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::copy(&script, hooks.join("pre-commit")).unwrap();
+        std::fs::copy(&script, hooks.join("commit-msg")).unwrap();
+        let script = script.to_str().unwrap();
+        for key in ["gpg.program", "gpg.ssh.program", "gpg.x509.program"] {
+            assert!(run(&["config", key, script]).status.success());
+        }
+
+        let commit = run(&["commit", "-q", "--allow-empty", "-m", "unsigned"]);
+        assert!(commit.status.success(), "{commit:?}");
+        let signed = run(&["commit", "-q", "--allow-empty", "-S", "-m", "signed"]);
+        assert!(!signed.status.success(), "signing must fail: {signed:?}");
+        let verify = run(&["verify-commit", "HEAD"]);
+        assert!(!verify.status.success());
+        let ext = run(&["ls-remote", &format!("ext::sh -c {script}")]);
+        assert!(!ext.status.success());
+        assert!(
+            String::from_utf8_lossy(&ext.stderr).contains("transport 'ext' not allowed"),
+            "{ext:?}"
+        );
+        assert!(
+            !tripwire.exists(),
+            "{:?}",
+            std::fs::read_to_string(&tripwire)
+        );
+    }
+
+    #[test]
+    fn empty_attr_source_matches_object_format() {
+        for (format, tree) in [
+            (ObjectFormat::Sha1, EMPTY_TREE_SHA1),
+            (ObjectFormat::Sha256, EMPTY_TREE_SHA256),
+        ] {
+            let mut command = git_command("git");
+            set_empty_attr_source(&mut command, format);
+            let env: Vec<_> = command.get_envs().collect();
+            assert_eq!(
+                env,
+                [(OsStr::new("GIT_ATTR_SOURCE"), Some(OsStr::new(tree)))]
+            );
+            // Argument list is untouched.
+            assert_eq!(command.get_args().count(), 2 * GIT_COMMAND_CONFIG.len());
+        }
+    }
+
+    /// Real git: with the empty attribute source, a checked-out
+    /// `.gitattributes` is not read, in SHA-1 and SHA-256 repositories.
+    #[test]
+    fn empty_attr_source_hides_worktree_attributes() {
+        for (format, flag) in [
+            (ObjectFormat::Sha1, "--object-format=sha1"),
+            (ObjectFormat::Sha256, "--object-format=sha256"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path();
+            assert!(Command::new("git")
+                .args(["init", "-q", flag])
+                .arg(repo)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(repo.join(".gitattributes"), "* export-subst\n").unwrap();
+            let check = |isolated: bool| {
+                let mut command = git_command("git");
+                command
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["check-attr", "export-subst", "--", "file.txt"])
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null");
+                if isolated {
+                    set_empty_attr_source(&mut command, format);
+                }
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{format:?}: {output:?}");
+                String::from_utf8(output.stdout).unwrap()
+            };
+            assert_eq!(check(false), "file.txt: export-subst: set\n");
+            assert_eq!(check(true), "file.txt: export-subst: unspecified\n");
+        }
     }
 
     /// Unit-test modules intentionally construct their own fixture Git
