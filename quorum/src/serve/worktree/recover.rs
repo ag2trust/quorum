@@ -578,7 +578,7 @@ impl WorktreeManager {
             .clone()
             .unwrap_or_else(|| recover.sha.clone());
         if target != head {
-            let mut reset = self.git_cmd(worktree_dir);
+            let mut reset = self.git_checkout_cmd(worktree_dir);
             reset.args(["reset", "--keep", &target]);
             let out = run_git(reset, self.local_timeout, "git reset --keep recover").await?;
             if !out.status.success() {
@@ -641,7 +641,7 @@ impl WorktreeManager {
             .map(|p| String::from_utf8_lossy(p).into_owned())
             .collect();
 
-        let mut pick = self.git_cmd(worktree_dir);
+        let mut pick = self.git_checkout_cmd(worktree_dir);
         pick.env("GIT_AUTHOR_NAME", SNAPSHOT_IDENTITY_NAME)
             .env("GIT_AUTHOR_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
             .env("GIT_COMMITTER_NAME", SNAPSHOT_IDENTITY_NAME)
@@ -680,7 +680,7 @@ impl WorktreeManager {
         worktree_dir: &Path,
         added: &[String],
     ) -> Result<(), String> {
-        let mut reset = self.git_cmd(worktree_dir);
+        let mut reset = self.git_checkout_cmd(worktree_dir);
         reset.args(["reset", "-q", "--hard", "HEAD"]);
         let out = run_git(
             reset,

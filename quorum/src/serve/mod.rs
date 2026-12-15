@@ -5306,9 +5306,13 @@ pub(crate) fn test_commit_identity() -> worktree::CommitIdentity {
 impl ServeConfig {
     /// The daemon's worktree manager. Every production manager comes from
     /// here so branch-sync and remediation/continuation base merges carry the
-    /// identity resolved at startup instead of ambient git config.
+    /// identity resolved at startup instead of ambient git config, and the
+    /// repository's object format, which selects the `GIT_ATTR_SOURCE` empty
+    /// tree of every non-checkout command.
     pub fn worktree_manager(&self) -> WorktreeManager {
-        WorktreeManager::new().with_commit_identity(self.commit_identity.clone())
+        WorktreeManager::new()
+            .with_commit_identity(self.commit_identity.clone())
+            .with_object_format(worktree::repository_object_format(Some(&self.repo_dir)))
     }
 
     /// Per-graph working-children limit bound by both the dispatch listing
@@ -6561,13 +6565,17 @@ async fn fold_late_reviewer_verdict(
                     |r| r.get(0),
                 )
                 .ok()?;
-            let output = quorum_core::git::git_command("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(worktree)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .output()
-                .ok()?;
+            let worktree = Path::new(&worktree);
+            let output = worktree::git_non_checkout_command(
+                "git",
+                worktree::repository_object_format(Some(worktree)),
+            )
+            .args(["rev-parse", "HEAD"])
+            .current_dir(worktree)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .ok()?;
             output
                 .status
                 .success()
@@ -28713,7 +28721,10 @@ async fn remove_branch_sync_branch(
     }
 
     let git = |args: &[&str]| {
-        let mut command = tokio::process::Command::from(quorum_core::git::git_command("git"));
+        let mut command = tokio::process::Command::from(worktree::git_non_checkout_command(
+            "git",
+            wt_mgr.object_format(),
+        ));
         command
             .arg("-C")
             .arg(&config.repo_dir)

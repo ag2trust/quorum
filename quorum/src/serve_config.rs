@@ -939,7 +939,10 @@ pub fn host_global_git_identity(
     envs: &[(&str, &std::ffi::OsStr)],
 ) -> Result<(Option<String>, Option<String>)> {
     let read = |key: &str| -> Result<Option<String>> {
-        let mut command = quorum_core::git::git_command("git");
+        let mut command = crate::serve::worktree::git_non_checkout_command(
+            "git",
+            crate::serve::worktree::repository_object_format(None),
+        );
         command
             .args(["config", "--global", "--get", key])
             .stdin(std::process::Stdio::null());
