@@ -17,15 +17,10 @@ fn cargo_bin(name: &str) -> std::path::PathBuf {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&db, &mut hasher);
-    std::env::temp_dir()
-        .join(format!(
-            "quorum-agent-{:016x}",
-            std::hash::Hasher::finish(&hasher)
-        ))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn init_git_repo(dir: &std::path::Path) {
@@ -965,7 +960,7 @@ fi
         let path = test_command_path(gh_shim.path());
         let sentinel = tempfile::tempdir().unwrap();
         let (runner_hold_reader, runner_hold_writer) = runner_hold_pipe();
-        let mut serve = common::test_daemon_command(cargo_bin("quorum"));
+        let mut serve = common::test_daemon_command(cargo_bin("quorum"), home.path());
         serve
             .env("QUORUM_HOME", home.path())
             .env("QUORUM_REPO", "test/repo")
@@ -1111,7 +1106,7 @@ fi
         std::fs::write(&config_path, &config_contents).unwrap();
         let sentinel = tempfile::tempdir().unwrap();
         let (runner_hold_reader, runner_hold_writer) = runner_hold_pipe();
-        let mut serve = common::test_daemon_command(cargo_bin("quorum"));
+        let mut serve = common::test_daemon_command(cargo_bin("quorum"), self.home.path());
         serve
             .env("QUORUM_HOME", self.home.path())
             .env("QUORUM_REPO", "test/repo")

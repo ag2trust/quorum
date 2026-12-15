@@ -68,7 +68,7 @@ fn serve_boots_and_stops_on_sigint() {
     let sentinel = tempfile::tempdir().unwrap();
     let sentinel_path = sentinel.path().to_string_lossy().to_string();
 
-    let mut child = common::test_daemon_command(cargo_bin())
+    let mut child = common::test_daemon_command(cargo_bin(), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([

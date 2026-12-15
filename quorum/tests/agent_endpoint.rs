@@ -4,8 +4,6 @@ mod common;
 
 use rusqlite::params;
 use serde_json::{json, Value};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -68,7 +66,7 @@ struct ServeProcess {
 impl ServeProcess {
     fn start(home: &Path, repo: &Path, worktrees: &Path, names: &Path, config: &Path) -> Self {
         let fake_agent = cargo_bin("fake-agent");
-        let mut child = common::test_daemon_command(cargo_bin("quorum"))
+        let mut child = common::test_daemon_command(cargo_bin("quorum"), home)
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .args(["serve", "--config"])
@@ -143,14 +141,6 @@ impl Drop for ServeProcess {
             let _ = self.child.wait();
         }
     }
-}
-
-fn endpoint_path(db: &Path) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    db.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("quorum-agent-{:016x}", hasher.finish()))
-        .join("endpoint.sock")
 }
 
 fn write_config(path: &Path) {
@@ -346,7 +336,7 @@ fn daemon_endpoint_is_bounded_authoritative_and_torn_down() {
     let daemon = ServeProcess::start(&home, &repo, &worktrees, &names, &config);
     daemon.wait_for("serving (cap=1)");
     let db = home.join("repos/test__repo/quorum.db");
-    let endpoint = endpoint_path(&db);
+    let endpoint = common::daemon_agent_endpoint(&home, &db);
     let metadata = std::fs::metadata(&endpoint).unwrap();
     assert!(metadata.file_type().is_socket());
     assert!(

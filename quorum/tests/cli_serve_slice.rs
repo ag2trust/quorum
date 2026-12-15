@@ -30,15 +30,10 @@ fn cargo_bin(name: &str) -> std::path::PathBuf {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&db, &mut hasher);
-    std::env::temp_dir()
-        .join(format!(
-            "quorum-agent-{:016x}",
-            std::hash::Hasher::finish(&hasher)
-        ))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn write_names_file(dir: &std::path::Path) -> std::path::PathBuf {
@@ -127,7 +122,7 @@ fn serve_spawns_agent_and_tears_down_on_done() {
     // Start serve with fake-agent
     let sentinel = tempfile::tempdir().unwrap();
     let fake_agent = cargo_bin("fake-agent");
-    let mut child = common::test_daemon_command(cargo_bin("quorum"))
+    let mut child = common::test_daemon_command(cargo_bin("quorum"), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([
@@ -286,7 +281,7 @@ fn sigint_during_work_releases_task_back_to_open() {
 
     let sentinel = tempfile::tempdir().unwrap();
     let fake_agent = cargo_bin("fake-agent");
-    let mut child = common::test_daemon_command(cargo_bin("quorum"))
+    let mut child = common::test_daemon_command(cargo_bin("quorum"), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([

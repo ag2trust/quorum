@@ -173,7 +173,7 @@ fn linked_planner_archive_of_a_signed_head_runs_no_planted_program() {
     )
     .unwrap();
     let daemon_log = root.join("serve.log");
-    let mut serve = common::test_daemon_command(assert_cmd::cargo::cargo_bin("quorum"));
+    let mut serve = common::test_daemon_command(assert_cmd::cargo::cargo_bin("quorum"), &home);
     serve
         .env("QUORUM_HOME", &home)
         .env("QUORUM_REPO", REPO)

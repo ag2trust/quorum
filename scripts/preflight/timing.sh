@@ -92,6 +92,12 @@ FAILED_TEST_LINE = re.compile(rb"^test (\S+) \.\.\. FAILED$")
 MAX_FAILED_TEST_NAMES = 50
 MAX_PARTIAL_LINE_BYTES = 64 * 1024
 
+# Temp-dir entries a Quorum process leaves behind when it is not shut down
+# cleanly: the agent-endpoint locator dir, the run-private gh/git config dirs,
+# and a nested collector root. Test execution must leave none of them in the
+# collector-owned TMPDIR.
+LEAKED_TEMP_PREFIXES = ("quorum-agent-", "quorum-run-", "quorum-preflight-")
+
 ProcessStart = tuple[int, int]
 RetainedProcesses = dict[int, ProcessStart | None]
 
@@ -1951,6 +1957,15 @@ def execute_test_binaries(
     return exec_rc, interrupted_signal, first_failure
 
 
+def leaked_temp_entries(tmp_dir: Path) -> list[str]:
+    """Return the sorted Quorum-owned entry names left in ``tmp_dir``."""
+    try:
+        names = os.listdir(tmp_dir)
+    except FileNotFoundError:
+        return []
+    return sorted(name for name in names if name.startswith(LEAKED_TEMP_PREFIXES))
+
+
 def emit_artifact(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     json.loads(path.read_text())
@@ -2131,14 +2146,33 @@ def collect(args: argparse.Namespace, wrapper_path: str) -> int:
             args.test_timeout_secs,
             args.term_grace_secs,
         )
-        cache_passing_test_results(
-            test_result_cache, cached_results, runnable, executable_hashes
-        )
+        # Any leftover entry blocks result caching, even after a failure:
+        # the leaking binary cannot be attributed, and caching it would hide
+        # the leak from the next preflight. A killed or failed test may
+        # legitimately skip its cleanup, so only a clean run fails the gate.
+        leaks = leaked_temp_entries(Path(os.environ["TMPDIR"]))
+        if not leaks:
+            cache_passing_test_results(
+                test_result_cache, cached_results, runnable, executable_hashes
+            )
         if test_failure is not None:
             first_failure = test_failure
         add_gate("test_execute", now() - t0, exec_rc)
         if interrupted_signal is not None:
             status = 128 + interrupted_signal
+        if leaks and exec_rc == 0 and interrupted_signal is None:
+            shown = leaks[:20]
+            more = len(leaks) - len(shown)
+            print(
+                "preflight timing: test execution leaked "
+                f"{len(leaks)} Quorum temp entr"
+                f"{'y' if len(leaks) == 1 else 'ies'} into TMPDIR: "
+                + ", ".join(shown)
+                + (f" (+{more} more)" if more > 0 else ""),
+                file=sys.stderr,
+                flush=True,
+            )
+            add_gate("test_temp_leak", 0.0, 1)
 
     executed_count, cached_count, not_run_count = test_execution_counts(binaries)
     data = {
@@ -2201,6 +2235,21 @@ def self_test() -> int:
     # wins deterministically.
     assert name == "serde_json", name
     assert is_test is False
+
+    # ---- temp-leak scan ----
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        assert leaked_temp_entries(root / "missing") == []
+        for name in (
+            "quorum-agent-00ff", "quorum-run-gh-config-x",
+            "quorum-run-git-config-y", "quorum-preflight-z",
+            ".tmpABC", "quorum-other",
+        ):
+            (root / name).mkdir()
+        assert leaked_temp_entries(root) == [
+            "quorum-agent-00ff", "quorum-preflight-z",
+            "quorum-run-gh-config-x", "quorum-run-git-config-y",
+        ], leaked_temp_entries(root)
 
     # ---- (4) inherited wrapper composition ----
     wrapper_path = os.path.abspath(__file__)
@@ -2707,9 +2756,29 @@ def main() -> int:
     # here, at the collector boundary, so Cargo, test supervisors, and every
     # test executable inherit the same isolated home even when an individual
     # test forgets to provide one.
-    with tempfile.TemporaryDirectory(prefix="quorum-preflight-") as quorum_home:
+    #
+    # TMPDIR is scoped the same way, so whatever a test process leaves in its
+    # temp dir (std::env::temp_dir and tempfile honour TMPDIR) is removed with
+    # this root instead of accumulating in the shared system temp dir, and
+    # the collector can assert a clean run left no Quorum entries behind.
+    # macOS's per-user temp dir is long enough that a nested endpoint socket
+    # would exceed the Unix socket path limit, so root it in /tmp there.
+    def terminated(signum: int, _frame: object) -> None:
+        # Unwind through the context manager so a TERM/HUP (e.g. a caller's
+        # timeout) still removes the root. SIGINT already raises.
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, terminated)
+    base = "/tmp" if sys.platform == "darwin" else None
+    with tempfile.TemporaryDirectory(prefix="quorum-preflight-", dir=base) as root:
+        quorum_home = os.path.join(root, "home")
+        test_tmp = os.path.join(root, "tmp")
+        os.mkdir(quorum_home, 0o700)
+        os.mkdir(test_tmp, 0o700)
         os.environ["QUORUM_HOME"] = quorum_home
         os.environ["QUORUM_REPO"] = "quorum/preflight"
+        os.environ["TMPDIR"] = test_tmp
         return collect(args, wrapper_path)
 
 

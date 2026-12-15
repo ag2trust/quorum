@@ -17,11 +17,11 @@ fn quorum_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("quorum")
 }
 
-fn endpoint_path(db: &Path) -> PathBuf {
+/// The endpoint `Daemon::start` serves for `db`; its TMPDIR is `home`.
+fn endpoint_path(home: &Path, db: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     db.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("quorum-agent-{:016x}", hasher.finish()))
+    home.join(format!("quorum-agent-{:016x}", hasher.finish()))
         .join("endpoint.sock")
 }
 
@@ -105,6 +105,9 @@ impl Daemon {
     fn start(home: &Path, repo: &Path, worktrees: &Path, names: &Path, config: &Path) -> Self {
         let mut child = Command::new(quorum_bin())
             .env("QUORUM_HOME", home)
+            // Scope the daemon temp dir (endpoint locator, run config) to the
+            // test home so a killed daemon leaves nothing in the system temp dir.
+            .env("TMPDIR", home)
             .env("QUORUM_REPO", "test/repo")
             .args(["serve", "--config"])
             .arg(config)
@@ -476,7 +479,7 @@ fn stdio_shell_is_tools_only_live_scoped_and_performs_no_github_work() {
     let daemon = Daemon::start(&home, &repo, &worktrees, &names, &config);
     daemon.wait_for("serving (cap=1)");
     let db = home.join("repos/test__repo/quorum.db");
-    let endpoint = endpoint_path(&db);
+    let endpoint = endpoint_path(&home, &db);
     install_fixtures(&db);
 
     let mut worker = McpProcess::start(&endpoint, "worker-cap", "Worker");

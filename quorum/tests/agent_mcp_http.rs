@@ -24,11 +24,11 @@ fn quorum_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("quorum")
 }
 
-fn endpoint_path(db: &Path) -> PathBuf {
+/// The endpoint `Daemon::start` serves for `db`; its TMPDIR is `home`.
+fn endpoint_path(home: &Path, db: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     db.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("quorum-agent-{:016x}", hasher.finish()))
+    home.join(format!("quorum-agent-{:016x}", hasher.finish()))
         .join("endpoint.sock")
 }
 
@@ -102,6 +102,9 @@ impl Daemon {
         }
         let mut child = command
             .env("QUORUM_HOME", home)
+            // Scope the daemon temp dir (endpoint locator, run config) to the
+            // test home so a killed daemon leaves nothing in the system temp dir.
+            .env("TMPDIR", home)
             .env("QUORUM_REPO", "test/repo")
             .args(["serve", "--config"])
             .arg(config)
@@ -517,7 +520,7 @@ fn http_listener_derives_authority_per_request_and_signals_the_daemon() {
     let daemon = Daemon::start(&home, &repo, &worktrees, &names, &config);
     daemon.wait_for("serving (cap=1)");
     let db = home.join("repos/test__repo/quorum.db");
-    let endpoint = endpoint_path(&db);
+    let endpoint = endpoint_path(&home, &db);
     install_fixtures(&db);
 
     // The listener's own environment names a different live run. No request
@@ -1628,7 +1631,7 @@ fn pull_request_read_and_comment_run_through_the_daemon_executor() {
         Daemon::start_with_env(&home, &repo, &worktrees, &names, &config, &[("PATH", path)]);
     daemon.wait_for("serving (cap=1)");
     let db = home.join("repos/test__repo/quorum.db");
-    let endpoint = endpoint_path(&db);
+    let endpoint = endpoint_path(&home, &db);
     install_fixtures(&db);
     // The adapter holds no credential and never runs `gh` itself.
     let shell = HttpShell::start(&endpoint, &[("GH_TOKEN", "must-not-be-used")]);
@@ -1851,7 +1854,7 @@ fn thread_reply_and_resolve_run_through_the_daemon_executor() {
         Daemon::start_with_env(&home, &repo, &worktrees, &names, &config, &[("PATH", path)]);
     daemon.wait_for("serving (cap=1)");
     let db = home.join("repos/test__repo/quorum.db");
-    let endpoint = endpoint_path(&db);
+    let endpoint = endpoint_path(&home, &db);
     install_fixtures(&db);
     // The worker's task now has the reviewer's PR: a rework worker.
     quorum_core::db::open(&db)
@@ -2036,7 +2039,7 @@ fn pending_review_publishes_one_comment_review_through_the_daemon_executor() {
         Daemon::start_with_env(&home, &repo, &worktrees, &names, &config, &[("PATH", path)]);
     daemon.wait_for("serving (cap=1)");
     let db = home.join("repos/test__repo/quorum.db");
-    let endpoint = endpoint_path(&db);
+    let endpoint = endpoint_path(&home, &db);
     install_fixtures(&db);
     {
         // The reviewer was launched at the feature commit against `main`.
