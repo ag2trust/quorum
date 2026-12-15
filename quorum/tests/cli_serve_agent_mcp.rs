@@ -39,7 +39,7 @@ fn init_git_repo(dir: &Path) {
         let mut command = Command::new("git");
         command.arg("-C").arg(dir).args(&args);
         if args[0] == "remote" {
-            command.arg(dir);
+            command.arg(format!("file://{}", dir.display()));
         }
         assert!(command.status().unwrap().success());
     }

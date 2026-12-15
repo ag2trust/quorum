@@ -1876,8 +1876,21 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                             .join("logs")
                     }),
             );
+            // The daemon push URL is resolved and rewrite-checked once, here;
+            // no push ever reads a worktree's `remote.origin.url`.
+            let push_url = serve_config::resolve_push_url(
+                &workspace,
+                std::path::Path::new(&r_repo_dir.value),
+                state_dir,
+            )?;
+            eprintln!(
+                "quorum serve: push URL {} ({})",
+                push_url.url.as_str(),
+                push_url.source
+            );
             if workspace.mode == quorum_core::git::WorkspaceMode::Clone {
                 clone_mode_startup(
+                    &push_url.url,
                     &workspace,
                     state_dir,
                     std::path::Path::new(&r_repo_dir.value),
@@ -1951,6 +1964,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 review_publication: None,
                 external_runner,
                 commit_identity: commit_identity.identity,
+                push_url: Some(push_url.url.as_str().to_string()),
             };
             Ok(serve::run_serve(config, agent_mcp)?)
         }
@@ -2621,11 +2635,12 @@ fn main() {
     }
 }
 
-/// Clone-mode startup (behind `--incomplete-clone-mode`): resolve the remote
-/// URL (configured or derived from `<repo_dir>/.git/config`; a rejection is
-/// exit 2), create the private repository when absent, and verify it. A
-/// tampered or misplaced private repository is exit 3.
+/// Clone-mode startup (behind `--incomplete-clone-mode`): with the remote URL
+/// already resolved by `serve_config::resolve_push_url`, create the private
+/// repository when absent, and verify it. A tampered or misplaced private
+/// repository is exit 3.
 fn clone_mode_startup(
+    remote_url: &quorum_core::private_repo::RemoteUrl,
     workspace: &serve_config::WorkspaceSettings,
     state_dir: &std::path::Path,
     repo_dir: &std::path::Path,
@@ -2633,14 +2648,10 @@ fn clone_mode_startup(
     log_dir: &std::path::Path,
 ) -> Result<()> {
     use quorum_core::git::{HardenedGit, ObjectFormat, WorkspaceMode};
-    use quorum_core::private_repo::{derive_remote_url, PrivateRepo, VerifyPaths};
+    use quorum_core::private_repo::{PrivateRepo, VerifyPaths};
 
-    let (remote_url, remote_source) = match &workspace.remote_url {
-        Some(url) => (url.clone(), "serve config"),
-        None => (derive_remote_url(repo_dir)?, "derived from repo_dir"),
-    };
     eprintln!(
-        "quorum serve: clone workspace mode (incomplete, test-only): remote_url {} ({remote_source})",
+        "quorum serve: clone workspace mode (incomplete, test-only): remote_url {}",
         remote_url.as_str()
     );
     let hardened = HardenedGit::startup("git", state_dir, WorkspaceMode::Clone)?;
