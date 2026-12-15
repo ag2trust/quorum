@@ -120,6 +120,7 @@ replace_prepare_tree() {
     git add README.md src/payload.txt
     git -c user.email=verify@example.invalid -c user.name=verify \
       commit -q -m "replacement fixture"
+    git remote add origin file:///data/repos/project
     printf "operator scratch\n" >/data/worktrees/operator-scratch/notes.txt
     printf "operator log before replacement\n" \
       >/data/quorum/logs/operator.log
