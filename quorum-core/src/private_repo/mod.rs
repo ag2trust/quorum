@@ -5,7 +5,7 @@
 //! `docs/2026-11-12-sandboxed-workspace-implementation-plan.md`. This module
 //! carries `remote_url` validation and derivation ([`url`]), and
 //! [`PrivateRepo`]: create, startup verification ([`verify`]), `resolve`, and
-//! `is_ancestor`, and the hardened transport fetches ([`fetch`]).
+//! `is_ancestor`, `tree_entry`, and the hardened transport fetches ([`fetch`]).
 //!
 //! Every local git process on the private repository runs through the
 //! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
@@ -217,6 +217,48 @@ impl PrivateRepo {
         }
     }
 
+    /// The entry named exactly `name` directly inside the tree of `treeish`
+    /// (a full object name of a commit or tree), or `None` if the tree has no
+    /// such entry. One `ls-tree` per call; `name` is a single path component
+    /// passed as a `:(literal)` pathspec, so no pathspec magic or wildcard
+    /// applies to it. A missing `treeish` is an error.
+    pub fn tree_entry(&self, treeish: &str, name: &str) -> Result<Option<TreeEntry>> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(QuorumError::BadInput(format!(
+                "invalid tree entry name {name:?}"
+            )));
+        }
+        let command = self
+            .git
+            .command("ls-tree")
+            .arg("-z")
+            .sha(treeish)?
+            .data(format!(":(literal){name}"));
+        let guard = self.guard();
+        let output = self.run_checked(&guard, "ls-tree", command)?;
+        drop(guard);
+        for record in output.stdout.split(|byte| *byte == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let entry = parse_ls_tree_record(record).ok_or_else(|| {
+                QuorumError::Io(format!(
+                    "ls-tree printed an unexpected record {:?}",
+                    String::from_utf8_lossy(record)
+                ))
+            })?;
+            if entry.0 == name.as_bytes() {
+                return Ok(Some(entry.1));
+            }
+        }
+        Ok(None)
+    }
+
     /// Acquire the manager mutex. A poisoned lock guards no data, so it is
     /// taken over rather than propagated.
     fn guard(&self) -> MutexGuard<'_, ()> {
@@ -243,6 +285,47 @@ impl PrivateRepo {
         }
         Ok(output)
     }
+}
+
+/// One tree entry as `ls-tree` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    /// The octal mode, e.g. `040000`, `100644`, `120000`, `160000`.
+    pub mode: String,
+    pub oid: String,
+}
+
+impl TreeEntry {
+    pub const TREE: &'static str = "040000";
+    pub const SYMLINK: &'static str = "120000";
+    pub const GITLINK: &'static str = "160000";
+
+    pub fn is_regular_file(&self) -> bool {
+        self.mode == "100644" || self.mode == "100755"
+    }
+}
+
+/// `<mode> SP <type> SP <oid> TAB <name>` (one `ls-tree -z` record).
+fn parse_ls_tree_record(record: &[u8]) -> Option<(&[u8], TreeEntry)> {
+    let tab = record.iter().position(|byte| *byte == b'\t')?;
+    let (meta, name) = (&record[..tab], &record[tab + 1..]);
+    let meta = std::str::from_utf8(meta).ok()?;
+    let mut fields = meta.split(' ');
+    let (mode, _kind, oid) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some()
+        || mode.len() != 6
+        || !mode.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+        || validate_sha(oid).is_err()
+    {
+        return None;
+    }
+    Some((
+        name,
+        TreeEntry {
+            mode: mode.to_string(),
+            oid: oid.to_string(),
+        },
+    ))
 }
 
 /// Refuse a revision git cannot receive as one argument.
