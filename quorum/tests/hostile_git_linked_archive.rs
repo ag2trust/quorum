@@ -214,12 +214,13 @@ fn linked_planner_archive_of_a_signed_head_runs_no_planted_program() {
         if let Some(failed) = failed {
             panic!("planner view was not built: {failed}");
         }
-        let graph: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+        let graph: Option<String> = conn
             .query_row(
-                "SELECT state,frozen_base_sha,hold_code,hold_summary
+                "SELECT state||' base='||COALESCE(frozen_base_sha,'-')||' hold='||
+                        COALESCE(hold_code,'-')||': '||COALESCE(hold_summary,'-')
                  FROM task_decompositions WHERE source_task_id=1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| row.get(0),
             )
             .ok();
         let attempts: Vec<String> = conn
