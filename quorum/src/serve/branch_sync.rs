@@ -601,6 +601,14 @@ async fn publish_prepared(
         .open_existing_sync_worktree(&config.repo_dir, &worktree, branch)
         .await?;
     worktrees.verify_head_sha(&worktree, merge_sha).await?;
+    // LFS use in the target or the merge refuses the sync before any push.
+    super::lfs_detect::ensure_no_lfs(
+        &super::lfs_detection_scope(&config.repo_dir),
+        worktrees.object_format(),
+        &format!("refs/remotes/origin/{}", sync.target_branch),
+        merge_sha,
+    )
+    .await?;
     let pushed = worktrees
         .push_new_branch(&worktree, branch, merge_sha)
         .await?;
