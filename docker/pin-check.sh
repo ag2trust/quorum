@@ -9,8 +9,9 @@
 #     or an earlier build stage; variable image references are refused;
 #   - apt-get/apt install of a package in PINNED_APT_PACKAGES must carry
 #     `=version`, and a `${VAR}` version needs a nonempty `ARG VAR=` default;
-#   - CODEX_VERSION must default to an exact x.y.z release and CODEX_SHA256
-#     to a 64-hex, non-placeholder digest.
+#   - CODEX_VERSION and GH_VERSION must each default to an exact x.y.z
+#     release, and CODEX_SHA256 and GH_SHA256 to a 64-hex, non-placeholder
+#     digest.
 # Workflow mode (each extra argument): every `uses:` must be a local `./`
 # action, a `docker://` image pinned by @sha256, or `owner/repo[/path]@<sha>`
 # with a full 40-hex commit SHA.
@@ -18,7 +19,7 @@
 # Exit codes: 0 pinned · 1 mutable input found · 2 usage/unreadable input.
 set -eu
 
-PINNED_APT_PACKAGES="ca-certificates git gh tini"
+PINNED_APT_PACKAGES="ca-certificates git tini"
 
 usage() {
   printf 'usage: %s [--dockerfile PATH] [WORKFLOW_FILE...]\n' "$0" >&2
@@ -115,6 +116,13 @@ function check_run(line, text,    n, t, i, j, installing, name, value, eq, var) 
     }
   }
 }
+function check_pinned_release(version_var, sha_var,    sha) {
+  if (!(version_var in argdef) || argdef[version_var] !~ /^[0-9]+\.[0-9]+\.[0-9]+$/)
+    fail(NR, version_var " must default to an exact x.y.z release")
+  sha = argdef[sha_var]
+  if (!is_hex(sha, 64)) fail(NR, sha_var " must default to a 64-hex digest")
+  else if (sha ~ /^0+$/) fail(NR, sha_var " is an all-zero placeholder")
+}
 function instruction(line, text,    kw) {
   sub(/^[ \t]+/, "", text)
   kw = toupper(text)
@@ -152,11 +160,8 @@ BEGIN {
 }
 END {
   if (pending != "") instruction(start, pending)
-  if (!("CODEX_VERSION" in argdef) || argdef["CODEX_VERSION"] !~ /^[0-9]+\.[0-9]+\.[0-9]+$/)
-    fail(NR, "CODEX_VERSION must default to an exact x.y.z release")
-  sha = argdef["CODEX_SHA256"]
-  if (!is_hex(sha, 64)) fail(NR, "CODEX_SHA256 must default to a 64-hex digest")
-  else if (sha ~ /^0+$/) fail(NR, "CODEX_SHA256 is an all-zero placeholder")
+  check_pinned_release("CODEX_VERSION", "CODEX_SHA256")
+  check_pinned_release("GH_VERSION", "GH_SHA256")
   exit bad
 }
 ' "$dockerfile" || status=1

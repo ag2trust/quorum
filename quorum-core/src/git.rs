@@ -1521,6 +1521,103 @@ mod tests {
         );
     }
 
+    /// Unit-test modules intentionally construct their own fixture Git
+    /// commands. Each top-level `#[cfg(test)] mod … {` block, through its
+    /// rustfmt column-0 closing brace, is blanked; line numbers are kept.
+    fn production_part(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut lines = source.lines().peekable();
+        let mut in_test_module = false;
+        while let Some(line) = lines.next() {
+            if !in_test_module
+                && line == "#[cfg(test)]"
+                && lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with("mod ") && next.ends_with(" {"))
+            {
+                in_test_module = true;
+            }
+            if !in_test_module {
+                out.push_str(line);
+            } else if line == "}" {
+                in_test_module = false;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Modules that may give a process `-C` or `current_dir`. Every entry is
+    /// an exact workspace-relative file, except the private-repository
+    /// module, which is one directory. Nothing here is a pattern: a new module
+    /// must be added by name.
+    const WORKING_DIRECTORY_ALLOWLIST: &[&str] = &[
+        // The private-repository module (clone mode).
+        "quorum-core/src/private_repo/",
+        // The local launcher's export step (plan slice 11; not yet written).
+        "quorum/src/serve/export.rs",
+        // Existing linked-worktree git/gh call sites, audited on this base.
+        "quorum/src/serve/agent_endpoint.rs",
+        "quorum/src/serve/merge.rs",
+        "quorum/src/serve/mod.rs",
+        "quorum/src/serve/repository_service.rs",
+        "quorum/src/serve/worktree.rs",
+        // Provider adapters (the local launcher). They start the provider
+        // CLI, not git or gh, with `current_dir(workspace)`; codex's own
+        // `-C` names the workspace. The spec's launcher seam keeps both.
+        "quorum/src/serve/agent.rs",
+        "quorum/src/serve/codex_agent.rs",
+        "quorum/src/serve/external_agent.rs",
+        "quorum/src/serve/grok_agent.rs",
+    ];
+
+    /// Exact sites outside the allowlist whose working directory is the fixed
+    /// empty directory, never a repository. Each must occur exactly once.
+    const EMPTY_DIRECTORY_SITES: &[(&str, &str)] = &[
+        ("quorum-core/src/git.rs", ".current_dir(self.cwd)"),
+        (
+            "quorum/src/github_credentials.rs",
+            ".current_dir(empty.path())",
+        ),
+        (
+            "quorum/src/github_credentials_command.rs",
+            ".current_dir(empty.path())",
+        ),
+    ];
+
+    /// Reports every `-C` argument or `current_dir` call in the production
+    /// part of `source`, a file at workspace-relative `path`, unless the file
+    /// is allowlisted. Any production `-C` or `current_dir` call is reported,
+    /// not only one textually tied to git or gh, so a git process built from
+    /// a variable program cannot evade the scan.
+    fn working_directory_violations(path: &str, source: &str) -> Vec<String> {
+        if WORKING_DIRECTORY_ALLOWLIST.iter().any(|allowed| {
+            path == *allowed || (allowed.ends_with('/') && path.starts_with(allowed))
+        }) {
+            return Vec::new();
+        }
+        let mut production = production_part(source);
+        for (site_path, site) in EMPTY_DIRECTORY_SITES {
+            if *site_path == path {
+                assert_eq!(
+                    production.matches(site).count(),
+                    1,
+                    "empty-directory site {site} in {path} must occur exactly once"
+                );
+                production = production.replacen(site, "", 1);
+            }
+        }
+        let mut violations = Vec::new();
+        for (index, line) in production.lines().enumerate() {
+            for needle in ["\"-C\"", ".current_dir(", "Command::current_dir("] {
+                if line.contains(needle) {
+                    violations.push(format!("{path}:{}: {needle}", index + 1));
+                }
+            }
+        }
+        violations
+    }
+
     #[test]
     fn production_git_commands_use_the_shared_constructor() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -1528,11 +1625,10 @@ mod tests {
         production_sources(&workspace.join("quorum-core/src"), &mut sources);
         production_sources(&workspace.join("quorum/src"), &mut sources);
 
+        let mut violations = Vec::new();
         for source_path in sources {
             let source = std::fs::read_to_string(&source_path).unwrap();
-            // Unit-test modules intentionally construct their own fixture Git
-            // commands. Production source precedes the module in this project.
-            let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let production = production_part(&source);
             for bypass in [
                 "Command::new(\"git\")",
                 "Command::new(git_bin)",
@@ -1544,7 +1640,71 @@ mod tests {
                     source_path.display()
                 );
             }
+            let relative = source_path.strip_prefix(workspace).unwrap();
+            violations.extend(working_directory_violations(
+                relative.to_str().unwrap(),
+                &source,
+            ));
         }
+        assert!(
+            violations.is_empty(),
+            "production -C/current_dir outside the allowlist:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn working_directory_scan_rejects_planted_sites_outside_the_allowlist() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        // A fixture copy of a real module outside the linked-worktree list.
+        let path = "quorum/src/serve/cleanup.rs";
+        assert!(!WORKING_DIRECTORY_ALLOWLIST.contains(&path));
+        let source = std::fs::read_to_string(workspace.join(path)).unwrap();
+        assert_eq!(
+            working_directory_violations(path, &source),
+            Vec::<String>::new()
+        );
+
+        let plant = |planted: &str| {
+            let (production, tests) = source.split_once("#[cfg(test)]\nmod tests {").unwrap();
+            format!(
+                "{production}\nfn planted() {{\n{planted}\n}}\n#[cfg(test)]\nmod tests {{{tests}"
+            )
+        };
+        for (planted, needle) in [
+            (
+                "    let _ = git_command(\"git\").arg(\"-C\").arg(dir).output();",
+                "\"-C\"",
+            ),
+            (
+                "    let _ = git_command(\"git\").current_dir(dir).output();",
+                ".current_dir(",
+            ),
+            (
+                "    let _ = Command::new(\"gh\").args([\"-C\", dir]).output();",
+                "\"-C\"",
+            ),
+        ] {
+            let violations = working_directory_violations(path, &plant(planted));
+            assert_eq!(violations.len(), 1, "{planted}: {violations:?}");
+            assert!(violations[0].starts_with(&format!("{path}:")));
+            assert!(violations[0].ends_with(needle), "{violations:?}");
+        }
+
+        // The same plant in an allowlisted linked-worktree module passes, and
+        // the allowlist does not admit a sibling by pattern.
+        let planted = plant("    let _ = git_command(\"git\").current_dir(dir).output();");
+        assert!(working_directory_violations("quorum/src/serve/worktree.rs", &planted).is_empty());
+        assert!(
+            working_directory_violations("quorum-core/src/private_repo/fetch.rs", &planted)
+                .is_empty()
+        );
+        assert!(
+            !working_directory_violations("quorum/src/serve/worktree2.rs", &planted).is_empty()
+        );
+        assert!(
+            !working_directory_violations("quorum/src/serve/worktree/new.rs", &planted).is_empty()
+        );
     }
 
     fn mode(path: &Path) -> u32 {

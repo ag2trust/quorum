@@ -1177,8 +1177,12 @@ impl GhMergeExecutor {
         let (run_id, job_id) = resolve_failed_job_ids(&json, head_sha, job_name)?;
 
         let endpoint = format!("repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs");
+        // `--allow-escape-sequences` is required: `gh` otherwise refuses to
+        // print a log containing ANSI/terminal escape sequences (common in
+        // colored CI output), and `quorum_core::ci_digest::digest_job_log`
+        // is the sanitizer that strips them before the digest is built.
         let log_cmd = self
-            .build_gh_api_cmd(&["api", &endpoint], repo_dir)
+            .build_gh_api_cmd(&["api", &endpoint, "--allow-escape-sequences"], repo_dir)
             .map_err(CiDigestFetchError::GhNotRun)?;
         let log = run_gh_bounded(log_cmd, deadline, timeout, |stdout| {
             quorum_core::ci_digest::digest_job_log(std::io::BufReader::new(stdout))
@@ -4588,10 +4592,54 @@ exit "$code"
         );
         assert_eq!(
             calls[1].argv,
-            ["api", "repos/{owner}/{repo}/actions/jobs/888/logs"]
+            [
+                "api",
+                "repos/{owner}/{repo}/actions/jobs/888/logs",
+                "--allow-escape-sequences"
+            ]
         );
         assert_eq!(calls[1].gh_repo_env, "owner/repo", "repo via GH_REPO");
         assert_no_repo_flag_or_secret(&calls);
+    }
+
+    /// `gh api` with `--allow-escape-sequences` can print a raw log with
+    /// CSI/OSC sequences (real colored CI output); the digest built from it
+    /// must carry the log's error lines and no ESC (0x1b) byte.
+    #[cfg(unix)]
+    #[test]
+    fn fetch_failed_job_digest_strips_escape_sequences_from_colored_logs() {
+        let (gh, exec) = digest_fixture(Some("owner/repo"));
+        gh.respond(
+            "rollup",
+            &rollup_json(
+                DIGEST_HEAD,
+                Some("https://github.com/owner/repo/actions/runs/777/job/888"),
+            ),
+            0,
+        );
+        gh.respond(
+            "logs",
+            "2026-01-01T00:00:00.0000000Z \x1b[31merror[E0308]: mismatched types\x1b[0m\n\
+             2026-01-01T00:00:00.0000000Z \x1b]8;;https://x\x07##[error]Process completed with exit code 1.\x1b]8;;\x1b\\\n",
+            0,
+        );
+
+        let fetched = exec
+            .fetch_failed_job_digest(9, Path::new("/tmp"), DIGEST_HEAD, "container")
+            .unwrap();
+        let rendered = quorum_core::ci_digest::render_digest(
+            &fetched.digest,
+            "container",
+            fetched.run_id,
+            fetched.job_id,
+        );
+        assert!(rendered.contains("mismatched types"), "{rendered}");
+        assert!(
+            rendered.contains("Process completed with exit code 1."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('\u{1b}'), "{rendered}");
+        assert!(!rendered.contains('\u{9b}'), "{rendered}");
     }
 
     #[cfg(unix)]

@@ -1073,7 +1073,15 @@ fn gh_args(
             args
         }
         // Run only after the job is proven a failed check on the PR head.
-        RepositoryRequest::GetJobLogs { job_id } => api(format!("actions/jobs/{job_id}/logs")),
+        // `--allow-escape-sequences` is required: `gh` otherwise refuses to
+        // print a log containing ANSI/terminal escape sequences (common in
+        // colored CI output), and `quorum_core::ci_digest` is the sanitizer
+        // that strips them before the excerpt ever reaches an agent.
+        RepositoryRequest::GetJobLogs { job_id } => {
+            let mut args = api(format!("actions/jobs/{job_id}/logs"));
+            args.push("--allow-escape-sequences".to_string());
+            args
+        }
         RepositoryRequest::AddIssueComment { .. } => {
             post(format!("repos/{repo}/issues/{n}/comments"))
         }
@@ -4211,7 +4219,11 @@ mod tests {
         );
         assert_eq!(
             gh_args(&slug, pr(9), &RepositoryRequest::GetJobLogs { job_id: 42 }),
-            ["api", "repos/acme/widgets/actions/jobs/42/logs"]
+            [
+                "api",
+                "repos/acme/widgets/actions/jobs/42/logs",
+                "--allow-escape-sequences"
+            ]
         );
         assert_eq!(gh_input(&checks), None);
     }
@@ -4402,6 +4414,59 @@ esac"#;
             assert_eq!(error.kind, RepositoryErrorKind::PermanentFailure);
             assert!(!dir.path().join("log-endpoint").exists());
         }
+    }
+
+    /// `gh api --allow-escape-sequences` can return a raw log with CSI/OSC
+    /// sequences (real colored CI output); the excerpt built from it must
+    /// carry the log's error lines and no ESC (0x1b) byte.
+    #[tokio::test]
+    async fn job_logs_strip_escape_sequences_from_colored_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeCredentialSource::token(SECRET));
+        std::fs::write(
+            dir.path().join("rollup.json"),
+            rollup_json(
+                SHA,
+                &[
+                    actions_check("lint", "SUCCESS", 1),
+                    actions_check("test", "FAILURE", 2),
+                ],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("log.txt"),
+            "2026-01-01T00:00:00.0000000Z \x1b[31merror[E0308]: mismatched types\x1b[0m\n\
+             2026-01-01T00:00:00.0000000Z \x1b]8;;https://x\x07##[error]Process completed with exit code 1.\x1b]8;;\x1b\\\n",
+        )
+        .unwrap();
+        let body = r#"case "$1" in
+pr) cat "$(dirname "$0")/rollup.json" ;;
+api) echo "$2" > "$(dirname "$0")/log-endpoint"
+     cat "$(dirname "$0")/log.txt" ;;
+esac"#;
+        let service = service(
+            &source,
+            script(dir.path(), body),
+            Duration::from_secs(30),
+            DEFAULT_RESPONSE_BYTE_LIMIT,
+        );
+        let target = target(dir.path());
+        let RepositoryResponse::PullRequestRead(result) = service
+            .execute(&target, pr(9), &RepositoryRequest::GetJobLogs { job_id: 2 })
+            .await
+            .unwrap()
+        else {
+            panic!("not a read result")
+        };
+        let excerpt = result["excerpt"].as_str().unwrap();
+        assert!(excerpt.contains("mismatched types"), "{excerpt}");
+        assert!(
+            excerpt.contains("Process completed with exit code 1."),
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains('\u{1b}'), "{excerpt}");
+        assert!(!excerpt.contains('\u{9b}'), "{excerpt}");
     }
 
     #[tokio::test]

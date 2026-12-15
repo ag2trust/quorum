@@ -13,6 +13,7 @@ mod config;
 mod coordinator;
 mod external_runner_spec;
 mod github_credentials;
+mod github_credentials_command;
 mod graph_blocker;
 mod input;
 mod orchestrator_mcp;
@@ -113,6 +114,15 @@ primary = 100
 
 ## Merge
 # merge_token_file = \"/path/to/token\"
+
+## GitHub credential command (optional; mutually exclusive with merge_token_file)
+## An issuer that prints a short-lived token. Each daemon gh call runs it with
+## this argv plus one appended operation word (`pr` for every gh call); no shell,
+## cleared env (fixed PATH, LANG=C), stdin /dev/null. The first stdout line is
+## the token. Any failure fails that operation: no fallback to gh auth.
+## One identity then serves publication and merge.
+# github_credential_command = [\"/absolute/path/to/issuer\", \"--some-flag\"]
+# github_credential_timeout_secs = 20 # range: 1..=60
 # merge_checks_timeout_secs = 900
 # merge_checks_poll_secs = 30 # minimum: 30 seconds
 # required_jobs = [\"ci\"]
@@ -1479,6 +1489,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             merge_cmd,
             merge_checks_cmd,
             merge_mergeability_cmd,
+            incomplete_clone_mode,
             merge_checks_timeout_secs,
             merge_checks_poll_secs,
             no_bare_agent,
@@ -1576,6 +1587,16 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             // Routing is a coherent hard cutover: even an absent default file
             // must fail before the daemon can claim work.
             serve_config::validate_model_routing(&file_cfg)?;
+            // Clone workspace mode is incomplete: reachable only behind the
+            // hidden test-only gate. Linked-worktree stays the default.
+            let workspace = serve_config::resolve_workspace(&file_cfg)?;
+            if workspace.mode == quorum_core::git::WorkspaceMode::Clone && !incomplete_clone_mode {
+                return Err(QuorumError::Usage(
+                    "workspace_mode = \"clone\" is not available yet; use the default \
+                     \"linked-worktree\""
+                        .into(),
+                ));
+            }
 
             let r_repo_dir = resolve_str(repo_dir.as_deref(), file_cfg.repo_dir.as_deref(), "");
             if r_repo_dir.value.is_empty() {
@@ -1600,6 +1621,19 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 merge_token_file.as_deref(),
                 file_cfg.merge_token_file.as_deref(),
             );
+            // Checked against the merge token file resolved from flag or file,
+            // so `--merge-token-file` plus a configured command is refused too.
+            let r_github_credential_command = serve_config::resolve_github_credential_command(
+                &file_cfg,
+                r_merge_token.value.as_deref(),
+            )?;
+            if r_github_credential_command.is_some() && merge_cmd.is_some() {
+                // The `--merge-cmd` test executor has no credential source of
+                // its own; refusing keeps every daemon `gh` call on the command.
+                return Err(QuorumError::Usage(
+                    "github_credential_command cannot be combined with --merge-cmd".into(),
+                ));
+            }
             let r_no_bare = resolve_bool(no_bare_agent, file_cfg.no_bare_agent, true);
             let r_max_turn_tokens = resolve_opt(max_turn_tokens, file_cfg.max_turn_tokens);
             let r_max_task_tokens = resolve_opt(max_task_tokens, file_cfg.max_task_tokens);
@@ -1818,22 +1852,13 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                         mergeability_cmd: merge_mergeability_cmd,
                     })
                 } else {
+                    let (credentials, publication_credentials) = serve_github_credentials(
+                        r_github_credential_command,
+                        r_merge_token.value.as_deref(),
+                    );
                     std::sync::Arc::new(serve::merge::GhMergeExecutor {
-                        credentials: std::sync::Arc::new(
-                            github_credentials::LocalDefaultCredentialSource::new(
-                                r_merge_token.value.map(std::path::PathBuf::from),
-                            ),
-                        ),
-                        // PR authoring stays on the publishing identity (the
-                        // token gh itself would use), never the merge token.
-                        // When no merge_token_file is configured, this makes
-                        // publication and merge the same identity: GhMergeExecutor
-                        // detects that per PR (viewerDidAuthor) and runs
-                        // one-identity mode, posting a COMMENT verdict instead
-                        // of a formal APPROVE/REQUEST_CHANGES review.
-                        publication_credentials: std::sync::Arc::new(
-                            github_credentials::LocalDefaultCredentialSource::new(None),
-                        ),
+                        credentials,
+                        publication_credentials,
                         gh_repo: Some(gh_repo.as_str().to_string()),
                         base_branch: r_base_branch.value.clone(),
                         self_update_branch: r_self_update_branch.value.clone(),
@@ -1851,6 +1876,15 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                             .join("logs")
                     }),
             );
+            if workspace.mode == quorum_core::git::WorkspaceMode::Clone {
+                clone_mode_startup(
+                    &workspace,
+                    state_dir,
+                    std::path::Path::new(&r_repo_dir.value),
+                    std::path::Path::new(&r_wt.value),
+                    resolved_log_dir.as_deref().unwrap_or(state_dir),
+                )?;
+            }
             let resolved_self_repo = if r_self_update.value {
                 r_self_repo
                     .value
@@ -2587,12 +2621,169 @@ fn main() {
     }
 }
 
+/// Clone-mode startup (behind `--incomplete-clone-mode`): resolve the remote
+/// URL (configured or derived from `<repo_dir>/.git/config`; a rejection is
+/// exit 2), create the private repository when absent, and verify it. A
+/// tampered or misplaced private repository is exit 3.
+fn clone_mode_startup(
+    workspace: &serve_config::WorkspaceSettings,
+    state_dir: &std::path::Path,
+    repo_dir: &std::path::Path,
+    worktree_base: &std::path::Path,
+    log_dir: &std::path::Path,
+) -> Result<()> {
+    use quorum_core::git::{HardenedGit, ObjectFormat, WorkspaceMode};
+    use quorum_core::private_repo::{derive_remote_url, PrivateRepo, VerifyPaths};
+
+    let (remote_url, remote_source) = match &workspace.remote_url {
+        Some(url) => (url.clone(), "serve config"),
+        None => (derive_remote_url(repo_dir)?, "derived from repo_dir"),
+    };
+    eprintln!(
+        "quorum serve: clone workspace mode (incomplete, test-only): remote_url {} ({remote_source})",
+        remote_url.as_str()
+    );
+    let hardened = HardenedGit::startup("git", state_dir, WorkspaceMode::Clone)?;
+    let path = workspace
+        .private_repo
+        .clone()
+        .unwrap_or_else(|| state_dir.join(serve_config::PRIVATE_REPO_DIR_NAME));
+    let repo = match std::fs::symlink_metadata(&path) {
+        Ok(_) => PrivateRepo::open(&hardened, &path, ObjectFormat::Sha1),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let repo = PrivateRepo::create(&hardened, &path, ObjectFormat::Sha1)?;
+            eprintln!(
+                "quorum serve: created private repository {}",
+                path.display()
+            );
+            repo
+        }
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "inspect private repository {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    repo.verify(&VerifyPaths {
+        repo_dir: repo_dir.to_path_buf(),
+        worktree_base: worktree_base.to_path_buf(),
+        log_dir: log_dir.to_path_buf(),
+        staging_dir: worktree_base.join(CLONE_STAGING_DIR_NAME),
+    })?;
+    eprintln!(
+        "quorum serve: verified private repository {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Staging directory for clone-mode workspaces, inside `worktree_base` so the
+/// no-replace handover rename stays on one filesystem.
+const CLONE_STAGING_DIR_NAME: &str = ".staging";
+
+/// A GitHub credential source shared across daemon `gh` consumers.
+type SharedGithubCredentials = std::sync::Arc<dyn github_credentials::GithubCredentialSource>;
+
+/// The serve daemon's `(merge, publication)` GitHub credential sources.
+///
+/// With `github_credential_command` configured, one shared
+/// [`github_credentials_command::CommandCredentialSource`] serves both, so
+/// publication and merge are one identity (`GhMergeExecutor` detects that per
+/// PR via `viewerDidAuthor` and posts a `COMMENT` verdict instead of a formal
+/// review). No local default source is built: there is no fallback to
+/// `gh auth token`, a token file, or ambient `gh` auth. The validator already
+/// refused combining the command with `merge_token_file`.
+///
+/// Without a command, the wiring is unchanged: merge uses the local default
+/// source with the optional merge token file, and PR authoring stays on the
+/// token `gh` itself would use, never the merge token.
+fn serve_github_credentials(
+    command: Option<serve_config::GithubCredentialCommandConfig>,
+    merge_token_file: Option<&str>,
+) -> (SharedGithubCredentials, SharedGithubCredentials) {
+    match command {
+        Some(command) => {
+            let source: SharedGithubCredentials =
+                std::sync::Arc::new(github_credentials_command::CommandCredentialSource::new(
+                    command.argv,
+                    command.timeout,
+                ));
+            (std::sync::Arc::clone(&source), source)
+        }
+        None => (
+            std::sync::Arc::new(github_credentials::LocalDefaultCredentialSource::new(
+                merge_token_file.map(std::path::PathBuf::from),
+            )),
+            std::sync::Arc::new(github_credentials::LocalDefaultCredentialSource::new(None)),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         assemble_status_snapshot, parse_ttl, resolve_repo_override, resolve_web_log_dir,
         tail_output_for_line, validate_external_poll_interval,
     };
+
+    /// With a command configured, one shared command source serves merge and
+    /// publication (one-identity mode) and every token request runs the
+    /// issuer with exactly the configured argv plus `pr`.
+    #[cfg(unix)]
+    #[test]
+    fn serve_github_credentials_shares_one_command_source() {
+        use crate::github_credentials::GithubOperation;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let issuer = dir.path().join("issuer");
+        std::fs::write(
+            &issuer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho issued-secret\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&issuer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (merge, publication) = super::serve_github_credentials(
+            Some(crate::serve_config::GithubCredentialCommandConfig {
+                // Through `sh` so a concurrent fork holding the fresh
+                // script's write fd cannot cause ETXTBSY.
+                argv: vec![
+                    "/bin/sh".into(),
+                    issuer.to_str().unwrap().to_string(),
+                    "--flag".into(),
+                ],
+                timeout: std::time::Duration::from_secs(5),
+            }),
+            None,
+        );
+        assert!(std::sync::Arc::ptr_eq(&merge, &publication));
+        for source in [&merge, &publication] {
+            let token = source.token(GithubOperation::Api).unwrap();
+            assert_eq!(token.expose_secret(), "issued-secret");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "--flag pr\n--flag pr\n"
+        );
+    }
+
+    /// Without a command, merge and publication stay two distinct local
+    /// default sources: the merge token file never authors PRs.
+    #[test]
+    fn serve_github_credentials_without_command_keeps_local_default() {
+        let (merge, publication) = super::serve_github_credentials(None, Some("/no/such/token"));
+        assert!(!std::sync::Arc::ptr_eq(&merge, &publication));
+        // The merge source reads the configured token file (and fails on a
+        // missing one) without consulting gh.
+        assert!(matches!(
+            merge.token(crate::github_credentials::GithubOperation::Api),
+            Err(crate::github_credentials::GithubCredentialError::TokenFileUnreadable { .. })
+        ));
+    }
 
     #[test]
     fn task_get_view_serializes_terminal_leaf() {
