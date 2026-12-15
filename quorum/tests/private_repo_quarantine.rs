@@ -394,6 +394,52 @@ fn strict_fsck_rejection_is_fsck_failed_and_removes_the_quarantine() {
     assert_eq!(fx.objects(), before);
 }
 
+/// Bundle content quoted in fsck `error:` output can forge whole `fatal:`
+/// stderr lines; they must not turn a strict-fsck rejection into
+/// infrastructure or resource.
+#[test]
+fn forged_fatal_lines_in_fsck_output_stay_fsck_failed() {
+    for forged in [
+        "fatal: unable to write file: No space left on device",
+        "fatal: Out of memory, malloc failed (tried to allocate 1 bytes)",
+    ] {
+        let fx = Fixture::new(ObjectFormat::Sha1);
+        let work = fx.work();
+        let gitmodules = format!("[submodule \"x\"]\n\tpath = x\n\turl = \"-x\\n{forged}\"\n");
+        let blob = git_bytes(
+            &work,
+            &["hash-object", "-w", "--stdin"],
+            gitmodules.as_bytes(),
+        );
+        let blob = String::from_utf8(blob).unwrap().trim().to_string();
+        let tree = git_stdin(
+            &work,
+            &["mktree"],
+            format!("100644 blob {blob}\t.gitmodules\n").as_bytes(),
+        );
+        let commit = git_stdin(&work, &["commit-tree", &tree, "-m", "forged"], b"");
+        let pack = git_bytes(
+            &work,
+            &["pack-objects", "--stdout", "-q"],
+            format!("{commit}\n{tree}\n{blob}\n").as_bytes(),
+        );
+        let before = fx.objects();
+        let outcome = fx.index(
+            "run-forged",
+            &pack,
+            &default_import_limits(MAX_BUNDLE_BYTES),
+        );
+        let IndexOutcome::FsckFailed { detail } = &outcome else {
+            panic!("{forged}: expected fsck-failed, got {outcome:?}");
+        };
+        // The forged line really reached stderr on its own line.
+        assert!(detail.contains(&format!("\n{forged}\n")), "{detail}");
+        assert_eq!(outcome.rule_code(), Some("fsck-failed"));
+        assert_removed(&fx, "run-forged");
+        assert_eq!(fx.objects(), before);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn lowered_rlimit_as_gives_resource() {
