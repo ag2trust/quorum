@@ -245,9 +245,11 @@ enum Classified {
     Infrastructure(String),
 }
 
-/// Classify a finished `index-pack`. Only a `fatal:` line, which git writes
-/// itself, can make a failure `resource` or infrastructure: fsck `error:`
-/// lines may quote bundle content.
+/// Classify a finished `index-pack`. Only the last non-empty stderr line,
+/// git's own terminating `die()`, can make a failure `resource` or
+/// infrastructure. Earlier lines may quote bundle content (a `.gitmodules`
+/// URL with an embedded newline is echoed in fsck `error:` output), so a
+/// forged `fatal: ...` line there must not change the outcome.
 fn classify(run: &ImportRun, quarantine: &Path, format: ObjectFormat) -> Classified {
     let stderr = bounded(&run.stderr);
     if let Some(reason) = &run.killed {
@@ -264,17 +266,20 @@ fn classify(run: &ImportRun, quarantine: &Path, format: ObjectFormat) -> Classif
             Err(error) => Classified::Infrastructure(error.to_string()),
         };
     }
+    let text = String::from_utf8_lossy(&run.stderr);
+    let last = text
+        .lines()
+        .map(str::trim_end)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("");
     let fatal = |needles: &[&str]| {
-        String::from_utf8_lossy(&run.stderr).lines().any(|line| {
-            line.starts_with("fatal: ") && needles.iter().any(|needle| line.ends_with(needle))
-        })
+        last.starts_with("fatal: ") && needles.iter().any(|needle| last.ends_with(needle))
     };
     if fatal(&["No space left on device", "Disk quota exceeded"]) {
         return Classified::Infrastructure(stderr);
     }
-    let out_of_memory = String::from_utf8_lossy(&run.stderr).lines().any(|line| {
-        line.starts_with("fatal: Out of memory") || line.starts_with("fatal: mmap failed")
-    });
+    let out_of_memory =
+        last.starts_with("fatal: Out of memory") || last.starts_with("fatal: mmap failed");
     if out_of_memory || fatal(&["Cannot allocate memory", "File too large"]) {
         return Classified::Resource(stderr);
     }
@@ -436,6 +441,38 @@ mod tests {
                     None,
                 ),
                 "fsck-failed",
+            ),
+            // A .gitmodules URL with an embedded newline forges whole
+            // `fatal:` lines inside the quoted fsck error; only git's
+            // terminating die (the last non-empty line) classifies.
+            (
+                run(
+                    exit(128),
+                    b"",
+                    "error: object 1234: gitmodulesUrl: disallowed submodule url: x\n\
+                     fatal: unable to write file: No space left on device\n\
+                     fatal: fsck error in packed object\n\n",
+                    None,
+                ),
+                "fsck-failed",
+            ),
+            (
+                run(
+                    exit(128),
+                    b"",
+                    "error: object 1234: gitmodulesUrl: disallowed submodule url: x\n\
+                     fatal: Out of memory, malloc failed (tried to allocate 1 bytes)\n\
+                     fatal: write error: Disk quota exceeded\n\
+                     fatal: unable to write file: File too large\n\
+                     fatal: fsck error in packed object",
+                    None,
+                ),
+                "fsck-failed",
+            ),
+            // Trailing blank lines do not hide git's real terminating die.
+            (
+                run(exit(128), b"", "error: x\nfatal: write error: No space left on device\n\n", None),
+                "infrastructure",
             ),
             (
                 run(exit(128), b"", "fatal: pack has 1 unresolved delta", None),
