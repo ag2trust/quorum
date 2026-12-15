@@ -2975,28 +2975,29 @@ Approval policy is always `never`; no human exists inside a managed run.
 
 ### Worker work preservation (recover refs)
 
-Workers commit but never push, so a daemon teardown that force-removes a worker worktree
-or deletes its branch would destroy uncommitted edits and committed-but-unpushed commits.
-Before every such destruction (slot cleanup for every end reason, refused/failed launch
-cleanup, remediation spawn failure, startup worktree GC, and decomposition cleanup
-`remove_exact`) the daemon snapshots what would be lost into
-`refs/quorum-recover/t<task_id>/<unix_millis>/<agent>/<reason>`. The namespace is outside
+Workers commit but never push, so a daemon teardown that discards a worker worktree or
+deletes its branch would destroy uncommitted edits and committed-but-unpushed commits.
+Every such teardown (slot cleanup for every end reason, refused/failed launch cleanup,
+remediation spawn failure, startup worktree GC, and decomposition cleanup `remove_exact`)
+first pins committed work that would be lost into
+`refs/quorum-recover/t<task_id>/<unix_millis>/<agent>/<reason>`, then *retires* the
+worktree directory instead of removing it: the directory is renamed (no-replace) to
+`<worktree_base>/.retired/<name>-<unix_millis>`, and `git worktree prune` in `repo_dir`
+drops its registration. A registration that survives the prune (for example a locked
+worktree) fails the teardown loudly; the directory stays retired. The `.retired/` root must
+be a real directory (never a symlink) and is never a GC candidate. The namespace is outside
 `refs/heads/`, so branch deletion, branch sweeps, and default pushes never touch it, and it
 never collides with operator-made `recover/*` branches. Uncommitted state (tracked edits,
-deletions, untracked-not-ignored files) is captured with plumbing in a throwaway
-`GIT_INDEX_FILE` (`read-tree HEAD`, `add -A`, `write-tree`, `commit-tree -p HEAD` under a
-fixed `quorum-daemon` identity), so no hooks run and the worktree and its index are
-untouched. If capturing untracked files fails (for example a huge untracked tree times
-out), the snapshot falls back to tracked changes only (`add -u`), the ref reason gains a
-`-tracked-only` suffix, and an `errors` row, owner alert, and daemon task note record what
-was skipped. If untracked capture fails and nothing new would be written (no tracked
-changes, or tracked changes already preserved), the untracked files would be lost silently,
-so the release is refused and the worktree kept (the fail-safe path below). Committed work is pinned as-is only when no other ref (excluding the deleted
-branch and the worker-writable recover namespace) reaches it. A clean worktree with nothing
-unique creates no ref. Creation is a create-only `update-ref` CAS, under the worktree-manager lock,
-ordered write ref → record `recover_refs` row → destroy: if recording fails nothing is
-destroyed. Racing teardowns of one worktree create one ref, and a daemon that dies
-mid-snapshot leaves the worktree intact.
+deletions, untracked files) is never snapshotted: running `git add` in a worker-writable
+checkout would run the filters and attribute drivers planted there. It stays on disk in the
+retired directory. Committed work is pinned as-is only when no other ref (excluding the
+deleted branch and the worker-writable recover namespace) reaches it. A worktree with
+nothing unique creates no ref. Creation is a create-only `update-ref` CAS, under the
+worktree-manager lock, ordered write ref → record `recover_refs` row → retire: if recording
+fails nothing is retired. Racing teardowns of one worktree create one ref, and a daemon that
+dies before retiring leaves the worktree in place. Snapshot refs of uncommitted state
+recorded by earlier daemons (a recorded snapshot parent) remain resumable as described
+below. Retired directories are not yet swept.
 
 Trust: workers share the repository's ref store and can write any ref, so a recover ref is
 never authority by name. Every ref the daemon creates is recorded in `recover_refs`
@@ -3014,13 +3015,13 @@ checkout's registered path and branch. Directory and branch names alone are
 worker-forgeable and never attribute. Anything else goes to the
 `unattributed` bucket (bounded, never resumed).
 
-Fail-safe: if the snapshot fails, nothing is removed or deleted, and an `errors` row
+Fail-safe: if pinning fails, nothing is retired or deleted, and an `errors` row
 (`source=worktree_recover`) plus at most one live owner alert per (task, subject) are
 written. A kept registered checkout is retried by the next provisioning of the same task
 (which owns the task after its atomic claim and so preserves and releases a leftover
 registered checkout at its worktree path first) or by startup GC. An *unregistered*
-directory at that path, left when a teardown's `git worktree remove` failed midway, holds no git
-state to snapshot. Startup GC leaves it. The next provisioning of the task removes it and logs the removal, then provisions
+directory at that path, left when a teardown's worktree removal failed midway, holds no git
+state to pin. Startup GC leaves it. The next provisioning of the task removes it and logs the removal, then provisions
 and resumes from the recover ref as usual. Removal is refused, which fails provisioning loudly,
 unless the path is a real directory directly under `worktree_base`, is not a registered worktree,
 is named by no journal row, and holds no `.git` directory or `.git` file whose gitdir still
