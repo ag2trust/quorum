@@ -5292,6 +5292,10 @@ pub struct ServeConfig {
     /// Resolved once at startup by `serve_config::resolve_commit_identity`
     /// (flag, then `[commit_identity]`, then host global git identity).
     pub commit_identity: worktree::CommitIdentity,
+    /// Daemon push URL resolved once at startup by
+    /// `serve_config::resolve_push_url` (`remote_url`, or derived from
+    /// `repo_dir`, then URL-rewrite checked). `None` refuses every daemon push.
+    pub push_url: Option<String>,
 }
 
 /// Fixed identity for test `ServeConfig` fixtures.
@@ -5310,9 +5314,13 @@ impl ServeConfig {
     /// repository's object format, which selects the `GIT_ATTR_SOURCE` empty
     /// tree of every non-checkout command.
     pub fn worktree_manager(&self) -> WorktreeManager {
-        WorktreeManager::new()
+        let manager = WorktreeManager::new()
             .with_commit_identity(self.commit_identity.clone())
-            .with_object_format(worktree::repository_object_format(Some(&self.repo_dir)))
+            .with_object_format(worktree::repository_object_format(Some(&self.repo_dir)));
+        match &self.push_url {
+            Some(url) => manager.with_push_url(url.clone()),
+            None => manager,
+        }
     }
 
     /// Per-graph working-children limit bound by both the dispatch listing
@@ -14760,6 +14768,9 @@ async fn tick_loop_owning_doctor(
     branch_sync::reconcile_failed_ci_fix_comment(config).await?;
     // Release one sync row whose judgment task was cancelled while no daemon ran.
     reconcile_cancelled_branch_sync_judgment(config, &wt_mgr).await?;
+    // Reclaim finished syncs' kept checkouts, including leftovers from before
+    // this reconciler and from a crash after a row's terminal write.
+    reclaim_finished_branch_sync_checkouts(config, &wt_mgr, &[]).await;
 
     // `attempting` means the prior daemon crossed the durable boundary before
     // a merge network call (ordinary reviewed merge or explicit replay), but
@@ -15276,6 +15287,12 @@ async fn tick_loop_owning_doctor(
         if last_session_sweep.elapsed().as_secs() >= SESSION_SWEEP_INTERVAL_SECS {
             last_session_sweep = std::time::Instant::now();
             sweep_session_trees(config, SESSION_SWEEP_LIMIT).await;
+            let live_worktrees: Vec<PathBuf> = workers
+                .iter()
+                .chain(reviewers.iter())
+                .map(|slot| slot.worktree_path.clone())
+                .collect();
+            reclaim_finished_branch_sync_checkouts(config, &wt_mgr, &live_worktrees).await;
         }
 
         // ── Drift check: unbacked/twin PR detection (~15 min cadence) ──
@@ -28687,15 +28704,15 @@ async fn reconcile_cancelled_branch_sync_judgment(
     Ok(())
 }
 
-/// Remove a cancelled judgment's kept worktree and its `sync/<id>` branch,
-/// locally and on `origin`. The branch name is re-derived from the row id and
-/// must match the durable binding; the sync `from` and `to` are never touched.
-/// Every step is idempotent so a replay after a crash converges.
-async fn remove_branch_sync_branch(
+/// Remove a sync row's kept worktree and local `sync/<id>` branch, returning
+/// the branch name. The branch and path are re-derived from the row id; the
+/// branch must match the durable binding and never equal the sync `from` or
+/// `to`. Idempotent; remote refs are untouched.
+async fn remove_branch_sync_checkout(
     config: &ServeConfig,
     wt_mgr: &WorktreeManager,
     sync: &quorum_core::branch_sync::BranchSync,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<String, String> {
     let branch = format!("sync/{}", sync.id);
     if sync.sync_branch.as_deref() != Some(branch.as_str())
         || branch == sync.source_branch
@@ -28706,19 +28723,126 @@ async fn remove_branch_sync_branch(
             sync.sync_branch, sync.source_branch, sync.target_branch
         ));
     }
-    let worktree = branch_sync_worktree_path(config, sync.id);
-    if worktree.exists() {
-        wt_mgr.remove(&config.repo_dir, &worktree).await?;
+    wt_mgr
+        .remove_sync_checkout(
+            &config.repo_dir,
+            &branch_sync_worktree_root(config),
+            &branch_sync_worktree_path(config, sync.id),
+            &branch,
+        )
+        .await?;
+    Ok(branch)
+}
+
+/// A `branch-sync-worktrees/<name>` or `sync/<name>` component that is the
+/// canonical decimal spelling of a positive row id.
+fn parse_branch_sync_id(name: &str) -> Option<i64> {
+    name.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == name)
+}
+
+/// Housekeeping (daemon startup and a periodic tick): remove the kept
+/// worktree and local `sync/<id>` branch of every finished branch sync. A
+/// candidate is a directory directly under the sync worktree root or a local
+/// `sync/*` branch whose name is a row id; it is reclaimed only when that row
+/// is terminal and its bound judgment task, if any, is terminal too, and no
+/// live slot holds the worktree. Remote branches and PRs are untouched. A
+/// removal failure is logged and retried on a later pass; it never writes an
+/// `errors` row or changes the sync row. No git runs inside a transaction.
+async fn reclaim_finished_branch_sync_checkouts(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    live_worktrees: &[PathBuf],
+) {
+    let root = branch_sync_worktree_root(config);
+    let mut ids = std::collections::BTreeSet::new();
+    match std::fs::read_dir(&root) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if let Some(id) = entry.file_name().to_str().and_then(parse_branch_sync_id) {
+                    ids.insert(id);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log(&format!(
+            "WARN: branch sync checkout reclaim cannot read {}: {error}",
+            root.display()
+        )),
     }
+    match wt_mgr.list_local_branches(&config.repo_dir, "sync/").await {
+        Ok(branches) => {
+            for branch in branches {
+                if let Some(id) = branch.strip_prefix("sync/").and_then(parse_branch_sync_id) {
+                    ids.insert(id);
+                }
+            }
+        }
+        Err(error) => log(&format!(
+            "WARN: branch sync checkout reclaim cannot list sync branches: {error}"
+        )),
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let ids: Vec<i64> = ids.into_iter().collect();
+    let p = config.db_path.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        let conn = quorum_core::db::open(&p)?;
+        quorum_core::branch_sync::reclaimable_checkouts(&conn, &ids)
+    })
+    .await;
+    let rows = match rows {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(error)) => {
+            log(&format!(
+                "WARN: branch sync checkout reclaim lookup failed: {error}"
+            ));
+            return;
+        }
+        Err(error) => {
+            log(&format!(
+                "WARN: branch sync checkout reclaim lookup join: {error}"
+            ));
+            return;
+        }
+    };
+    for sync in rows {
+        let worktree = branch_sync_worktree_path(config, sync.id);
+        let canonical = std::fs::canonicalize(&worktree).ok();
+        if live_worktrees.iter().any(|live| {
+            live == &worktree
+                || (canonical.is_some() && std::fs::canonicalize(live).ok() == canonical)
+        }) {
+            continue;
+        }
+        match remove_branch_sync_checkout(config, wt_mgr, &sync).await {
+            Ok(branch) => log(&format!(
+                "branch sync #{}: {} — reclaimed worktree {} and local branch {branch}",
+                sync.id,
+                sync.phase,
+                worktree.display()
+            )),
+            Err(error) => log(&format!(
+                "WARN: branch sync #{}: checkout reclaim failed (retrying later): {error}",
+                sync.id
+            )),
+        }
+    }
+}
+
+/// Remove a cancelled judgment's kept worktree and its `sync/<id>` branch,
+/// locally and on `origin`. The branch name is re-derived from the row id and
+/// must match the durable binding; the sync `from` and `to` are never touched.
+/// Every step is idempotent so a replay after a crash converges.
+async fn remove_branch_sync_branch(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    sync: &quorum_core::branch_sync::BranchSync,
+) -> std::result::Result<(), String> {
+    let branch = remove_branch_sync_checkout(config, wt_mgr, sync).await?;
     let local_ref = format!("refs/heads/{branch}");
-    wt_mgr.delete_branch(&config.repo_dir, &branch).await;
-    if wt_mgr
-        .resolve_ref_sha(&config.repo_dir, &local_ref)
-        .await
-        .is_ok()
-    {
-        return Err(format!("local branch {branch} still exists after removal"));
-    }
 
     let git = |args: &[&str]| {
         let mut command = tokio::process::Command::from(worktree::git_non_checkout_command(
@@ -37093,6 +37217,7 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -37781,6 +37906,222 @@ mod tests {
             )
             .unwrap();
         assert_eq!(errors, 1);
+    }
+
+    fn local_branch_exists(repo: &Path, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn worktree_registered(repo: &Path, path: &Path) -> bool {
+        // The path may be gone; compare through its (existing) parent.
+        let expected = std::fs::canonicalize(path.parent().unwrap())
+            .unwrap()
+            .join(path.file_name().unwrap());
+        sync_fixture_git(repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|listed| Path::new(listed) == path || Path::new(listed) == expected)
+    }
+
+    #[tokio::test]
+    async fn finished_judgment_sync_checkout_is_reclaimed_after_task_and_slot_finish() {
+        let fx = published_judgment_fixture().await;
+        let sync_branch = format!("sync/{}", fx.sync_id);
+        let remote_sync = |fx: &PublishedJudgmentFixture| {
+            sync_fixture_git(&fx.bare, &["for-each-ref", "--format=%(refname)"])
+                .contains(&format!("refs/heads/{sync_branch}"))
+        };
+
+        // Active row with a live judgment task: untouched.
+        reclaim_finished_branch_sync_checkouts(&fx.config, &fx.mgr, &[]).await;
+        assert!(fx.worker_path.exists());
+        assert!(local_branch_exists(&fx.repo, &sync_branch));
+
+        sync_fixture_git(&fx.worker_path, &["push", "origin", "HEAD:main"]);
+        set_judgment_task_merging(&fx);
+        complete_approved_task_merge(&fx.config, &fx.mgr, fx.task_id, 91, fx.worker_merge.clone())
+            .await
+            .unwrap();
+        let (row, status) = judgment_row_and_task_status(&fx);
+        assert_eq!((row.phase.as_str(), status.as_str()), ("done", "done"));
+
+        // A live slot still holding the worktree defers the reclaim.
+        reclaim_finished_branch_sync_checkouts(
+            &fx.config,
+            &fx.mgr,
+            std::slice::from_ref(&fx.worker_path),
+        )
+        .await;
+        assert!(fx.worker_path.exists());
+        assert!(local_branch_exists(&fx.repo, &sync_branch));
+
+        reclaim_finished_branch_sync_checkouts(&fx.config, &fx.mgr, &[]).await;
+        assert!(
+            !fx.worker_path.exists(),
+            "finished sync worktree is removed"
+        );
+        assert!(!worktree_registered(&fx.repo, &fx.worker_path));
+        assert!(!local_branch_exists(&fx.repo, &sync_branch));
+        assert!(remote_sync(&fx), "remote sync branch is never deleted here");
+        let (row, _) = judgment_row_and_task_status(&fx);
+        assert_eq!(row.phase, "done", "reclaim never changes the row");
+
+        // Replay converges without error.
+        reclaim_finished_branch_sync_checkouts(&fx.config, &fx.mgr, &[]).await;
+        let sync = judgment_row_and_task_status(&fx).0;
+        assert_eq!(
+            remove_branch_sync_checkout(&fx.config, &fx.mgr, &sync)
+                .await
+                .unwrap(),
+            sync_branch
+        );
+        let conn = quorum_core::db::open(&fx.config.db_path).unwrap();
+        let errors: i64 = conn
+            .query_row("SELECT count(*) FROM errors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 0);
+        drop(fx.tmp);
+    }
+
+    #[tokio::test]
+    async fn finished_sync_checkouts_are_reclaimed_and_live_ones_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sync_fixture_git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+        sync_fixture_git(&repo, &["init", "-b", "main"]);
+        sync_fixture_git(&repo, &["config", "user.email", "test@test.com"]);
+        sync_fixture_git(&repo, &["config", "user.name", "Test"]);
+        sync_fixture_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        sync_fixture_git(&repo, &["add", "shared.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "base"]);
+        // `develop` conflicts with `main`; `release` merges cleanly.
+        sync_fixture_git(&repo, &["checkout", "-b", "develop"]);
+        std::fs::write(repo.join("shared.txt"), "source\n").unwrap();
+        sync_fixture_git(&repo, &["commit", "-am", "source change"]);
+        sync_fixture_git(&repo, &["checkout", "-b", "release", "main"]);
+        std::fs::write(repo.join("release.txt"), "release\n").unwrap();
+        sync_fixture_git(&repo, &["add", "release.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "release change"]);
+        sync_fixture_git(&repo, &["checkout", "main"]);
+        std::fs::write(repo.join("shared.txt"), "target\n").unwrap();
+        sync_fixture_git(&repo, &["commit", "-am", "target change"]);
+        sync_fixture_git(&repo, &["push", "origin", "main", "develop", "release"]);
+
+        let db_path = tmp.path().join("quorum.db");
+        let mut config = pre_review_checks_config(db_path.clone(), repo.clone());
+        config.worktree_base = tmp.path().join("worktrees");
+        std::fs::create_dir_all(&config.worktree_base).unwrap();
+        let mgr = WorktreeManager::new();
+        let mut checks = branch_sync::BranchSyncChecks::default();
+        let drive = |from: &'static str| {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            match quorum_core::branch_sync::request(&mut conn, from, "main", "owner", 1).unwrap() {
+                quorum_core::branch_sync::RequestOutcome::Requested(row) => row.id,
+                quorum_core::branch_sync::RequestOutcome::AlreadyActive(_) => unreachable!(),
+            }
+        };
+        let conflicted = drive("develop");
+        for _ in 0..2 {
+            branch_sync::reconcile_one(&config, &mgr, &mut checks)
+                .await
+                .unwrap();
+        }
+        let clean = drive("release");
+        for _ in 0..2 {
+            branch_sync::reconcile_one(&config, &mgr, &mut checks)
+                .await
+                .unwrap();
+        }
+        let row = |id: i64| {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            quorum_core::branch_sync::get(&conn, id).unwrap().unwrap()
+        };
+        assert_eq!(row(conflicted).phase, "conflict");
+        assert_eq!(row(clean).phase, "prepared");
+        let path = |id: i64| branch_sync_worktree_path(&config, id);
+        let branch = |id: i64| format!("sync/{id}");
+        assert!(path(conflicted).join(".git").exists());
+        assert!(path(clean).exists());
+        let set_phase = |id: i64, phase: &str, active: i64| {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE branch_syncs SET phase=?1, active=?2 WHERE id=?3",
+                rusqlite::params![phase, active, id],
+            )
+            .unwrap();
+        };
+        // Non-terminal rows (`published`, judgment-pending `conflict`) and
+        // directory names that are not terminal row ids are left intact.
+        set_phase(clean, "published", 1);
+        let root = branch_sync_worktree_root(&config);
+        std::fs::create_dir_all(root.join("999")).unwrap();
+        std::fs::create_dir_all(root.join("not-a-sync")).unwrap();
+        std::fs::create_dir_all(root.join(format!("0{clean}"))).unwrap();
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(path(clean).exists() && local_branch_exists(&repo, &branch(clean)));
+        assert!(path(conflicted).exists() && local_branch_exists(&repo, &branch(conflicted)));
+
+        // The clean sync finishes `done`: worktree, registration, and local
+        // branch are reclaimed. The conflicted sync still holds MERGE_HEAD.
+        set_phase(clean, "done", 0);
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(!path(clean).exists());
+        assert!(!worktree_registered(&repo, &path(clean)));
+        assert!(!local_branch_exists(&repo, &branch(clean)));
+        let merge_head = sync_fixture_git(&path(conflicted), &["rev-parse", "MERGE_HEAD"]);
+        assert!(!merge_head.is_empty());
+        assert!(local_branch_exists(&repo, &branch(conflicted)));
+        for leftover in ["999", "not-a-sync", &format!("0{clean}")] {
+            assert!(root.join(leftover).exists(), "{leftover} must be untouched");
+        }
+
+        // A hand-removed worktree (stale registration, branch left) of a
+        // `failed` row converges.
+        std::fs::remove_dir_all(path(conflicted)).unwrap();
+        {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            quorum_core::branch_sync::fail(&mut conn, conflicted, "conflict", "boom", 9)
+                .unwrap()
+                .unwrap();
+        }
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(!worktree_registered(&repo, &path(conflicted)));
+        assert!(!local_branch_exists(&repo, &branch(conflicted)));
+        assert_eq!(row(conflicted).phase, "failed");
+
+        // Replay over already-reclaimed rows is a clean no-op.
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        for id in [clean, conflicted] {
+            remove_branch_sync_checkout(&config, &mgr, &row(id))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sync_fixture_git(
+                &repo,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/sync/"]
+            ),
+            ""
+        );
+        drop(tmp);
+    }
+
+    #[test]
+    fn branch_sync_id_parse_accepts_only_canonical_positive_ids() {
+        assert_eq!(parse_branch_sync_id("12"), Some(12));
+        for name in ["0", "-1", "012", "+1", "1a", "", "not-a-sync"] {
+            assert_eq!(parse_branch_sync_id(name), None, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -41477,6 +41818,7 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -53493,6 +53835,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -60755,7 +61098,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         RestartPublicationFixture {
             _dir: dir,
             config,
-            wt_mgr: WorktreeManager::new(),
+            wt_mgr: WorktreeManager::new().with_push_url(format!("file://{}", remote.display())),
             task_id,
             mailbox_id,
             row,
@@ -62670,7 +63013,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         ));
         let published = publish_worker_completion(
             &config,
-            &WorktreeManager::new(),
+            &WorktreeManager::new().with_push_url(format!("file://{}", remote.display())),
             task_id,
             &repo,
             fresh_branch,

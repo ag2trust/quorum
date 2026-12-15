@@ -45,7 +45,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -84,7 +84,7 @@ fn init_git_repo_with_bare_origin(dir: &std::path::Path) -> tempfile::TempDir {
             "remote",
             "add",
             "origin",
-            &origin.path().to_string_lossy(),
+            &format!("file://{}", origin.path().display()),
         ])
         .status()
         .unwrap();

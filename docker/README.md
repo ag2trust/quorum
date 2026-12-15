@@ -117,8 +117,13 @@ only.
 Use one writable volume at `/data`. Before the first run, place the managed Git
 checkout at `/data/repos/project`; the service deliberately does not clone a
 repository. Its `.git` entry may be a directory or linked-worktree file, but it
-must identify a valid checkout. The mounted directory must be writable by
-numeric UID/GID `10001:10001`.
+must identify a valid checkout. The daemon pushes only to `remote_url` in the
+serve config, or else to the single `remote.origin.url` it derives from
+`/data/repos/project/.git/config` at startup (an `https://`, `ssh://`,
+`user@host:path`, or `file://` URL). A checkout whose `.git` is a
+linked-worktree file, or that has no usable `origin`, needs `remote_url` set;
+otherwise `serve` exits 2. The mounted directory must be writable by numeric
+UID/GID `10001:10001`.
 
 ```sh
 docker run --rm \

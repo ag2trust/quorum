@@ -70,7 +70,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .unwrap();
     // Create origin/main ref so `serve` can provision worktrees from it
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
