@@ -1023,6 +1023,7 @@ name = "quorum-core"
 version = "0.3.3"
 dependencies = [
  "flate2",
+ "libc",
  "proptest",
  "rusqlite",
  "serde",

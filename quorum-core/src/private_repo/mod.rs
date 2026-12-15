@@ -5,7 +5,8 @@
 //! `docs/2026-11-12-sandboxed-workspace-implementation-plan.md`. This module
 //! carries `remote_url` validation and derivation ([`url`]), and
 //! [`PrivateRepo`]: create, startup verification ([`verify`]), `resolve`, and
-//! `is_ancestor`, `tree_entry`, and the hardened transport fetches ([`fetch`]).
+//! `is_ancestor`, `tree_entry`, the hardened transport fetches ([`fetch`]),
+//! and quarantined, resource-bounded pack indexing ([`quarantine`]).
 //!
 //! Every local git process on the private repository runs through the
 //! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
@@ -14,6 +15,7 @@
 //! command runs under the repository's manager mutex.
 
 pub mod fetch;
+pub mod quarantine;
 pub mod url;
 pub mod verify;
 
@@ -28,6 +30,7 @@ use crate::error::{QuorumError, Result};
 use crate::git::{validate_sha, GitCommand, HardenedGit, LocalGit, ObjectFormat};
 
 pub use fetch::FetchSource;
+pub use quarantine::{IndexOutcome, IndexedPack, Quarantine};
 pub use url::{derive_remote_url, validate_remote_url, RemoteScheme, RemoteUrl};
 pub use verify::VerifyPaths;
 
@@ -129,7 +132,9 @@ impl PrivateRepo {
         self.git.object_format()
     }
 
-    /// Startup verification; see [`verify`]. Errors map to exit 3.
+    /// Startup verification; see [`verify`]. Leftover import quarantines are
+    /// deleted first ([`PrivateRepo::remove_leftover_quarantines`]). Errors
+    /// map to exit 3.
     pub fn verify(&self, paths: &VerifyPaths) -> Result<()> {
         self.verify_with_device_probe(paths, &verify::device_of)
     }
@@ -142,6 +147,7 @@ impl PrivateRepo {
         paths: &VerifyPaths,
         device_of: &dyn Fn(&Path) -> Result<u64>,
     ) -> Result<()> {
+        self.remove_leftover_quarantines()?;
         verify::check_overlap(self.path(), paths)?;
         verify::check_staging_device(self.path(), paths, device_of)?;
         verify::check_absent_entries(self.path())?;
