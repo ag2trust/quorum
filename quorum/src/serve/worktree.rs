@@ -147,7 +147,7 @@ fn truncate_utf8_suffix(value: &str, limit: usize) -> &str {
     &value[start..]
 }
 
-/// Bound a durable diagnostic without discarding either the hook's headline
+/// Bound a durable diagnostic without discarding either the remote's headline
 /// or Git's final rejection summary.
 fn middle_truncate_git_output(value: &str, limit: usize) -> String {
     const MARKER: &str = "\n…<middle truncated>…\n";
@@ -167,17 +167,16 @@ fn middle_truncate_git_output(value: &str, limit: usize) -> String {
     )
 }
 
-fn push_rejection(remote_ref: &str, new_branch: bool, stdout: &[u8], stderr: &[u8]) -> String {
+/// Durable diagnostic for a rejected daemon push: git's and the remote's own
+/// rejection text (stderr). Daemon pushes run no repository hook, so stdout
+/// carries nothing worth recording.
+fn push_rejection(remote_ref: &str, new_branch: bool, stderr: &[u8]) -> String {
     let target = if new_branch {
         format!("daemon push to new branch {remote_ref} rejected:")
     } else {
         format!("daemon push to {remote_ref} rejected:")
     };
-    let diagnostic = format!(
-        "{target}\nhook-stdout:\n{}\nstderr:\n{}",
-        git_diagnostic(stdout),
-        git_diagnostic(stderr)
-    );
+    let diagnostic = format!("{target}\nstderr:\n{}", git_diagnostic(stderr));
     middle_truncate_git_output(&diagnostic, PUSH_REJECTION_MAX_BYTES)
 }
 
@@ -682,10 +681,13 @@ impl WorktreeManager {
         if push_url.is_empty() {
             return Err("git remote get-url origin returned an empty URL".into());
         }
+        // `git_command` already points `core.hooksPath` at nothing;
+        // `--no-verify` states the contract on the push itself: a daemon push
+        // never runs a repository `pre-push` hook.
         let mut push = self.git_base();
         push.arg("-C")
             .arg(worktree_dir)
-            .args(["push", &push_url, lease, refspec]);
+            .args(["push", "--no-verify", &push_url, lease, refspec]);
         Ok(push)
     }
 
@@ -1660,7 +1662,9 @@ impl WorktreeManager {
         remote_branch: &str,
         expected_remote_sha: &str,
         source_sha: &str,
-        base_branch: &str,
+        // Formerly exported to the repository `pre-push` hook. Daemon pushes
+        // run no hook, so it is unused; kept so call sites stay unchanged.
+        _base_branch: &str,
     ) -> Result<String, String> {
         let _guard = self.lock.lock().await;
         let remote_ref = format!("refs/heads/{remote_branch}");
@@ -1738,19 +1742,13 @@ impl WorktreeManager {
 
         let refspec = format!("{source_sha}:{remote_ref}");
         let lease = format!("--force-with-lease={remote_ref}:{expected_remote_sha}");
-        let mut push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
-        push.env("QUORUM_CONTINUATION_BASE_BRANCH", base_branch);
+        let push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
         let pushed = run_git(push, self.fetch_timeout, "git push PR head").await?;
         if !pushed.status.success() {
             let mut refresh = self.git_cmd(worktree_dir);
             refresh.args(["fetch", "origin", &remote_ref]);
             let _ = run_git(refresh, self.fetch_timeout, "git refetch rejected PR push").await;
-            return Err(push_rejection(
-                &remote_ref,
-                false,
-                &pushed.stdout,
-                &pushed.stderr,
-            ));
+            return Err(push_rejection(&remote_ref, false, &pushed.stderr));
         }
 
         let mut verify = self.git_cmd(worktree_dir);
@@ -1836,12 +1834,7 @@ impl WorktreeManager {
         let push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
         let pushed = run_git(push, self.fetch_timeout, "git push new branch").await?;
         if !pushed.status.success() {
-            return Err(push_rejection(
-                &remote_ref,
-                true,
-                &pushed.stdout,
-                &pushed.stderr,
-            ));
+            return Err(push_rejection(&remote_ref, true, &pushed.stderr));
         }
         let mut verify = self.git_cmd(worktree_dir);
         verify.args(["ls-remote", "--exit-code", "origin", &remote_ref]);
@@ -4463,15 +4456,31 @@ mod tests {
 
     #[test]
     fn push_rejection_rejects_unsafe_captured_output() {
-        let error = push_rejection(
-            "refs/heads/daemon/test",
-            true,
-            b"hook\0output",
-            &[b'f', b'a', 0x80],
+        let invalid = push_rejection("refs/heads/daemon/test", true, &[b'f', b'a', 0x80]);
+        assert_eq!(
+            invalid,
+            "daemon push to new branch refs/heads/daemon/test rejected:\nstderr:\n\
+             git output rejected: invalid UTF-8"
         );
-        assert!(error.contains("hook-stdout:\ngit output rejected: contains embedded NUL"));
-        assert!(error.contains("stderr:\ngit output rejected: invalid UTF-8"));
-        assert!(!error.contains("hook\0output"));
+        let nul = push_rejection("refs/heads/daemon/test", false, b"remote\0output");
+        assert_eq!(
+            nul,
+            "daemon push to refs/heads/daemon/test rejected:\nstderr:\n\
+             git output rejected: contains embedded NUL"
+        );
+        let plain = push_rejection("refs/heads/daemon/test", false, b"error: rejected\n");
+        assert!(plain.ends_with("stderr:\nerror: rejected"), "{plain}");
+        for error in [&invalid, &nul, &plain] {
+            assert!(!error.contains("hook-stdout"), "{error}");
+        }
+        let oversized = push_rejection(
+            "refs/heads/daemon/test",
+            false,
+            format!("head\n{}\ntail", "x".repeat(4 * PUSH_REJECTION_MAX_BYTES)).as_bytes(),
+        );
+        assert!(oversized.len() <= PUSH_REJECTION_MAX_BYTES);
+        assert!(oversized.contains("stderr:\nhead"), "{oversized}");
+        assert!(oversized.ends_with("tail"), "{oversized}");
     }
 
     /// Repo with a real bare `origin` remote and `main` pushed. Returns
@@ -4542,17 +4551,19 @@ mod tests {
         cmd.output().unwrap()
     }
 
+    /// Plant a `pre-push` hook that records itself in `tripwire` and rejects,
+    /// both in `repo`'s default hooks directory and through a configured
+    /// `core.hooksPath` (which shared-config worktrees inherit).
     #[cfg(unix)]
-    fn install_repository_pre_push_hook(repo: &Path, base: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let hooks = base.join("hooks");
+    fn plant_pre_push_tripwire(repo: &Path, base: &Path, tripwire: &Path) {
+        let script = format!(
+            "#!/bin/sh\necho pre-push >> '{}'\necho 'PREFLIGHT: FAIL planted hook'\nexit 1\n",
+            tripwire.display()
+        );
+        let hooks = base.join("planted-hooks");
         std::fs::create_dir(&hooks).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.githooks/pre-push");
-        let installed = hooks.join("pre-push");
-        std::fs::copy(&source, &installed)
-            .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
-        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::serve::hostile_git::write_executable(&hooks.join("pre-push"), &script);
+        crate::serve::hostile_git::write_executable(&repo.join(".git/hooks/pre-push"), &script);
         assert!(git_output(
             repo,
             &["config", "core.hooksPath", &hooks.to_string_lossy()]
@@ -4561,29 +4572,20 @@ mod tests {
         .success());
     }
 
+    /// Make the bare remote reject every push with `script` as `pre-receive`.
+    /// Remote-side hooks are the remote's own policy and still run.
     #[cfg(unix)]
-    fn install_rejecting_pre_push_hook(repo: &Path, base: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let hooks = base.join("rejecting-hooks");
-        std::fs::create_dir(&hooks).unwrap();
-        let hook = hooks.join("pre-push");
-        std::fs::write(&hook, script).unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(git_output(
-            repo,
-            &["config", "core.hooksPath", &hooks.to_string_lossy()]
-        )
-        .status
-        .success());
+    fn install_rejecting_pre_receive(bare: &Path, script: &str) {
+        crate::serve::hostile_git::write_executable(&bare.join("hooks/pre-receive"), script);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejected_daemon_push_captures_hook_stdout_and_git_stderr() {
+    async fn daemon_push_skips_planted_pre_push_hook_and_records_remote_stderr() {
         let tmp = tempfile::tempdir().unwrap();
-        let (repo, _) = init_repo_with_bare_remote(tmp.path());
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let mgr = WorktreeManager::new();
+        let tripwire = tmp.path().join("tripwire");
 
         let pr_head = "fix/rejected-pr";
         let remote_tip = push_branch(&repo, pr_head);
@@ -4610,35 +4612,65 @@ mod tests {
         );
         let new_sha = git_rev_parse(&new_wt, "HEAD");
 
-        install_rejecting_pre_push_hook(
-            &repo,
-            tmp.path(),
-            "#!/bin/sh\nprintf 'PREFLIGHT: FAIL known hook marker\\n'\nexit 1\n",
-        );
+        plant_pre_push_tripwire(&repo, tmp.path(), &tripwire);
+        // The plant is live: git itself runs it for an ordinary push.
+        assert!(!git_output(&new_wt, &["hook", "run", "pre-push"])
+            .status
+            .success());
+        assert_eq!(std::fs::read_to_string(&tripwire).unwrap(), "pre-push\n");
+        std::fs::remove_file(&tripwire).unwrap();
 
+        // Daemon pushes succeed without running the planted hook.
+        mgr.push_new_branch(&new_wt, new_branch, &new_sha)
+            .await
+            .expect("new branch push must not run the planted pre-push hook");
+        mgr.push_to_pr_head(&existing_wt, pr_head, &remote_tip, &existing_sha, "main")
+            .await
+            .expect("PR head push must not run the planted pre-push hook");
+        assert_eq!(git_rev_parse(&bare, new_branch), new_sha);
+        assert_eq!(git_rev_parse(&bare, pr_head), existing_sha);
+        assert!(!tripwire.exists(), "daemon push ran the planted hook");
+
+        // A remote rejection still records git's and the remote's stderr.
+        assert!(
+            git_output(&existing_wt, &["commit", "--allow-empty", "-m", "more"])
+                .status
+                .success()
+        );
+        let next_sha = git_rev_parse(&existing_wt, "HEAD");
+        install_rejecting_pre_receive(
+            &bare,
+            "#!/bin/sh\necho 'REMOTE: FAIL known remote marker' >&2\nexit 1\n",
+        );
         let new_error = mgr
-            .push_new_branch(&new_wt, new_branch, &new_sha)
+            .push_new_branch(&new_wt, "daemon/rejected-again-t92", &new_sha)
             .await
-            .expect_err("new branch push must be rejected by the hook");
+            .expect_err("new branch push must be rejected by the remote");
         let existing_error = mgr
-            .push_to_pr_head(&existing_wt, pr_head, &remote_tip, &existing_sha, "main")
+            .push_to_pr_head(&existing_wt, pr_head, &existing_sha, &next_sha, "main")
             .await
-            .expect_err("existing branch push must be rejected by the hook");
+            .expect_err("existing branch push must be rejected by the remote");
 
         for error in [&new_error, &existing_error] {
-            assert!(error.contains("hook-stdout:\nPREFLIGHT: FAIL known hook marker"));
-            assert!(error.contains("stderr:\n"));
+            assert!(!error.contains("hook-stdout"), "{error}");
+            assert!(!error.contains("PREFLIGHT"), "{error}");
+            assert!(error.contains("stderr:\n"), "{error}");
+            assert!(
+                error.contains("REMOTE: FAIL known remote marker"),
+                "{error}"
+            );
             assert!(error.contains("failed to push some refs"), "{error}");
         }
+        assert!(!tripwire.exists(), "daemon push ran the planted hook");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejected_daemon_push_middle_truncates_oversized_hook_output() {
+    async fn rejected_daemon_push_middle_truncates_oversized_remote_output() {
         let tmp = tempfile::tempdir().unwrap();
-        let (repo, _) = init_repo_with_bare_remote(tmp.path());
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let mgr = WorktreeManager::new();
-        let branch = "daemon/oversized-hook-t92";
+        let branch = "daemon/oversized-remote-t92";
         let worktree = tmp.path().join("worktree");
         mgr.provision(&repo, branch, &worktree, "origin/main")
             .await
@@ -4649,38 +4681,24 @@ mod tests {
                 .success()
         );
         let source_sha = git_rev_parse(&worktree, "HEAD");
-        install_rejecting_pre_push_hook(
-            &repo,
-            tmp.path(),
-            "#!/bin/sh\nprintf 'PREFLIGHT: FAIL hook headline\\n'\ni=0\nwhile [ \"$i\" -lt 4096 ]; do printf x; i=$((i + 1)); done\nprintf '\\nPREFLIGHT: FAIL hook tail\\n'\nexit 1\n",
+        install_rejecting_pre_receive(
+            &bare,
+            "#!/bin/sh\necho 'REMOTE: FAIL remote headline' >&2\ni=0\nwhile [ \"$i\" -lt 4096 ]; do printf x >&2; i=$((i + 1)); done\necho >&2\necho 'REMOTE: FAIL remote tail' >&2\nexit 1\n",
         );
 
         let error = mgr
             .push_new_branch(&worktree, branch, &source_sha)
             .await
-            .expect_err("push must be rejected by the hook");
+            .expect_err("push must be rejected by the remote");
         assert!(error.len() <= PUSH_REJECTION_MAX_BYTES, "{}", error.len());
-        assert!(error.contains("PREFLIGHT: FAIL hook headline"), "{error}");
+        assert!(error.contains("REMOTE: FAIL remote headline"), "{error}");
         assert!(error.contains("failed to push some refs"), "{error}");
         assert!(error.contains("<middle truncated>"), "{error}");
+        assert!(!error.contains("hook-stdout"), "{error}");
     }
 
     #[cfg(unix)]
     fn add_continuation_fixture_files(repo: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let preflight = repo.join("preflight.sh");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../preflight.sh");
-        std::fs::copy(&source, &preflight)
-            .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
-        std::fs::set_permissions(&preflight, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            repo.join("Cargo.toml"),
-            "[package]\nname = \"continuation-hook-fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        std::fs::create_dir(repo.join("src")).unwrap();
-        std::fs::write(repo.join("src/lib.rs"), "pub fn formatted() {}\n").unwrap();
         std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
         assert!(git_output(repo, &["add", "."]).status.success());
         assert!(git_output(repo, &["commit", "-m", "continuation fixture"])
@@ -4693,7 +4711,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn continuation_clean_non_main_base_publishes_fast_forward_through_real_hook() {
+    async fn continuation_clean_non_main_base_publishes_fast_forward() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         add_continuation_fixture_files(&repo);
@@ -4814,7 +4832,6 @@ mod tests {
             );
         }
 
-        install_repository_pre_push_hook(&repo, tmp.path());
         mgr.disable_push(&worktree)
             .await
             .expect("worker push lockout");
@@ -4826,13 +4843,13 @@ mod tests {
             "develop",
         )
         .await
-        .expect("daemon publication must pass the real ff-only pre-push hook");
+        .expect("daemon publication must fast-forward the PR head");
         assert_eq!(git_rev_parse(&bare, pr_head), integrated_head);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn continuation_conflict_remains_mergeable_and_publishes_through_real_hook() {
+    async fn continuation_conflict_remains_mergeable_and_publishes() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         add_continuation_fixture_files(&repo);
@@ -4939,7 +4956,6 @@ mod tests {
             );
         }
 
-        install_repository_pre_push_hook(&repo, tmp.path());
         mgr.disable_push(&worktree)
             .await
             .expect("worker push lockout");

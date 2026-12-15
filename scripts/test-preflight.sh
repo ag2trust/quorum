@@ -488,15 +488,17 @@ if PATH="$BIN:$PATH" git push -q origin \
   exit 1
 fi
 grep -q 'sessions in branch-owned commits' "$TMP/develop-default-base.out"
+# The hook no longer reads a daemon-supplied base branch from the environment.
+if QUORUM_CONTINUATION_BASE_BRANCH=develop PATH="$BIN:$PATH" git push -q origin \
+  "$DEVELOP_CONTINUATION_SHA:refs/heads/daemon/develop-continuation-t8" \
+  >"$TMP/develop-env-ignored.out" 2>&1; then
+  echo 'expected the hook to ignore QUORUM_CONTINUATION_BASE_BRANCH' >&2
+  exit 1
+fi
+grep -q 'sessions in branch-owned commits' "$TMP/develop-env-ignored.out"
 REMOTE_SHA=$(git --git-dir="$REMOTE" rev-parse \
   refs/heads/daemon/develop-continuation-t8)
 [ "$REMOTE_SHA" = "$DEVELOP_PR_HEAD" ]
-
-QUORUM_CONTINUATION_BASE_BRANCH=develop PATH="$BIN:$PATH" git push -q origin \
-  "$DEVELOP_CONTINUATION_SHA:refs/heads/daemon/develop-continuation-t8"
-REMOTE_SHA=$(git --git-dir="$REMOTE" rev-parse \
-  refs/heads/daemon/develop-continuation-t8)
-[ "$REMOTE_SHA" = "$DEVELOP_CONTINUATION_SHA" ]
 
 # Continuations only exempt already-published history. Multiple new worker
 # sessions after the authoritative remote tip remain genuine stacking.
