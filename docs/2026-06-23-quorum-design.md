@@ -746,7 +746,13 @@ flag (see Text safety). **Output is JSON by default** (only `status` renders a h
   open receives one pinned-head retry, and closed/unknown fails with evidence. When a clean-path
   row that owns a PR fails, the daemon then closes that PR with a sync-id comment and removes the
   `sync/<id>` branch, locally and on `origin`, plus its worktree. This step is best-effort and
-  idempotent, and its failures are logged. Drift scans treat PRs of active sync rows as
+  idempotent, and its failures are logged. Separately, at startup and on the periodic
+  housekeeping pass, the daemon reclaims the local checkout of every finished sync: for each
+  `branch-sync-worktrees/<id>` directory or local `sync/<id>` branch whose row is terminal and
+  whose bound judgment task, if any, is terminal and not held by a live slot, it removes the
+  worktree (deregistering it, tolerating stale registrations) and the local branch. Remote
+  branches and PRs are untouched; failures are logged and retried, never `errors` rows or row
+  changes. Drift scans treat PRs of active sync rows as
   daemon-backed, so only an orphaned PR is reported. `pinned` may end
   `noop` or become `conflict`; `failed` and `cancelled` may end any active phase. Phase changes
   are guarded compare-and-set updates and reject backward, skipped, and same-phase writes, so

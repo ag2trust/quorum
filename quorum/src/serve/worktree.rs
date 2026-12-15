@@ -2811,6 +2811,110 @@ impl WorktreeManager {
         }
     }
 
+    /// Short names of local branches under `refs/heads/<prefix>`.
+    pub async fn list_local_branches(
+        &self,
+        repo_dir: &Path,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let _guard = self.lock.lock().await;
+        let mut cmd = self.git_cmd(repo_dir);
+        cmd.args([
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/heads/{prefix}"),
+        ]);
+        let out = run_git(cmd, self.local_timeout, "git for-each-ref").await?;
+        if !out.status.success() {
+            return Err(format!(
+                "git for-each-ref refs/heads/{prefix} failed: {}",
+                git_diagnostic(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("refs/heads/"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Remove a finished branch sync's kept checkout at `worktree_dir` (a
+    /// direct child of `sync_root`) and its local `branch`. Idempotent across
+    /// any mix of missing directory, missing branch, and stale registration:
+    /// `git worktree prune` first drops registrations whose directory is gone,
+    /// a registered checkout is force-removed, and an unregistered leftover
+    /// directory goes through [`Self::remove_stale_unregistered_dir`]'s
+    /// refusal checks. Refuses, destroying nothing, while `branch` is checked
+    /// out in any other worktree. Ok means both are gone.
+    pub async fn remove_sync_checkout(
+        &self,
+        repo_dir: &Path,
+        sync_root: &Path,
+        worktree_dir: &Path,
+        branch: &str,
+    ) -> Result<(), String> {
+        {
+            let _guard = self.lock.lock().await;
+            let mut prune = self.git_cmd(repo_dir);
+            prune.args(["worktree", "prune"]);
+            let out = run_git(prune, self.local_timeout, "git worktree prune").await?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git worktree prune failed: {}",
+                    git_diagnostic(&out.stderr)
+                ));
+            }
+            let canonical = std::fs::canonicalize(worktree_dir).ok();
+            let branch_ref = format!("refs/heads/{branch}");
+            let mut registered = false;
+            for registration in self.list_worktrees_unlocked(repo_dir).await? {
+                let same_path = registration.path == worktree_dir
+                    || (canonical.is_some()
+                        && std::fs::canonicalize(&registration.path).ok() == canonical);
+                if same_path {
+                    registered = true;
+                } else if registration.branch.as_deref() == Some(branch_ref.as_str()) {
+                    return Err(format!(
+                        "refusing to remove {branch}: checked out in worktree {}",
+                        registration.path.display()
+                    ));
+                }
+            }
+            if registered {
+                let mut cmd = self.git_cmd(repo_dir);
+                cmd.args(["worktree", "remove", "--force"])
+                    .arg(worktree_dir);
+                let out = run_git(cmd, self.local_timeout, "git worktree remove").await?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "git worktree remove {} failed: {}",
+                        worktree_dir.display(),
+                        git_diagnostic(&out.stderr)
+                    ));
+                }
+            }
+        }
+        self.remove_stale_unregistered_dir(repo_dir, sync_root, worktree_dir, &[])
+            .await?;
+
+        let _guard = self.lock.lock().await;
+        if self.branch_exists_unlocked(repo_dir, branch).await? {
+            let mut cmd = self.git_cmd(repo_dir);
+            cmd.args(["branch", "-D", branch]);
+            let out = run_git(cmd, self.local_timeout, "git branch -D").await?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git branch -D {branch} failed: {}",
+                    git_diagnostic(&out.stderr)
+                ));
+            }
+        }
+        if self.branch_exists_unlocked(repo_dir, branch).await? {
+            return Err(format!("local branch {branch} still exists after removal"));
+        }
+        Ok(())
+    }
+
     /// Delete a local branch. Best-effort: logs but does not propagate errors
     /// (the branch may not exist if the worktree was never fully provisioned).
     pub async fn delete_branch(&self, repo_dir: &Path, branch: &str) {
