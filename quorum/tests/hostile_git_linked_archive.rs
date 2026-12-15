@@ -116,10 +116,10 @@ fn linked_planner_archive_of_a_signed_head_runs_no_planted_program() {
     // `repo_dir`. That fetch is not the subject here (the push/fetch URL
     // slice owns it), so `origin` is the checkout itself and the planted
     // transport overrides are removed; every other planted key stays.
-    let origin = workspace.dir.to_str().unwrap();
+    let origin = file_url(&workspace.dir);
     git(
         &workspace.dir,
-        &["config", "--replace-all", "remote.origin.url", origin],
+        &["config", "--replace-all", "remote.origin.url", &origin],
     );
     for key in [
         "remote.origin.pushurl",

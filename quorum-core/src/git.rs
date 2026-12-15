@@ -624,10 +624,142 @@ impl LocalGit {
             .arg("--remerge-diff")
     }
 
+    /// `git <sub>` against an import quarantine (technical spec, rule 9):
+    /// `GIT_OBJECT_DIRECTORY` is `quarantine`, which must lie inside this
+    /// repository's `objects/`, and `GIT_ALTERNATE_OBJECT_DIRECTORIES` is the
+    /// repository's `objects/`. New objects land only in the quarantine;
+    /// existing ones resolve through the alternate. Both paths must be
+    /// absolute and free of the `:` alternates separator and of quoting.
+    pub fn quarantine_command(&self, sub: &'static str, quarantine: &Path) -> Result<GitCommand> {
+        let objects = self.git_dir.join("objects");
+        for path in [&objects, &quarantine.to_path_buf()] {
+            let bytes = path.as_os_str().as_bytes();
+            if !path.is_absolute() || bytes.contains(&b':') || bytes.contains(&b'"') {
+                return Err(QuorumError::Io(format!(
+                    "quarantine path {} must be absolute and contain no ':' or '\"'",
+                    path.display()
+                )));
+            }
+        }
+        if quarantine
+            .parent()
+            .is_none_or(|parent| !parent.starts_with(&objects))
+            || quarantine
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(QuorumError::Io(format!(
+                "quarantine {} is not inside {}",
+                quarantine.display(),
+                objects.display()
+            )));
+        }
+        let mut command = self.command(sub);
+        command
+            .env
+            .push(("GIT_OBJECT_DIRECTORY".into(), quarantine.into()));
+        command
+            .env
+            .push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".into(), objects.into()));
+        Ok(command)
+    }
+
     fn with_attr_source(&self, sub: &'static str, attr_source: &str) -> GitCommand {
         self.ctx
             .repo_command(&self.git_dir, sub, attr_source, "file", None, Vec::new())
     }
+}
+
+/// Default `RLIMIT_AS` of an import git process (technical spec, rule 16).
+pub const IMPORT_ADDRESS_SPACE_LIMIT: u64 = 2 << 30;
+/// Default `RLIMIT_CPU` of an import git process, in seconds.
+pub const IMPORT_CPU_LIMIT_SECS: u64 = 120;
+
+/// Resource bounds of one import git process (technical spec, rule 16). The
+/// rlimits apply on Linux only; elsewhere the pre-scan and the timeout bound
+/// the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportLimits {
+    /// `RLIMIT_AS`, bytes.
+    pub address_space: u64,
+    /// `RLIMIT_CPU`, seconds.
+    pub cpu_secs: u64,
+    /// `RLIMIT_FSIZE`, bytes.
+    pub file_size: u64,
+    /// Wall-clock bound; the process group is killed and reaped past it.
+    pub timeout: Duration,
+}
+
+impl ImportLimits {
+    /// The spec defaults: 2 GiB, 120 s, and `2 × max_bundle_bytes`.
+    pub fn new(max_bundle_bytes: u64, timeout: Duration) -> Self {
+        ImportLimits {
+            address_space: IMPORT_ADDRESS_SPACE_LIMIT,
+            cpu_secs: IMPORT_CPU_LIMIT_SECS,
+            file_size: max_bundle_bytes.saturating_mul(2),
+            timeout,
+        }
+    }
+}
+
+/// How one [`GitCommand::run_import`] process ended.
+#[derive(Debug)]
+pub struct ImportRun {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Set when Quorum killed the process group: the timeout or an output
+    /// bound was exceeded.
+    pub killed: Option<String>,
+}
+
+/// Lower each import rlimit in the child, never above its current hard limit.
+/// Runs between `fork` and `exec`: only async-signal-safe calls.
+#[cfg(target_os = "linux")]
+fn apply_import_rlimits(limits: &ImportLimits) -> std::io::Result<()> {
+    for (resource, value) in [
+        (libc::RLIMIT_AS, limits.address_space),
+        (libc::RLIMIT_CPU, limits.cpu_secs),
+        (libc::RLIMIT_FSIZE, limits.file_size),
+    ] {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit only read and write the local struct.
+        if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let value = (value as libc::rlim_t).min(current.rlim_max);
+        let lowered = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        if unsafe { libc::setrlimit(resource, &lowered) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Whether child `pid` has exited, leaving it unreaped (`WNOWAIT`) so its
+/// process group id cannot be reused before the group is swept.
+fn exited_unreaped(pid: libc::pid_t) -> std::io::Result<bool> {
+    // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid filled (or left zeroed) the struct; si_pid reads it.
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 /// Transport profile: fetch, push, and `ls-remote` against `remote_url`. Allows
@@ -855,15 +987,7 @@ impl GitCommand {
         limit: usize,
         timeout: Duration,
     ) -> Result<Output> {
-        let label = self
-            .argv
-            .iter()
-            .find(|arg| {
-                let arg = arg.as_bytes();
-                !arg.starts_with(b"-") && !arg.contains(&b'=')
-            })
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "git".into());
+        let label = self.label();
         let mut command = self.into_command();
         command
             .stdin(if stdin.is_some() {
@@ -923,6 +1047,100 @@ impl GitCommand {
             stdout,
             stderr,
         })
+    }
+
+    /// Run one import process (technical spec, rule 16) with stdin from
+    /// `stdin`, each output pipe bounded to `output_limit` bytes. The process
+    /// runs in its own process group; on Linux, `pre_exec` lowers
+    /// `RLIMIT_AS`, `RLIMIT_CPU`, and `RLIMIT_FSIZE` to `limits`. Past the
+    /// timeout or an output bound the whole group is killed
+    /// ([`ImportRun::killed`]). After the leader exits, any remaining group
+    /// member is killed before the leader is reaped.
+    ///
+    /// An `Err` is an infrastructure failure: the process could not be
+    /// spawned (including a failed `pre_exec`) or waited for.
+    pub fn run_import(
+        self,
+        stdin: std::fs::File,
+        limits: &ImportLimits,
+        output_limit: usize,
+    ) -> Result<ImportRun> {
+        use std::os::unix::process::CommandExt;
+        let label = self.label();
+        let mut command = self.into_command();
+        command
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let limits = *limits;
+            // SAFETY: the hook only calls getrlimit/setrlimit, which are
+            // async-signal-safe, and allocates nothing.
+            unsafe {
+                command.pre_exec(move || apply_import_rlimits(&limits));
+            }
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| QuorumError::Io(format!("spawn git {label}: {error}")))?;
+        let pgid = child.id() as libc::pid_t;
+        let kill_group = || {
+            // SAFETY: the leader is unreaped, so `pgid` still names its group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        };
+        let overflow = Arc::new(AtomicBool::new(false));
+        let stdout = spawn_bounded_reader(child.stdout.take(), output_limit, overflow.clone());
+        let stderr = spawn_bounded_reader(child.stderr.take(), output_limit, overflow.clone());
+        let deadline = Instant::now() + limits.timeout;
+        let killed = loop {
+            match exited_unreaped(pgid) {
+                Ok(true) => break None,
+                Ok(false) => {}
+                Err(error) => {
+                    kill_group();
+                    let _ = child.wait();
+                    return Err(QuorumError::Io(format!("wait git {label}: {error}")));
+                }
+            }
+            if overflow.load(Ordering::SeqCst) {
+                break Some(format!("output exceeded {output_limit}-byte limit"));
+            }
+            if Instant::now() >= deadline {
+                break Some(format!("timed out after {}s", limits.timeout.as_secs_f64()));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        kill_group();
+        let status = child
+            .wait()
+            .map_err(|error| QuorumError::Io(format!("wait git {label}: {error}")))?;
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        let killed = killed.or_else(|| {
+            overflow
+                .load(Ordering::SeqCst)
+                .then(|| format!("output exceeded {output_limit}-byte limit"))
+        });
+        Ok(ImportRun {
+            status,
+            stdout,
+            stderr,
+            killed: killed.map(|reason| format!("git {label}: {reason}")),
+        })
+    }
+
+    /// The subcommand name for error messages.
+    fn label(&self) -> String {
+        self.argv
+            .iter()
+            .find(|arg| {
+                let arg = arg.as_bytes();
+                !arg.starts_with(b"-") && !arg.contains(&b'=')
+            })
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "git".into())
     }
 }
 

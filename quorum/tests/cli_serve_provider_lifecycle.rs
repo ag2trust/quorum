@@ -30,7 +30,7 @@ fn init_git_repo(dir: &std::path::Path) {
         vec!["-C", &d, "config", "user.email", "test@test.com"],
         vec!["-C", &d, "config", "user.name", "Test"],
         vec!["-C", &d, "commit", "--allow-empty", "-m", "init"],
-        vec!["-C", &d, "remote", "add", "origin", &d],
+        vec!["-C", &d, "remote", "add", "origin", &format!("file://{d}")],
         vec!["-C", &d, "fetch", "origin"],
     ] {
         assert!(Command::new("git").args(args).status().unwrap().success());

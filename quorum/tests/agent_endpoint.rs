@@ -45,7 +45,7 @@ fn init_git_repo(dir: &Path) {
         .arg("-C")
         .arg(dir)
         .args(["remote", "add", "origin"])
-        .arg(dir)
+        .arg(format!("file://{}", dir.display()))
         .status()
         .unwrap()
         .success());

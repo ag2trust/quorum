@@ -1299,6 +1299,7 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -2703,7 +2704,7 @@ mod tests {
             branch_sync::RequestOutcome::AlreadyActive(_) => unreachable!(),
         };
         drop(conn);
-        let manager = WorktreeManager::new();
+        let manager = WorktreeManager::new().with_push_url(format!("file://{}", bare.display()));
         let mut checks = BranchSyncChecks::default();
 
         reconcile_one(&config, &manager, &mut checks).await.unwrap();
