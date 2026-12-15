@@ -47,7 +47,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")

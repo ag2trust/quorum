@@ -796,6 +796,43 @@ pub fn resolve_workspace(cfg: &ServeFileConfig) -> Result<WorkspaceSettings> {
     })
 }
 
+/// The daemon push URL and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushUrl {
+    pub url: quorum_core::private_repo::RemoteUrl,
+    pub source: &'static str,
+}
+
+/// Resolve the daemon push URL once at startup, in either workspace mode:
+/// the configured `remote_url`, else `remote.origin.url` derived from
+/// `<repo_dir>/.git/config` ([`quorum_core::private_repo::derive_remote_url`]).
+/// The URL must then pass the URL-rewrite check
+/// ([`quorum_core::git::TransportGit::verify_remote_url`]) against the
+/// configuration a git command in `repo_dir` reads, operator global and
+/// system configuration included. A derivation failure or a rewritten URL is
+/// a usage error (exit 2).
+pub fn resolve_push_url(
+    workspace: &WorkspaceSettings,
+    repo_dir: &Path,
+    state_dir: &Path,
+) -> Result<PushUrl> {
+    use quorum_core::git::{HardenedGit, TransportConfig};
+    let (url, source) = match &workspace.remote_url {
+        Some(url) => (url.clone(), "serve config remote_url"),
+        None => (
+            quorum_core::private_repo::derive_remote_url(repo_dir)?,
+            "derived from repo_dir",
+        ),
+    };
+    HardenedGit::startup("git", state_dir, workspace.mode)?.transport(
+        repo_dir.join(".git"),
+        crate::serve::worktree::repository_object_format(Some(repo_dir)),
+        url.as_str(),
+        TransportConfig::Inherit,
+    )?;
+    Ok(PushUrl { url, source })
+}
+
 /// Where the resolved daemon commit identity came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitIdentitySource {

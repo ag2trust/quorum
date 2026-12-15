@@ -5627,6 +5627,7 @@ esac
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         };
         (config, instance)
     }

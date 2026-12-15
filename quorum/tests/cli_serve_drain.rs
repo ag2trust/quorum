@@ -79,7 +79,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -939,6 +939,19 @@ fn self_update_source_dir_overrides_repo_dir_for_staleness_poll() {
         .unwrap();
     Command::new("git")
         .args(["-C", &repo, "commit", "--allow-empty", "-m", "init"])
+        .status()
+        .unwrap();
+    // The daemon push URL is derived from `origin` at startup; the managed
+    // repo is its own origin, which still has no "main".
+    Command::new("git")
+        .args([
+            "-C",
+            &repo,
+            "remote",
+            "add",
+            "origin",
+            &format!("file://{repo}"),
+        ])
         .status()
         .unwrap();
 

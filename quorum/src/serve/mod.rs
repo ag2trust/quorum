@@ -5292,6 +5292,10 @@ pub struct ServeConfig {
     /// Resolved once at startup by `serve_config::resolve_commit_identity`
     /// (flag, then `[commit_identity]`, then host global git identity).
     pub commit_identity: worktree::CommitIdentity,
+    /// Daemon push URL resolved once at startup by
+    /// `serve_config::resolve_push_url` (`remote_url`, or derived from
+    /// `repo_dir`, then URL-rewrite checked). `None` refuses every daemon push.
+    pub push_url: Option<String>,
 }
 
 /// Fixed identity for test `ServeConfig` fixtures.
@@ -5310,9 +5314,13 @@ impl ServeConfig {
     /// repository's object format, which selects the `GIT_ATTR_SOURCE` empty
     /// tree of every non-checkout command.
     pub fn worktree_manager(&self) -> WorktreeManager {
-        WorktreeManager::new()
+        let manager = WorktreeManager::new()
             .with_commit_identity(self.commit_identity.clone())
-            .with_object_format(worktree::repository_object_format(Some(&self.repo_dir)))
+            .with_object_format(worktree::repository_object_format(Some(&self.repo_dir)));
+        match &self.push_url {
+            Some(url) => manager.with_push_url(url.clone()),
+            None => manager,
+        }
     }
 
     /// Per-graph working-children limit bound by both the dispatch listing
@@ -37093,6 +37101,7 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -41477,6 +41486,7 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -53493,6 +53503,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -60755,7 +60766,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         RestartPublicationFixture {
             _dir: dir,
             config,
-            wt_mgr: WorktreeManager::new(),
+            wt_mgr: WorktreeManager::new().with_push_url(format!("file://{}", remote.display())),
             task_id,
             mailbox_id,
             row,
@@ -62670,7 +62681,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         ));
         let published = publish_worker_completion(
             &config,
-            &WorktreeManager::new(),
+            &WorktreeManager::new().with_push_url(format!("file://{}", remote.display())),
             task_id,
             &repo,
             fresh_branch,
