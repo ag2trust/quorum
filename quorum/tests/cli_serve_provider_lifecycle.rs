@@ -42,11 +42,20 @@ fn init_git_repo(dir: &std::path::Path) {
     }
 }
 
+/// Configure a `pre-push` hook that records itself in the returned tripwire
+/// file and rejects. Daemon publication must never run it.
 #[cfg(unix)]
-fn install_real_pre_push_hook(repo: &std::path::Path, hook_dir: &std::path::Path) {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.githooks/pre-push");
+fn install_tripwire_pre_push_hook(
+    repo: &std::path::Path,
+    hook_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    let tripwire = hook_dir.join("pre-push-ran");
     let installed = hook_dir.join("pre-push");
-    std::fs::copy(source, &installed).unwrap();
+    std::fs::write(
+        &installed,
+        format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", tripwire.display()),
+    )
+    .unwrap();
     std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Command::new("git")
         .args([
@@ -59,6 +68,7 @@ fn install_real_pre_push_hook(repo: &std::path::Path, hook_dir: &std::path::Path
         .status()
         .unwrap()
         .success());
+    tripwire
 }
 
 fn test_command_path(shim_dir: &std::path::Path) -> String {
@@ -1434,9 +1444,13 @@ fn assert_parked_rework_retry_publishes_from(remote_state: ParkedRemoteState) {
     assert_ne!(delivery_sha, stale_source_sha);
 
     let hooks = tempfile::tempdir().unwrap();
-    install_real_pre_push_hook(case._repo.path(), hooks.path());
+    let hook_ran = install_tripwire_pre_push_hook(case._repo.path(), hooks.path());
     case.done(&worker, &[]);
     case.handle.wait_for("PR #10 ready for review");
+    assert!(
+        !hook_ran.exists(),
+        "daemon publication ran the repository pre-push hook"
+    );
 
     let remote_sha = String::from_utf8(
         Command::new("git")
@@ -1470,7 +1484,7 @@ fn assert_parked_rework_retry_publishes_from(remote_state: ParkedRemoteState) {
 
 #[cfg(unix)]
 #[test]
-fn parked_rework_publication_retry_preserves_pr_ancestry_and_passes_real_hook() {
+fn parked_rework_publication_retry_preserves_pr_ancestry_without_repository_hook() {
     assert_parked_rework_retry_publishes_from(ParkedRemoteState::ExpectedHead);
 }
 
