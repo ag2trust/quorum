@@ -537,7 +537,7 @@ mod tests {
             ..PrescanLimits::default()
         };
         let one = object(OBJ_BLOB, &[1; 60]);
-        assert!(scan(&pack(sha1(), &[one.clone()]), sha1(), &limits).is_ok());
+        assert!(scan(&pack(sha1(), std::slice::from_ref(&one)), sha1(), &limits).is_ok());
         let bytes = pack(sha1(), &[one.clone(), one]);
         assert_eq!(code(&bytes, sha1(), &limits), RuleCode::OversizedObject);
     }

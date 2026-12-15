@@ -337,10 +337,7 @@ pub fn parse_header<R: BufRead>(
         [(_, name)] => {
             return Err(ScanError::reject(
                 RuleCode::UnexpectedRefs,
-                format!(
-                    "ref {} is not {expected_ref}",
-                    name.escape_ascii().to_string()
-                ),
+                format!("ref {} is not {expected_ref}", name.escape_ascii()),
             ))
         }
         _ => {
