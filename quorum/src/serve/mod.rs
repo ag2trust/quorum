@@ -29,6 +29,7 @@ pub mod fallback_preflight;
 pub mod fallback_retire;
 pub mod github_outbox;
 pub mod grok_agent;
+mod lfs_detect;
 // The shared adversarial fixture, for daemon-side unit tests of private
 // resolution helpers (the integration suites include the same file).
 #[cfg(all(test, unix))]
@@ -1836,6 +1837,12 @@ struct PrTarget {
 /// with framing prefixes ("daemon-owned publication failed: …"), so match by
 /// substring against the shape produced in `existing_pr_lease_baseline`.
 fn publication_failure_kind_from_error(error: &str) -> tasks::PublicationFailureKind {
+    // An LFS refusal quotes a path from the delivered tree, which a worker
+    // controls. It is never PR-state evidence, so classify it before the
+    // substring markers can match worker-chosen text.
+    if lfs_detect::is_lfs_unsupported(error) {
+        return tasks::PublicationFailureKind::Other;
+    }
     // MERGED must be checked first because the merged-shape error also names
     // the PR and could otherwise be misread. Neither marker appears in the
     // other classification's error text; the ordering is defense in depth.
@@ -2820,6 +2827,40 @@ async fn reconcile_publication_intent_with_task_target(
     Ok(())
 }
 
+/// Refuse a publication whose base or delivered tree uses LFS before any
+/// push (technical spec, "Git LFS"). The `lfs-unsupported` error becomes the
+/// park reason through [`publication_park_reason`].
+async fn refuse_lfs_publication(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    base_branch: &str,
+    source_sha: &str,
+) -> std::result::Result<(), String> {
+    lfs_detect::ensure_no_lfs(
+        &lfs_detection_scope(&config.repo_dir),
+        wt_mgr.object_format(),
+        &format!("refs/remotes/origin/{base_branch}"),
+        source_sha,
+    )
+    .await
+}
+
+/// Linked-mode LFS detection runs in `repo_dir`, whose object store holds
+/// both the base tracking ref and every worktree's delivered commit.
+pub(crate) fn lfs_detection_scope(repo_dir: &Path) -> [std::ffi::OsString; 2] {
+    ["-C".into(), repo_dir.as_os_str().to_owned()]
+}
+
+/// Park reason for a rejected daemon publication. An LFS refusal parks with
+/// its own `lfs-unsupported` reason; every other failure keeps its framing.
+fn publication_park_reason(framing: &str, error: &str) -> String {
+    if lfs_detect::is_lfs_unsupported(error) {
+        error.to_string()
+    } else {
+        format!("{framing}: {error}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_worker_completion(
     config: &ServeConfig,
@@ -2962,6 +3003,7 @@ async fn publish_worker_completion(
             persist_publication_intent(&config.db_path, task_id, &intent).await?;
             return Ok(published_completion(intent, pr));
         };
+        refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha).await?;
         wt_mgr
             .push_to_pr_head(
                 worktree,
@@ -2977,6 +3019,7 @@ async fn publish_worker_completion(
         return Ok(published_completion(intent, pr));
     }
 
+    refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha).await?;
     let pushed_sha = wt_mgr
         .push_new_branch(worktree, branch, &intent.local_sha)
         .await?;
@@ -6342,7 +6385,8 @@ async fn recover_late_worker_done_with_publication(
                 log(&format!(
                     "late worker publication failed for task #{task_id}: {error}"
                 ));
-                let reason = format!("restart publication reconciliation failed: {error}");
+                let reason =
+                    publication_park_reason("restart publication reconciliation failed", &error);
                 if is_active_branch_sync_ci_fix(&config.db_path, task_id).await? {
                     fail_worker_assignment_settled(&config.db_path, &row.agent, task_id, &reason)
                         .await;
@@ -18605,7 +18649,7 @@ async fn tick(
                     ));
                     let w = workers.remove(wi);
                     let resume_status = if w.rework_count > 0 { "rework" } else { "open" };
-                    let reason = format!("daemon-owned publication failed: {error}");
+                    let reason = publication_park_reason("daemon-owned publication failed", error);
                     if is_active_branch_sync_ci_fix(&db_path, w.task_id).await? {
                         fail_worker_assignment_settled(&db_path, &w.agent_name, w.task_id, &reason)
                             .await;
@@ -60963,6 +61007,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     /// settlement.
     #[cfg(unix)]
     async fn restart_publication_fixture(live_base: &str) -> RestartPublicationFixture {
+        restart_publication_fixture_with(live_base, &[], &[]).await
+    }
+
+    /// The restart fixture with `base_files` in the base commit and
+    /// `worker_files` in the worker completion.
+    #[cfg(unix)]
+    async fn restart_publication_fixture_with(
+        live_base: &str,
+        base_files: &[(&str, &[u8])],
+        worker_files: &[(&str, &[u8])],
+    ) -> RestartPublicationFixture {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let remote = dir.path().join("remote.git");
@@ -60989,8 +61044,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         git(&["init", "-q"]);
         git(&["config", "user.email", "test@example.com"]);
         git(&["config", "user.name", "test"]);
+        let write_files = |files: &[(&str, &[u8])]| {
+            for (path, content) in files {
+                let full = repo.join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, content).unwrap();
+            }
+        };
         std::fs::write(repo.join("state.txt"), "base\n").unwrap();
-        git(&["add", "state.txt"]);
+        write_files(base_files);
+        git(&["add", "-A"]);
         git(&["commit", "-qm", "base"]);
         git(&["branch", "-M", "main"]);
         git(&["remote", "add", "origin", remote.to_str().unwrap()]);
@@ -61002,7 +61065,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         git(&["push", "-q", "-u", "origin", &branch]);
         let remote_sha = git(&["rev-parse", "HEAD"]);
         std::fs::write(repo.join("state.txt"), "published source\n").unwrap();
-        git(&["add", "state.txt"]);
+        write_files(worker_files);
+        git(&["add", "-A"]);
         git(&["commit", "-qm", "worker completion"]);
         let source_sha = git(&["rev-parse", "HEAD"]);
 
@@ -63032,6 +63096,178 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(intent.branch, fresh_branch);
     }
 
+    /// An LFS pointer delivered without any `filter=lfs` attribute, the legacy
+    /// pointer header, `filter=lfs` in the base, and an exceeded detection
+    /// bound each park through the real publication park site with
+    /// `lfs-unsupported`, and the PR head is never pushed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lfs_publication_parks_lfs_unsupported_without_pushing() {
+        let pointer = |header: &str| {
+            format!("{header}\noid sha256:{}\nsize 42\n", "b".repeat(64)).into_bytes()
+        };
+        let current = pointer("version https://git-lfs.github.com/spec/v1");
+        let legacy = pointer("version https://hawser.github.com/spec/v1");
+        type Files<'a> = Vec<(&'a str, &'a [u8])>;
+        type Case<'a> = (&'a str, Files<'a>, Files<'a>, Option<usize>, &'a str);
+        let cases: Vec<Case> = vec![
+            (
+                "pointer",
+                vec![],
+                vec![("model.bin", current.as_slice())],
+                None,
+                "lfs-unsupported: pointer file \"model.bin\"",
+            ),
+            (
+                "legacy pointer",
+                vec![],
+                vec![("old.bin", legacy.as_slice())],
+                None,
+                "lfs-unsupported: pointer file \"old.bin\"",
+            ),
+            (
+                "base filter",
+                vec![(
+                    ".gitattributes",
+                    b"*.psd filter=lfs diff=lfs merge=lfs -text\n",
+                )],
+                vec![],
+                None,
+                "lfs-unsupported: filter=lfs in \".gitattributes\"",
+            ),
+            (
+                "bound",
+                vec![],
+                vec![("plain.txt", b"plain\n")],
+                Some(16),
+                "lfs-unsupported: detection bound exceeded",
+            ),
+            // Worker-chosen paths carrying the PR-state markers must not be
+            // classified as PR-merged/closed evidence.
+            (
+                "merged marker path",
+                vec![],
+                vec![("pr is already merged.bin", current.as_slice())],
+                None,
+                "lfs-unsupported: pointer file \"pr is already merged.bin\"",
+            ),
+            (
+                "closed marker path",
+                vec![],
+                // `*.bin`, not `*`: a host-installed LFS clean filter would
+                // otherwise rewrite this `.gitattributes` itself into a pointer.
+                vec![(
+                    "pr is closed (unmerged)/.gitattributes",
+                    b"*.bin filter=lfs\n",
+                )],
+                None,
+                "lfs-unsupported: filter=lfs in \"pr is closed (unmerged)/.gitattributes\"",
+            ),
+        ];
+        for (label, base_files, worker_files, bound, expected) in cases {
+            let fixture =
+                restart_publication_fixture_with("develop", &base_files, &worker_files).await;
+            let _override = bound.map(|bound| {
+                lfs_detect::TEST_OVERRIDE
+                    .with(|o| *o.borrow_mut() = Some((PathBuf::from("git"), bound)));
+                scopeguard_reset_lfs_override()
+            });
+            assert!(
+                !recover_late_worker_done_with_publication(
+                    &fixture.config,
+                    &fixture.wt_mgr,
+                    fixture.mailbox_id,
+                    &fixture.row,
+                )
+                .await
+                .unwrap(),
+                "{label}: an LFS publication must not be recovered as published"
+            );
+            assert_eq!(
+                remote_branch_sha(&fixture.config.repo_dir, &fixture.branch),
+                fixture.remote_sha,
+                "{label}: nothing may be pushed"
+            );
+            let conn = quorum_core::db::open(&fixture.config.db_path).unwrap();
+            let task = tasks::get(&conn, fixture.task_id).unwrap().unwrap();
+            assert_eq!(task.status, "failed", "{label}: LFS must park");
+            let refs: serde_json::Value =
+                serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
+            assert_eq!(refs["daemon_parked"], true, "{label}: {refs}");
+            assert_eq!(refs["daemon_parked_reason"], expected, "{label}: {refs}");
+            assert!(
+                refs.get(tasks::PUBLICATION_FAILURE_KIND_REF).is_none(),
+                "{label}: an LFS refusal is not PR-state evidence: {refs}"
+            );
+        }
+    }
+
+    /// Clears the thread's LFS detection override when dropped.
+    #[cfg(unix)]
+    fn scopeguard_reset_lfs_override() -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lfs_detect::TEST_OVERRIDE.with(|o| *o.borrow_mut() = None);
+            }
+        }
+        Reset
+    }
+
+    /// A first delivery refuses LFS before `push_new_branch`: no remote
+    /// branch is created and the error is the `lfs-unsupported` park reason.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lfs_new_branch_publication_is_refused_before_push() {
+        let fixture = restart_publication_fixture_with(
+            "develop",
+            &[],
+            &[("sub/.gitattributes", b"*.bin filter=lfs\n")],
+        )
+        .await;
+        let mut conn = quorum_core::db::open(&fixture.config.db_path).unwrap();
+        let task_id = tasks::create(
+            &mut conn,
+            "owner",
+            "fresh lfs delivery",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            now_unix(),
+        )
+        .unwrap();
+        drop(conn);
+        let branch = "daemon/fresh-lfs-t590";
+        let error = publish_worker_completion(
+            &fixture.config,
+            &fixture.wt_mgr,
+            task_id,
+            &fixture.config.repo_dir,
+            branch,
+            None,
+        )
+        .await
+        .expect_err("an LFS delivery must not publish");
+        assert_eq!(
+            publication_park_reason("daemon-owned publication failed", &error),
+            "lfs-unsupported: filter=lfs in \"sub/.gitattributes\""
+        );
+        let listed = std::process::Command::new("git")
+            .args(["ls-remote", "origin", &format!("refs/heads/{branch}")])
+            .current_dir(&fixture.config.repo_dir)
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        assert!(listed.stdout.is_empty(), "no branch may be pushed");
+        assert_eq!(
+            publication_park_reason("daemon-owned publication failed", "remote rejected push"),
+            "daemon-owned publication failed: remote rejected push"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn restart_targetless_intent_wrong_live_base_does_not_push_or_settle_task() {
@@ -63980,6 +64216,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             ),
             tasks::PublicationFailureKind::Other,
         );
+        for path in [PUBLICATION_PR_MERGED_MARKER, PUBLICATION_PR_CLOSED_MARKER] {
+            assert_eq!(
+                publication_failure_kind_from_error(&format!(
+                    "{}: pointer file \"{path}.bin\"",
+                    lfs_detect::LFS_UNSUPPORTED
+                )),
+                tasks::PublicationFailureKind::Other,
+                "an LFS refusal quoting a worker path must not classify as PR state"
+            );
+        }
     }
 
     fn seed_sticky_rework_task(
