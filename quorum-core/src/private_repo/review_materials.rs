@@ -391,9 +391,25 @@ fn truncate_patch(patch: &[u8], files: &[FileChange], files_cut: bool, bound: us
             .filter(|(_, window)| window[0] == b'\n' && &window[1..] == HEADER)
             .map(|(at, _)| at + 1),
     );
-    // The last patch may be partial; drop it.
-    let kept = starts.len().saturating_sub(1).min(files.len());
-    let keep_bytes = if kept == 0 { 0 } else { starts[kept] };
+    // The last patch may be partial; drop it. A typechange (status `T`, e.g.
+    // file <-> symlink) prints two patches, a deletion then a creation; an
+    // entry is kept only when all of its patches are whole.
+    let whole = starts.len().saturating_sub(1);
+    let mut kept = 0;
+    let mut kept_headers = 0;
+    for file in files {
+        let headers = patch_headers(file);
+        if kept_headers + headers > whole {
+            break;
+        }
+        kept += 1;
+        kept_headers += headers;
+    }
+    let keep_bytes = if kept_headers == 0 {
+        0
+    } else {
+        starts[kept_headers]
+    };
     let mut out = patch[..keep_bytes].to_vec();
     out.extend_from_slice(
         format!("TRUNCATED: {DIFF_FILE} exceeded {bound} bytes; omitted paths:\n").as_bytes(),
@@ -415,6 +431,17 @@ fn truncate_patch(patch: &[u8], files: &[FileChange], files_cut: bool, bound: us
         out.extend_from_slice(b"... and further paths (file list truncated)\n");
     }
     out
+}
+
+/// How many `diff --git` headers `git diff` prints for one `--name-status`
+/// entry: two for a typechange, which diff splits into a deletion and a
+/// creation, one otherwise.
+fn patch_headers(file: &FileChange) -> usize {
+    if file.status.starts_with('T') {
+        2
+    } else {
+        1
+    }
 }
 
 /// One path per line: verbatim, or quoted when it holds a control character.
@@ -551,5 +578,24 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("omitted paths:\nb\nc\n"), "{out}");
+    }
+
+    #[test]
+    fn truncate_patch_counts_both_patches_of_a_typechange() {
+        // [T a, M y] cut inside y: a's deletion and creation are whole.
+        let patch = b"diff --git a/a b/a\n-x\ndiff --git a/a b/a\n+y\ndiff --git a/y b/y\n+par";
+        let files = [change("T", "a"), change("M", "y")];
+        let out = String::from_utf8(truncate_patch(patch, &files, false, 10)).unwrap();
+        assert!(
+            out.starts_with("diff --git a/a b/a\n-x\ndiff --git a/a b/a\n+y\nTRUNCATED:"),
+            "{out}"
+        );
+        assert!(out.ends_with("omitted paths:\ny\n"), "{out}");
+
+        // Cut inside a's creation: the half-kept typechange is omitted.
+        let patch = b"diff --git a/a b/a\n-x\ndiff --git a/a b/a\n+par";
+        let out = String::from_utf8(truncate_patch(patch, &files, false, 10)).unwrap();
+        assert!(out.starts_with("TRUNCATED:"), "{out}");
+        assert!(out.ends_with("omitted paths:\na\ny\n"), "{out}");
     }
 }

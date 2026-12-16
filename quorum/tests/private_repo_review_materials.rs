@@ -260,6 +260,43 @@ fn oversized_diff_keeps_whole_patches_and_lists_omitted_paths() {
     );
 }
 
+#[test]
+fn typechange_before_an_oversized_patch_still_lists_the_omitted_path() {
+    let fx = Fixture::new();
+    fx.write("a", "regular file\n");
+    fx.write("y.txt", "y\n");
+    let base = fx.commit("base");
+    // a: regular file -> symlink, which `git diff` prints as two patches.
+    std::fs::remove_file(fx.work.join("a")).unwrap();
+    std::os::unix::fs::symlink("y.txt", fx.work.join("a")).unwrap();
+    fx.write("y.txt", &"a large change line\n".repeat(5_000));
+    let head = fx.commit("typechange and big");
+    fx.sync();
+
+    let range = format!("{base}...{head}");
+    let listing = String::from_utf8(fx.plain(&["diff", "--name-status", "-M", &range])).unwrap();
+    assert_eq!(listing, "T\ta\nM\ty.txt\n");
+    let full = String::from_utf8(fx.plain(&["diff", "-M", &range])).unwrap();
+    assert_eq!(full.matches("diff --git a/a b/a\n").count(), 2, "{full}");
+    let y_start = full.find("diff --git a/y.txt").unwrap();
+    let limits = ReviewLimits {
+        max_diff_bytes: y_start + 1_000,
+        ..ReviewLimits::default()
+    };
+    let (dir, materials) = fx.materials(&base, &head, None, &limits);
+    assert!(materials.truncated);
+    let diff = String::from_utf8(read(&dir, "diff.patch")).unwrap();
+    let (kept, trailer) = diff.split_at(diff.find("TRUNCATED: ").expect("trailer"));
+    assert_eq!(kept, &full[..y_start], "both patches of a are kept");
+    assert_eq!(
+        trailer,
+        format!(
+            "TRUNCATED: diff.patch exceeded {} bytes; omitted paths:\ny.txt\n",
+            limits.max_diff_bytes
+        )
+    );
+}
+
 /// A union-merged file and a hand-resolved conflict, merged in a work tree so
 /// `u.txt merge=union` applies, standing in for a daemon-made merge.
 fn union_merge(fx: &Fixture) -> (String, String) {
