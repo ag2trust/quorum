@@ -16,6 +16,8 @@ pub mod codex_agent;
 pub mod codex_stream;
 pub mod collector;
 pub mod doctor;
+#[cfg(unix)]
+pub mod export;
 // Dormant until the external process adapter consumes it.
 #[allow(dead_code)]
 pub mod external_agent;
