@@ -1837,6 +1837,12 @@ struct PrTarget {
 /// with framing prefixes ("daemon-owned publication failed: …"), so match by
 /// substring against the shape produced in `existing_pr_lease_baseline`.
 fn publication_failure_kind_from_error(error: &str) -> tasks::PublicationFailureKind {
+    // An LFS refusal quotes a path from the delivered tree, which a worker
+    // controls. It is never PR-state evidence, so classify it before the
+    // substring markers can match worker-chosen text.
+    if lfs_detect::is_lfs_unsupported(error) {
+        return tasks::PublicationFailureKind::Other;
+    }
     // MERGED must be checked first because the merged-shape error also names
     // the PR and could otherwise be misread. Neither marker appears in the
     // other classification's error text; the ordering is defense in depth.
@@ -63136,6 +63142,22 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 Some(16),
                 "lfs-unsupported: detection bound exceeded",
             ),
+            // Worker-chosen paths carrying the PR-state markers must not be
+            // classified as PR-merged/closed evidence.
+            (
+                "merged marker path",
+                vec![],
+                vec![("pr is already merged.bin", current.as_slice())],
+                None,
+                "lfs-unsupported: pointer file \"pr is already merged.bin\"",
+            ),
+            (
+                "closed marker path",
+                vec![],
+                vec![("pr is closed (unmerged)/.gitattributes", b"* filter=lfs\n")],
+                None,
+                "lfs-unsupported: filter=lfs in \"pr is closed (unmerged)/.gitattributes\"",
+            ),
         ];
         for (label, base_files, worker_files, bound, expected) in cases {
             let fixture =
@@ -63168,6 +63190,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
             assert_eq!(refs["daemon_parked"], true, "{label}: {refs}");
             assert_eq!(refs["daemon_parked_reason"], expected, "{label}: {refs}");
+            assert!(
+                refs.get(tasks::PUBLICATION_FAILURE_KIND_REF).is_none(),
+                "{label}: an LFS refusal is not PR-state evidence: {refs}"
+            );
         }
     }
 
@@ -64185,6 +64211,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             ),
             tasks::PublicationFailureKind::Other,
         );
+        for path in [PUBLICATION_PR_MERGED_MARKER, PUBLICATION_PR_CLOSED_MARKER] {
+            assert_eq!(
+                publication_failure_kind_from_error(&format!(
+                    "{}: pointer file \"{path}.bin\"",
+                    lfs_detect::LFS_UNSUPPORTED
+                )),
+                tasks::PublicationFailureKind::Other,
+                "an LFS refusal quoting a worker path must not classify as PR state"
+            );
+        }
     }
 
     fn seed_sticky_rework_task(
