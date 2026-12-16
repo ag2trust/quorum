@@ -442,8 +442,8 @@ fn cut_to_line(bytes: &mut Vec<u8>) {
 fn parse_log(log: &[u8], cut: bool, max_commits: u64) -> Result<(Vec<serde_json::Value>, bool)> {
     let mut fields: Vec<&[u8]> = log.split(|byte| *byte == 0).collect();
     fields.pop();
-    let records = fields.chunks_exact(5);
-    if !cut && !records.remainder().is_empty() {
+    let (records, remainder) = fields.as_chunks::<5>();
+    if !cut && !remainder.is_empty() {
         return Err(QuorumError::Io("git log printed a truncated record".into()));
     }
     let mut commits = Vec::new();
