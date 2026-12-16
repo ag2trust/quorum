@@ -41,14 +41,20 @@
 //! [`Workspace::retire`] moves a superseded workspace, with one no-replace
 //! rename, to `<worktree_base>/.retired/<name>-<unix time>` (technical spec,
 //! "Workspace lifecycle" §9 "Cleanup"); the retention sweep deletes it later.
-//! Retirement runs no git, follows no symlink, opens no entry of the tree, and
-//! never chmods. [`Workspace::list`] is the reconciliation enumeration: the
-//! direct children of `worktree_base`, without `.retired` and `.staging`.
+//! Retirement runs no git, follows no symlink, and opens nothing inside the
+//! tree. Its one permission change is the workspace root's owner write bit,
+//! set through a descriptor opened with `O_NOFOLLOW | O_DIRECTORY` (the
+//! technical spec's removal pattern) when a run has removed it: moving a
+//! directory to another parent rewrites its `..` entry, which the kernel
+//! permits only with write permission on that directory. Nothing inside the
+//! tree is chmodded, and nothing is chmodded through a path.
+//! [`Workspace::list`] is the reconciliation enumeration: the direct children
+//! of `worktree_base`, without `.retired` and `.staging`.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
@@ -267,13 +273,17 @@ impl Workspace {
     /// needed. Returns the retired path.
     ///
     /// Retirement runs no git, never follows a symlink (the rename moves a
-    /// symlink itself), never opens or reads an entry of the tree (so a FIFO
-    /// cannot block it), and never chmods. Invalid input is exit 2. Every
-    /// other failure is exit 3 and leaves the workspace where it was: an
+    /// symlink itself), and never opens or reads an entry inside the tree (so
+    /// a FIFO cannot block it). Moving a directory to another parent rewrites
+    /// its `..` entry, which the kernel permits only with write permission on
+    /// that directory, so when a run has removed the root's owner write bit,
+    /// retirement sets that one bit with `fchmod` on a descriptor of the root
+    /// opened with `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK`. The retired root
+    /// keeps the bit (the retention sweep needs it); nothing inside the tree
+    /// is chmodded. Invalid input is exit 2. Every other failure is exit 3 and
+    /// leaves the workspace where it was, with its root's mode put back: an
     /// existing retired entry of the same name, a `.retired` that is not a
-    /// real directory, and a workspace whose own directory is not writable
-    /// (moving a directory to another parent rewrites its `..` entry, which
-    /// the kernel permits only with write permission on that directory).
+    /// real directory, and a root the daemon cannot `fchmod`.
     pub fn retire(
         worktree_base: &Path,
         name: impl AsRef<OsStr>,
@@ -293,23 +303,27 @@ impl Workspace {
         let mut retired_name = name.to_os_string();
         retired_name.push(format!("-{retired_at}"));
         let destination = retired.join(retired_name);
-        rename_noreplace(&source, &destination).map_err(|error| {
-            let what = match error.kind() {
-                ErrorKind::AlreadyExists => {
-                    "target already exists; refusing to replace it".to_string()
-                }
-                ErrorKind::PermissionDenied => format!(
-                    "{error} (the workspace directory itself must be writable to change \
-                     its parent; retirement never chmods)"
-                ),
-                _ => error.to_string(),
+        let opened_root = make_root_movable(&source)?;
+        if let Err(error) = rename_noreplace(&source, &destination) {
+            let what = if error.kind() == ErrorKind::AlreadyExists {
+                "target already exists; refusing to replace it".to_string()
+            } else {
+                error.to_string()
             };
-            QuorumError::Io(format!(
+            let mut message = format!(
                 "retire workspace {} to {}: {what}",
                 source.display(),
                 destination.display()
-            ))
-        })?;
+            );
+            if let Some((root, mode)) = opened_root {
+                if let Err(restore) = root.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                    message.push_str(&format!(
+                        "; restoring mode {mode:o} on the workspace root also failed: {restore}"
+                    ));
+                }
+            }
+            return Err(QuorumError::Io(message));
+        }
         Ok(destination)
     }
 
@@ -355,6 +369,55 @@ impl Workspace {
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
+}
+
+/// Give a workspace root that is a real directory its owner write bit, so
+/// [`rename_noreplace`] can move it to another parent. The root is opened
+/// with `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK` and changed only through that
+/// descriptor (`File::set_permissions` is `fchmod`), so a symlink, FIFO, or
+/// other non-directory root is never opened or followed and is left to the
+/// rename, which moves the entry itself. Returns the descriptor and the
+/// root's previous mode when it changed the mode, so a failed rename can put
+/// it back.
+fn make_root_movable(root: &Path) -> Result<Option<(std::fs::File, u32)>> {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(root);
+    let file = match opened {
+        Ok(file) => file,
+        // A symlink (`ELOOP`) or non-directory root: nothing to change. A
+        // missing root fails loudly at the rename.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP | libc::ENOTDIR | libc::ENOENT)
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "open workspace root {}: {error}",
+                root.display()
+            )))
+        }
+    };
+    let io = |what: &str, error: std::io::Error| {
+        QuorumError::Io(format!("{what} workspace root {}: {error}", root.display()))
+    };
+    let mode = file
+        .metadata()
+        .map_err(|error| io("inspect", error))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if mode & 0o200 != 0 {
+        return Ok(None);
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode | 0o200))
+        .map_err(|error| io("restore the owner write bit on", error))?;
+    Ok(Some((file, mode)))
 }
 
 /// A `worktree_base` entry name [`Workspace::retire`] accepts: one path

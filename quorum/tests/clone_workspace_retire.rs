@@ -8,7 +8,7 @@
 //! `core.fsmonitor`, filter drivers, and symlinks to a sentinel secret, so any
 //! git command run in it fires a tripwire. The run then adds a FIFO and a
 //! symlink to a sentinel directory, and removes write permission from every
-//! file and directory inside its workspace.
+//! file and directory of its workspace, the workspace root included.
 
 #[path = "support/hostile_git.rs"]
 mod hostile_git;
@@ -65,7 +65,7 @@ impl Scene {
     }
 
     /// The hostile workspace at `<worktree_base>/<name>`, as a run left it:
-    /// every file 0444 and every directory below the root 0555. The fixture
+    /// every file 0444 and every directory, the root included, 0555. The fixture
     /// plants it outside `worktree_base` (it writes helper files beside it)
     /// and it is then moved in.
     fn hostile_workspace(&self, name: &str) -> PathBuf {
@@ -87,9 +87,6 @@ impl Scene {
             mkfifo(&fifo);
         }
         make_read_only(&ws);
-        // The root stays writable; see
-        // `a_workspace_whose_own_directory_is_read_only_fails_loudly_in_place`.
-        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
         ws
     }
 
@@ -240,6 +237,7 @@ fn a_run_chmodded_hostile_workspace_is_retired_promptly_without_touching_anythin
     let ws = scene.hostile_workspace(NAME);
     let before = tree_state(&ws);
     let sentinels = scene.sentinel_state();
+    assert_eq!(mode(&ws), 0o555);
     assert_eq!(mode(&ws.join(".git")), 0o555);
     assert_eq!(mode(&ws.join("nested")), 0o555);
     assert_eq!(mode(&ws.join("preflight.sh")), 0o444);
@@ -261,9 +259,13 @@ fn a_run_chmodded_hostile_workspace_is_retired_promptly_without_touching_anythin
         vec![format!("{NAME}-{RETIRED_AT}")]
     );
     assert_eq!(mode(&scene.worktree_base.join(RETIRED_DIR_NAME)), 0o700);
-    // The same inodes with the same modes: moved, not copied, and nothing was
-    // chmodded, opened, or followed.
-    assert_eq!(tree_state(&retired), before);
+    // The same inodes with the same modes: moved, not copied, and nothing
+    // inside the tree was chmodded, opened, or followed. The root alone gained
+    // its owner write bit, which the move to another parent requires.
+    let mut expected_tree = before.clone();
+    expected_tree.get_mut(Path::new("")).unwrap().0 |= 0o200;
+    assert_eq!(tree_state(&retired), expected_tree);
+    assert_eq!(mode(&retired), 0o755);
     assert_eq!(
         std::fs::read_link(retired.join("CLAUDE.md")).unwrap(),
         scene.sentinel
@@ -281,33 +283,50 @@ fn a_run_chmodded_hostile_workspace_is_retired_promptly_without_touching_anythin
 }
 
 #[test]
-fn a_workspace_whose_own_directory_is_read_only_fails_loudly_in_place() {
+fn a_read_only_root_that_cannot_be_retired_keeps_its_mode_in_place() {
     let scene = Scene::new();
     let ws = scene.hostile_workspace(NAME);
-    // The run also removed write permission from its workspace root. Moving
-    // a directory to another parent rewrites its `..` entry, which the kernel
-    // allows only with write permission on that directory, and retirement
-    // never chmods.
-    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let colliding = scene
+        .worktree_base
+        .join(RETIRED_DIR_NAME)
+        .join(format!("{NAME}-{RETIRED_AT}"));
+    std::fs::create_dir_all(&colliding).unwrap();
+    let colliding_inode = std::fs::metadata(&colliding).unwrap().ino();
     let before = tree_state(&ws);
     let sentinels = scene.sentinel_state();
+    assert_eq!(mode(&ws), 0o555);
 
     let error = retire_bounded(&scene.worktree_base, NAME, RETIRED_AT).unwrap_err();
     assert_eq!(error.exit_code(), 3, "{error}");
     assert!(
-        error.to_string().contains("retirement never chmods"),
+        error
+            .to_string()
+            .contains("already exists; refusing to replace it"),
         "{error}"
     );
 
-    assert_eq!(tree_state(&ws), before);
+    // The root's owner write bit, set for the move, is put back.
     assert_eq!(mode(&ws), 0o555);
-    assert_eq!(scene.retired_entries(), Vec::<String>::new());
+    assert_eq!(tree_state(&ws), before);
+    assert_eq!(
+        std::fs::metadata(&colliding).unwrap().ino(),
+        colliding_inode
+    );
+    assert_eq!(
+        scene.retired_entries(),
+        vec![format!("{NAME}-{RETIRED_AT}")]
+    );
     assert_eq!(scene.sentinel_state(), sentinels);
     scene.tripwire.assert_empty();
     assert_eq!(
         scene.listed(),
         vec![(NAME.to_string(), EntryKind::Directory)]
     );
+
+    // A free name succeeds.
+    let retired = retire_bounded(&scene.worktree_base, NAME, RETIRED_AT + 1).unwrap();
+    assert_eq!(mode(&retired), 0o755);
+    scene.tripwire.assert_empty();
 }
 
 #[test]
@@ -317,6 +336,7 @@ fn a_colliding_retired_name_fails_loudly_and_replaces_nothing() {
     std::fs::create_dir(&ws).unwrap();
     std::fs::write(ws.join("work.txt"), "uncommitted\n").unwrap();
     let ws_inode = std::fs::metadata(&ws).unwrap().ino();
+    let ws_mode = mode(&ws);
 
     // An empty directory (which plain rename(2) would replace) and a
     // non-empty one, at the retired name.
@@ -358,6 +378,8 @@ fn a_colliding_retired_name_fails_loudly_and_replaces_nothing() {
     // A free name succeeds.
     let moved = retire_bounded(&scene.worktree_base, NAME, RETIRED_AT + 2).unwrap();
     assert_eq!(std::fs::metadata(&moved).unwrap().ino(), ws_inode);
+    // A root that already had its owner write bit keeps its exact mode.
+    assert_eq!(mode(&moved), ws_mode);
     assert!(std::fs::symlink_metadata(&ws).is_err());
 }
 
