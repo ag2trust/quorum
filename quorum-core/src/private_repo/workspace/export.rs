@@ -418,12 +418,15 @@ struct Pax {
     size: Option<u64>,
 }
 
+/// (actual parent path, lowercased name) to the actual name created there.
+type FoldTable = HashMap<(Vec<u8>, Vec<u8>), Vec<u8>>;
+
 struct Extractor<R> {
     src: Bounded<R>,
     root: RawFd,
     /// The [`ExportSeam::fold_case`] table: (actual parent path, lowercased
     /// name) to the actual name created there.
-    fold: Option<HashMap<(Vec<u8>, Vec<u8>), Vec<u8>>>,
+    fold: Option<FoldTable>,
 }
 
 fn extract<R: Read>(
