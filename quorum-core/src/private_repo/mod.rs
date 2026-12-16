@@ -6,7 +6,9 @@
 //! carries `remote_url` validation and derivation ([`url`]), and
 //! [`PrivateRepo`]: create, startup verification ([`verify`]), `resolve`, and
 //! `is_ancestor`, `tree_entry`, the hardened transport fetches ([`fetch`]),
-//! and quarantined, resource-bounded pack indexing ([`quarantine`]).
+//! quarantined, resource-bounded pack indexing ([`quarantine`]), and the
+//! provenance, membership, and history checks over a quarantine
+//! ([`import_checks`]).
 //!
 //! Every local git process on the private repository runs through the
 //! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
@@ -15,6 +17,7 @@
 //! command runs under the repository's manager mutex.
 
 pub mod fetch;
+pub mod import_checks;
 pub mod quarantine;
 pub mod url;
 pub mod verify;
@@ -30,6 +33,7 @@ use crate::error::{QuorumError, Result};
 use crate::git::{validate_sha, GitCommand, HardenedGit, LocalGit, ObjectFormat};
 
 pub use fetch::FetchSource;
+pub use import_checks::{CheckInputs, Checked, Received};
 pub use quarantine::{IndexOutcome, IndexedPack, Quarantine};
 pub use url::{derive_remote_url, validate_remote_url, RemoteScheme, RemoteUrl};
 pub use verify::VerifyPaths;
