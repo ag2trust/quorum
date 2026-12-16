@@ -187,7 +187,10 @@ fn materials_match_plain_git_and_run_no_planted_command() {
     assert_eq!(shas, expected.lines().collect::<Vec<_>>());
     assert_eq!(commits[0]["subject"], "add");
     assert_eq!(commits[0]["author"], "Fixture");
-    assert_eq!(commits[0]["date"], "2023-11-14T22:13:20+00:00");
+    // git's strict-ISO spelling of +0000 varies by release (`+00:00`, `Z`).
+    let date = String::from_utf8(fx.plain(&["log", "-1", "--format=%aI", &head])).unwrap();
+    assert_eq!(commits[0]["date"], date.trim());
+    assert!(date.starts_with("2023-11-14T22:13:20"), "{date}");
     assert_eq!(commits[1]["parents"][0], base.as_str());
 
     fx.tripwire.assert_empty();
