@@ -121,6 +121,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install --yes sqlite3
+      - run: >-
+          sudo apt-get -o Acquire::Retries=5 update &&
+          sudo apt-get -o Acquire::Retries=5 install --yes sqlite3
       - run: docker buildx build --load --platform linux/amd64 --tag quorum:ci .
       - run: docker/verify.sh quorum:ci
