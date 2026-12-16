@@ -100,7 +100,7 @@ impl ServeHandle {
         .map(|s| s.to_string())
         .collect();
 
-        let mut child = common::test_daemon_command(cargo_bin("quorum"))
+        let mut child = common::test_daemon_command(cargo_bin("quorum"), home)
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .args(&args)

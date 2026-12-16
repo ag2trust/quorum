@@ -61,7 +61,7 @@ fn serve(home: &Path, operator_home: &Path, repo_dir: &Path, root: &Path) -> Com
     std::fs::create_dir_all(operator_home).unwrap();
     let names = root.join("names.txt");
     std::fs::write(&names, "Pusher\nReviewer\nSecond\n").unwrap();
-    let mut command = common::test_daemon_command(assert_cmd::cargo::cargo_bin("quorum"));
+    let mut command = common::test_daemon_command(assert_cmd::cargo::cargo_bin("quorum"), home);
     command
         .env("QUORUM_HOME", home)
         .env("QUORUM_REPO", REPO)

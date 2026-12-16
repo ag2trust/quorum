@@ -87,11 +87,30 @@ pub fn compiled_build_object_id() -> String {
     full.to_string()
 }
 
-/// Construct a daemon command with the debug-build test pacing override.
-pub fn test_daemon_command(program: impl AsRef<OsStr>) -> Command {
+/// Construct a daemon command with the debug-build test pacing override and
+/// its temp dir scoped to the test's own `home` directory.
+///
+/// Tests routinely SIGKILL their daemon, which skips the agent endpoint's
+/// `Drop` and the run-private config `TempDir`s. With `TMPDIR` pointing at
+/// `home` (std::env::temp_dir and tempfile honour it), those artifacts are
+/// removed with the test's `TempDir` instead of accumulating in the shared
+/// system temp dir. Use [`daemon_agent_endpoint`] for the matching locator.
+pub fn test_daemon_command(program: impl AsRef<OsStr>, home: impl AsRef<Path>) -> Command {
     let mut command = Command::new(program);
-    command.env("QUORUM_TEST_TICK_PACING_MS", TEST_TICK_PACING_MS);
     command
+        .env("QUORUM_TEST_TICK_PACING_MS", TEST_TICK_PACING_MS)
+        .env("TMPDIR", home.as_ref());
+    command
+}
+
+/// The agent endpoint socket `quorum serve` derives for `db` when spawned by
+/// [`test_daemon_command`] with this `home` (mirrors `agent_endpoint::locator`).
+pub fn daemon_agent_endpoint(home: &Path, db: &Path) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    db.hash(&mut hasher);
+    home.join(format!("quorum-agent-{:016x}", hasher.finish()))
+        .join("endpoint.sock")
 }
 
 /// Poll an observable test state until it is ready or fail with the last value seen.

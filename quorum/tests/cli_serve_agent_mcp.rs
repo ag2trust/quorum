@@ -91,7 +91,7 @@ fn seed_task(home: &Path, title: &str) -> i64 {
 }
 
 fn serve_command(home: &Path, repo: &Path, worktrees: &Path, agent_bin: &Path) -> Command {
-    let mut command = common::test_daemon_command(quorum_bin());
+    let mut command = common::test_daemon_command(quorum_bin(), home);
     command
         .env("QUORUM_HOME", home)
         .env("QUORUM_REPO", REPO)
