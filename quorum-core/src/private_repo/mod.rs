@@ -9,7 +9,8 @@
 //! quarantined, resource-bounded pack indexing ([`quarantine`]), the
 //! provenance, membership, and history checks over a quarantine
 //! ([`import_checks`]), and the verified import that sequences them through
-//! ordered promotion and the task head ref update ([`import`]).
+//! ordered promotion and the task head ref update ([`import`]), and clone-mode
+//! workspace seeding in staging with a no-replace handover ([`workspace`]).
 //!
 //! Every local git process on the private repository runs through the
 //! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
@@ -23,6 +24,7 @@ pub mod import_checks;
 pub mod quarantine;
 pub mod url;
 pub mod verify;
+pub mod workspace;
 
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
