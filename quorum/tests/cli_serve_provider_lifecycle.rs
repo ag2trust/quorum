@@ -17,15 +17,10 @@ fn cargo_bin(name: &str) -> std::path::PathBuf {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&db, &mut hasher);
-    std::env::temp_dir()
-        .join(format!(
-            "quorum-agent-{:016x}",
-            std::hash::Hasher::finish(&hasher)
-        ))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn init_git_repo(dir: &std::path::Path) {
@@ -35,18 +30,27 @@ fn init_git_repo(dir: &std::path::Path) {
         vec!["-C", &d, "config", "user.email", "test@test.com"],
         vec!["-C", &d, "config", "user.name", "Test"],
         vec!["-C", &d, "commit", "--allow-empty", "-m", "init"],
-        vec!["-C", &d, "remote", "add", "origin", &d],
+        vec!["-C", &d, "remote", "add", "origin", &format!("file://{d}")],
         vec!["-C", &d, "fetch", "origin"],
     ] {
         assert!(Command::new("git").args(args).status().unwrap().success());
     }
 }
 
+/// Configure a `pre-push` hook that records itself in the returned tripwire
+/// file and rejects. Daemon publication must never run it.
 #[cfg(unix)]
-fn install_real_pre_push_hook(repo: &std::path::Path, hook_dir: &std::path::Path) {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.githooks/pre-push");
+fn install_tripwire_pre_push_hook(
+    repo: &std::path::Path,
+    hook_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    let tripwire = hook_dir.join("pre-push-ran");
     let installed = hook_dir.join("pre-push");
-    std::fs::copy(source, &installed).unwrap();
+    std::fs::write(
+        &installed,
+        format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", tripwire.display()),
+    )
+    .unwrap();
     std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Command::new("git")
         .args([
@@ -59,6 +63,7 @@ fn install_real_pre_push_hook(repo: &std::path::Path, hook_dir: &std::path::Path
         .status()
         .unwrap()
         .success());
+    tripwire
 }
 
 fn test_command_path(shim_dir: &std::path::Path) -> String {
@@ -861,6 +866,9 @@ impl Case {
             r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$QUORUM_TEST_GH_STATE/calls"
+# GhCommand children carry GIT_DIR at a nonexistent path; the shim's own
+# fixture lookups below target the test repo explicitly.
+unset GIT_DIR GIT_CEILING_DIRECTORIES
 cmd="${1:-} ${2:-}"
 if [ "$cmd" = "auth token" ]; then printf 'shim-token\n'; exit 0; fi
 if [ "$cmd" = "pr create" ]; then
@@ -886,6 +894,7 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
   if [ -f "$QUORUM_TEST_GH_STATE/block-pr-view" ]; then
     : > "$QUORUM_TEST_GH_STATE/started-pr-view"
     while [ ! -f "$QUORUM_TEST_GH_STATE/release-pr-view" ]; do /bin/sleep 0.05; done
@@ -951,7 +960,7 @@ fi
         let path = test_command_path(gh_shim.path());
         let sentinel = tempfile::tempdir().unwrap();
         let (runner_hold_reader, runner_hold_writer) = runner_hold_pipe();
-        let mut serve = common::test_daemon_command(cargo_bin("quorum"));
+        let mut serve = common::test_daemon_command(cargo_bin("quorum"), home.path());
         serve
             .env("QUORUM_HOME", home.path())
             .env("QUORUM_REPO", "test/repo")
@@ -1097,7 +1106,7 @@ fi
         std::fs::write(&config_path, &config_contents).unwrap();
         let sentinel = tempfile::tempdir().unwrap();
         let (runner_hold_reader, runner_hold_writer) = runner_hold_pipe();
-        let mut serve = common::test_daemon_command(cargo_bin("quorum"));
+        let mut serve = common::test_daemon_command(cargo_bin("quorum"), self.home.path());
         serve
             .env("QUORUM_HOME", self.home.path())
             .env("QUORUM_REPO", "test/repo")
@@ -1430,9 +1439,13 @@ fn assert_parked_rework_retry_publishes_from(remote_state: ParkedRemoteState) {
     assert_ne!(delivery_sha, stale_source_sha);
 
     let hooks = tempfile::tempdir().unwrap();
-    install_real_pre_push_hook(case._repo.path(), hooks.path());
+    let hook_ran = install_tripwire_pre_push_hook(case._repo.path(), hooks.path());
     case.done(&worker, &[]);
     case.handle.wait_for("PR #10 ready for review");
+    assert!(
+        !hook_ran.exists(),
+        "daemon publication ran the repository pre-push hook"
+    );
 
     let remote_sha = String::from_utf8(
         Command::new("git")
@@ -1466,7 +1479,7 @@ fn assert_parked_rework_retry_publishes_from(remote_state: ParkedRemoteState) {
 
 #[cfg(unix)]
 #[test]
-fn parked_rework_publication_retry_preserves_pr_ancestry_and_passes_real_hook() {
+fn parked_rework_publication_retry_preserves_pr_ancestry_without_repository_hook() {
     assert_parked_rework_retry_publishes_from(ParkedRemoteState::ExpectedHead);
 }
 
@@ -1572,7 +1585,7 @@ fn parked_rework_publication_retry_parks_when_remote_head_moved() {
     assert_eq!(
         calls
             .lines()
-            .filter(|line| line.starts_with("pr view 10"))
+            .filter(|line| line.starts_with("pr view --repo test/repo 10"))
             .count(),
         1
     );
@@ -1682,7 +1695,9 @@ fn continuation_worker_without_pr_recovers_pre_fix_intent_with_spawn_lease() {
     drop(conn);
 
     let gh_calls = std::fs::read_to_string(case.gh_shim.path().join("state/calls")).unwrap();
-    assert!(gh_calls.lines().any(|line| line.starts_with("pr view 10")));
+    assert!(gh_calls
+        .lines()
+        .any(|line| line.starts_with("pr view --repo test/repo 10")));
     assert!(
         !gh_calls.lines().any(|line| line.starts_with("pr create")
             || (line.starts_with("pr list") && line.contains("--head"))),

@@ -1536,6 +1536,37 @@ pub fn create_ci_failure_fix_task(
     }))
 }
 
+/// Upper bound on candidate ids per [`reclaimable_checkouts`] read, which also
+/// keeps the bound-parameter count far below SQLite's limit.
+pub const RECLAIM_CANDIDATE_LIMIT: usize = 256;
+
+/// Of the candidate ids, return the rows whose kept checkout (worktree and
+/// local `sync/<id>` branch) may be reclaimed: terminal, inactive, and either
+/// unbound or bound to a judgment task that is itself terminal. A bound task
+/// that is missing is never treated as terminal. Ids beyond
+/// [`RECLAIM_CANDIDATE_LIMIT`] are ignored for this call.
+pub fn reclaimable_checkouts(conn: &Connection, ids: &[i64]) -> Result<Vec<BranchSync>> {
+    let ids = &ids[..ids.len().min(RECLAIM_CANDIDATE_LIMIT)];
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM branch_syncs
+         WHERE id IN ({placeholders})
+           AND active=0 AND phase IN ('done','noop','failed','cancelled')
+           AND (task_id IS NULL
+                OR EXISTS (SELECT 1 FROM tasks t
+                           WHERE t.id=branch_syncs.task_id
+                             AND t.status IN ('done','failed','cancelled')))
+         ORDER BY id ASC"
+    ))?;
+    let syncs = stmt
+        .query_map(params_from_iter(ids.iter()), row_to_branch_sync)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(syncs)
+}
+
 /// Return the most recent terminal rows, newest first. Bounded by `limit` so
 /// a long history stays cheap for a short read.
 pub fn list_recent_terminal(conn: &Connection, limit: i64) -> Result<Vec<BranchSync>> {
@@ -2285,6 +2316,49 @@ mod tests {
             .unwrap();
         assert_eq!(attempts, FAILURE_COMMENT_MAX_ATTEMPTS);
         assert!(exhausted);
+    }
+
+    #[test]
+    fn reclaimable_checkouts_selects_only_terminal_rows_with_terminal_tasks() {
+        let (_dir, mut conn) = open_tmp();
+        let judged = |conn: &mut Connection, from: &str, now: i64| {
+            let sync = requested(request(conn, from, "main", "A", now).unwrap());
+            pin_and_conflict(conn, sync.id);
+            match create_conflict_judgment_task(conn, sync.id, &[], now + 10).unwrap() {
+                ConflictJudgmentOutcome::Created(task) => (sync, task.task_id),
+                ConflictJudgmentOutcome::NotEligible => unreachable!(),
+            }
+        };
+        // Active judgment-pending row bound to a live task.
+        let (live, live_task) = judged(&mut conn, "develop", 100);
+        // Terminal row whose bound task is still live.
+        let (bound, bound_task) = judged(&mut conn, "release", 200);
+        fail(&mut conn, bound.id, "conflict", "boom", 300)
+            .unwrap()
+            .unwrap();
+        // Terminal unbound row.
+        let unbound = requested(request(&mut conn, "a", "b", "A", 400).unwrap());
+        fail(&mut conn, unbound.id, "requested", "boom", 401)
+            .unwrap()
+            .unwrap();
+        let ids = [live.id, bound.id, unbound.id, 9_999];
+        let reclaimable = |conn: &Connection| {
+            reclaimable_checkouts(conn, &ids)
+                .unwrap()
+                .into_iter()
+                .map(|sync| sync.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reclaimable(&conn), vec![unbound.id]);
+
+        conn.execute(
+            "UPDATE tasks SET status='done' WHERE id IN (?1,?2)",
+            [live_task, bound_task],
+        )
+        .unwrap();
+        // A non-terminal row is never reclaimable, even with a finished task.
+        assert_eq!(reclaimable(&conn), vec![bound.id, unbound.id]);
+        assert!(reclaimable_checkouts(&conn, &[]).unwrap().is_empty());
     }
 
     #[test]

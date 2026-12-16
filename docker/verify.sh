@@ -80,6 +80,10 @@ printf 'FROM %s\nUSER 0\nRUN printf "\\nGH_TOKEN = \\"fixture-not-a-secret\\"\\n
 printf 'FROM %s\nUSER 0\nRUN printf "\\ndb = \\"/data/quorum/repos/x/quorum.db\\"\\n" >>/usr/share/quorum/serve-codex.toml\n' "$image" \
   | negative provider-config-dbpath 'a Quorum DB path planted in the provider config' \
     'Quorum database path in agent-facing provider config: /usr/share/quorum/serve-codex.toml'
+printf 'FROM %s\nUSER 0\nRUN printf "#!/bin/sh\\necho git version 2.42.4\\n" >/usr/bin/git && chmod 0755 /usr/bin/git\n' "$image" \
+  | negative git-below-floor 'git below the 2.43 floor' 'git 2.42 is below the 2.43 floor'
+printf 'FROM %s\nUSER 0\nRUN printf "#!/bin/sh\\necho git version 1.99.9\\n" >/usr/bin/git && chmod 0755 /usr/bin/git\n' "$image" \
+  | negative git-old-major 'git with an older major version' 'git 1.99 is below the 2.43 floor'
 
 # A context with no .dockerignore admits VCS metadata, local DBs and build
 # output; an oversized one breaks the bound. The real .dockerignore filters the

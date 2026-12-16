@@ -539,6 +539,11 @@ pub enum Command {
         /// PR number. stdout: "conflicting" => PR has conflicts; anything else => mergeable.
         #[arg(long, hide = true)]
         merge_mergeability_cmd: Option<String>,
+        /// Test-only gate for the incomplete clone workspace mode. Without it,
+        /// `workspace_mode = "clone"` is refused (exit 2). Removed once clone
+        /// mode is complete.
+        #[arg(long, hide = true)]
+        incomplete_clone_mode: bool,
         /// Seconds to wait for required status checks before merging (default: 900).
         #[arg(long)]
         merge_checks_timeout_secs: Option<u64>,
@@ -601,7 +606,7 @@ pub enum Command {
         #[arg(long)]
         drain_timeout_secs: Option<u64>,
         /// Owner/name of the daemon's own repo (e.g. "ag2trust/quorum").
-        /// Default: derived from --repo-dir's origin remote via `gh repo view`.
+        /// Default: the configured --repo.
         #[arg(long)]
         self_repo: Option<String>,
         /// Interval between git ls-remote build-staleness checks in seconds (default: 600).
@@ -711,7 +716,8 @@ pub enum Command {
         /// PR number to interpret.
         #[arg(long)]
         pr: i64,
-        /// GitHub repo slug (owner/name). Uses `gh` default if omitted.
+        /// GitHub repo slug (owner/name). Required for the GitHub fetch: gh is
+        /// never run from a checkout, so an omitted slug fails loudly.
         #[arg(long)]
         repo: Option<String>,
         /// Task ID to associate findings with.

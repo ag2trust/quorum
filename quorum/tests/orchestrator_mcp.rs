@@ -1496,11 +1496,11 @@ fn peers_without_the_token_cannot_hold_the_listener() {
 
 // --- separation from the managed-agent MCP, against a real daemon ---
 
-fn endpoint_path(db: &Path) -> PathBuf {
+/// The endpoint `Daemon::start` serves for `db`; its TMPDIR is `home`.
+fn endpoint_path(home: &Path, db: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     db.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("quorum-agent-{:016x}", hasher.finish()))
+    home.join(format!("quorum-agent-{:016x}", hasher.finish()))
         .join("endpoint.sock")
 }
 
@@ -1523,7 +1523,7 @@ fn init_git_repo(dir: &Path) {
         .arg("-C")
         .arg(dir)
         .args(["remote", "add", "origin"])
-        .arg(dir)
+        .arg(format!("file://{}", dir.display()))
         .status()
         .unwrap()
         .success());
@@ -1559,6 +1559,9 @@ impl Daemon {
     fn start(home: &Path, repo: &Path, worktrees: &Path, names: &Path, config: &Path) -> Self {
         let mut child = Command::new(quorum_bin())
             .env("QUORUM_HOME", home)
+            // Scope the daemon temp dir (endpoint locator, run config) to the
+            // test home so a killed daemon leaves nothing in the system temp dir.
+            .env("TMPDIR", home)
             .env("QUORUM_REPO", REPO)
             .args(["serve", "--config"])
             .arg(config)
@@ -1670,7 +1673,7 @@ fn agent_and_orchestrator_tools_never_cross_listeners() {
     let mut agent_command = Command::new(quorum_bin());
     agent_command
         .args(["agent-mcp", "--listen", "127.0.0.1:0"])
-        .env("QUORUM_AGENT_ENDPOINT", endpoint_path(&db))
+        .env("QUORUM_AGENT_ENDPOINT", endpoint_path(&home, &db))
         .env("QUORUM_REPO", REPO)
         .env_remove("QUORUM_RUN_ID")
         .env_remove("QUORUM_AGENT")

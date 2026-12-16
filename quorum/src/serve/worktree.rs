@@ -1,6 +1,6 @@
 //! Serialized git worktree operations for agent isolation.
 
-use quorum_core::git::git_command;
+use quorum_core::git::{git_command, set_empty_attr_source, ObjectFormat};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,6 +16,57 @@ const GIT_PIPE_LIMIT: usize = 1024 * 1024;
 // the complete error within the serving layer's provisioning-cause bound.
 const PUSH_REJECTION_MAX_BYTES: usize = 2048;
 
+/// `git rev-parse --show-object-format`, in `dir` or else the current
+/// directory. This probe reads no attributes and is the one non-checkout
+/// command that runs without `GIT_ATTR_SOURCE`: the empty tree to set depends
+/// on its answer.
+pub(crate) fn object_format_probe(git_bin: &Path, dir: Option<&Path>) -> std::process::Command {
+    let mut probe = git_command(git_bin);
+    if let Some(dir) = dir {
+        probe.arg("-C").arg(dir);
+    }
+    probe
+        .args(["rev-parse", "--show-object-format"])
+        .stdin(Stdio::null());
+    probe
+}
+
+/// Object format from an [`object_format_probe`] result. Anything but a
+/// successful `sha256` answer is SHA-1. That fallback is fail-safe: outside a
+/// repository there are no repository attributes, and a SHA-1 empty tree in a
+/// SHA-256 repository makes git refuse (`bad --attr-source`) the moment it
+/// would read attributes, never read the repository's own.
+fn probed_object_format(output: Option<&std::process::Output>) -> ObjectFormat {
+    match output {
+        Some(output) if output.status.success() && output.stdout == b"sha256\n" => {
+            ObjectFormat::Sha256
+        }
+        _ => ObjectFormat::Sha1,
+    }
+}
+
+/// Object format of the repository at `dir` (the current directory when
+/// `None`), for `GIT_ATTR_SOURCE` on synchronous non-checkout call sites.
+pub(crate) fn repository_object_format(dir: Option<&Path>) -> ObjectFormat {
+    let output = object_format_probe(Path::new("git"), dir)
+        .stderr(Stdio::null())
+        .output()
+        .ok();
+    probed_object_format(output.as_ref())
+}
+
+/// The shared hardened `git_command` plus `GIT_ATTR_SOURCE` = the empty tree
+/// of `format`, for a command that does not check out files: repository
+/// `.gitattributes` cannot attach filters, drivers, or textconv to it.
+pub(crate) fn git_non_checkout_command(
+    git_bin: impl AsRef<std::ffi::OsStr>,
+    format: ObjectFormat,
+) -> std::process::Command {
+    let mut command = git_command(git_bin);
+    set_empty_attr_source(&mut command, format);
+    command
+}
+
 mod recover;
 pub(crate) use recover::{daemon_attribution, recover_ref_task_id, RECOVER_REFS_PER_TASK};
 pub use recover::{RecoverIdentity, RecoverRef, RecoverResume, ReleaseError};
@@ -26,6 +77,15 @@ pub struct WorktreeManager {
     fetch_timeout: Duration,
     local_timeout: Duration,
     commit_identity: Option<CommitIdentity>,
+    /// Object format of the managed repository (and so of its worktrees),
+    /// which selects the empty tree non-checkout commands use as
+    /// `GIT_ATTR_SOURCE`.
+    object_format: ObjectFormat,
+    /// Daemon push URL, resolved once at startup (`remote_url`, or derived
+    /// from `repo_dir`). Every daemon push and its PR-head fetch and
+    /// `ls-remote` verification name it; a worktree's `remote.origin.url` is
+    /// never read. `None` refuses every daemon push.
+    push_url: Option<String>,
 }
 
 /// Author/committer identity the daemon applies to the commits its own git
@@ -147,7 +207,7 @@ fn truncate_utf8_suffix(value: &str, limit: usize) -> &str {
     &value[start..]
 }
 
-/// Bound a durable diagnostic without discarding either the hook's headline
+/// Bound a durable diagnostic without discarding either the remote's headline
 /// or Git's final rejection summary.
 fn middle_truncate_git_output(value: &str, limit: usize) -> String {
     const MARKER: &str = "\n…<middle truncated>…\n";
@@ -167,17 +227,16 @@ fn middle_truncate_git_output(value: &str, limit: usize) -> String {
     )
 }
 
-fn push_rejection(remote_ref: &str, new_branch: bool, stdout: &[u8], stderr: &[u8]) -> String {
+/// Durable diagnostic for a rejected daemon push: git's and the remote's own
+/// rejection text (stderr). Daemon pushes run no repository hook, so stdout
+/// carries nothing worth recording.
+fn push_rejection(remote_ref: &str, new_branch: bool, stderr: &[u8]) -> String {
     let target = if new_branch {
         format!("daemon push to new branch {remote_ref} rejected:")
     } else {
         format!("daemon push to {remote_ref} rejected:")
     };
-    let diagnostic = format!(
-        "{target}\nhook-stdout:\n{}\nstderr:\n{}",
-        git_diagnostic(stdout),
-        git_diagnostic(stderr)
-    );
+    let diagnostic = format!("{target}\nstderr:\n{}", git_diagnostic(stderr));
     middle_truncate_git_output(&diagnostic, PUSH_REJECTION_MAX_BYTES)
 }
 
@@ -388,7 +447,15 @@ pub(crate) async fn is_strict_ancestor(
     if ancestor == descendant {
         return Ok(false);
     }
-    let mut cmd = Command::from(git_command(Path::new("git")));
+    let probe = run_git(
+        Command::from(object_format_probe(Path::new("git"), Some(repo_dir))),
+        DEFAULT_LOCAL_TIMEOUT,
+        "git rev-parse --show-object-format",
+    )
+    .await
+    .ok();
+    let format = probed_object_format(probe.as_ref());
+    let mut cmd = Command::from(git_non_checkout_command("git", format));
     cmd.arg("-C")
         .arg(repo_dir)
         .args(["merge-base", "--is-ancestor", ancestor, descendant]);
@@ -418,6 +485,8 @@ impl WorktreeManager {
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             local_timeout: DEFAULT_LOCAL_TIMEOUT,
             commit_identity: None,
+            object_format: ObjectFormat::Sha1,
+            push_url: None,
         }
     }
 
@@ -426,6 +495,24 @@ impl WorktreeManager {
     #[allow(dead_code)] // wired once serve config resolves the identity
     pub fn with_commit_identity(mut self, identity: CommitIdentity) -> Self {
         self.commit_identity = Some(identity);
+        self
+    }
+
+    /// Set the managed repository's object format. Without it the manager
+    /// assumes SHA-1.
+    pub fn with_object_format(mut self, format: ObjectFormat) -> Self {
+        self.object_format = format;
+        self
+    }
+
+    pub(crate) fn object_format(&self) -> ObjectFormat {
+        self.object_format
+    }
+
+    /// Set the daemon push URL resolved at startup. Without one, every daemon
+    /// push fails before any transport command runs.
+    pub fn with_push_url(mut self, url: impl Into<String>) -> Self {
+        self.push_url = Some(url.into());
         self
     }
 
@@ -441,25 +528,40 @@ impl WorktreeManager {
             fetch_timeout,
             local_timeout,
             commit_identity: None,
+            object_format: ObjectFormat::Sha1,
+            push_url: None,
         }
     }
 
-    /// Base git command for every daemon invocation.
+    /// Base git command for every daemon invocation that does not check out
+    /// files: the shared hardened constructor with `GIT_ATTR_SOURCE` set to
+    /// the repository's empty tree.
     fn git_base(&self) -> Command {
-        Command::from(git_command(&self.git_bin))
+        Command::from(git_non_checkout_command(&self.git_bin, self.object_format))
     }
 
+    /// Non-checkout git command in `repo_dir`.
     fn git_cmd(&self, repo_dir: &Path) -> Command {
         let mut cmd = self.git_base();
         cmd.arg("-C").arg(repo_dir);
         cmd
     }
 
-    /// Git command for an operation that may create a commit. The configured
-    /// identity is passed through the author/committer environment, which
-    /// takes precedence over both ambient config and inherited daemon env.
+    /// Git command that checks out files (`worktree add`, a merge that
+    /// updates a worktree). No `GIT_ATTR_SOURCE`: the checkout must honor the
+    /// tree's own attributes (`eol`, `text`).
+    fn git_checkout_cmd(&self, repo_dir: &Path) -> Command {
+        let mut cmd = Command::from(git_command(&self.git_bin));
+        cmd.arg("-C").arg(repo_dir);
+        cmd
+    }
+
+    /// Git command for a merge that updates a worktree and may create a
+    /// commit, so a checkout command. The configured identity is passed
+    /// through the author/committer environment, which takes precedence over
+    /// both ambient config and inherited daemon env.
     fn git_commit_cmd(&self, repo_dir: &Path) -> Command {
-        let mut cmd = self.git_cmd(repo_dir);
+        let mut cmd = self.git_checkout_cmd(repo_dir);
         if let Some(identity) = &self.commit_identity {
             cmd.env("GIT_AUTHOR_NAME", &identity.name)
                 .env("GIT_AUTHOR_EMAIL", &identity.email)
@@ -658,34 +760,62 @@ impl WorktreeManager {
         Ok(result)
     }
 
-    /// Build a daemon-only push command that bypasses the worktree's poisoned
-    /// `pushurl`. Managed agents' ordinary pushes hit that best-effort lockout;
-    /// the daemon obtains the normal fetch URL for its explicit protocol push.
-    /// This is not credential isolation: D4 must enforce that separately.
-    /// Caller MUST hold `self.lock`.
+    /// The startup push URL, re-checked against the configuration a command
+    /// in `worktree_dir` reads: `ls-remote --get-url` must print it unchanged
+    /// and no `url.*.insteadOf`/`pushInsteadOf` prefix or `remote.<url>.*`
+    /// section may apply ([`quorum_core::git::TransportGit::verify_remote_url`]).
+    /// Run before the first transport command of a push path and again right
+    /// before the push. A missing URL or a rewrite is an error, which parks
+    /// the publication.
+    async fn verified_push_url(&self, worktree_dir: &Path) -> Result<String, String> {
+        let url = self
+            .push_url
+            .clone()
+            .ok_or("daemon push URL is not configured; refusing to push")?;
+        let git_bin = self.git_bin.clone();
+        let git_dir = worktree_dir.join(".git");
+        let format = self.object_format;
+        let checked = url.clone();
+        tokio::task::spawn_blocking(move || -> quorum_core::error::Result<()> {
+            let empty = quorum_core::git::process_empty_dir()?;
+            quorum_core::git::HardenedGit::startup(
+                git_bin,
+                empty.state_dir(),
+                quorum_core::git::WorkspaceMode::LinkedWorktree,
+            )?
+            .transport(
+                git_dir,
+                format,
+                &checked,
+                quorum_core::git::TransportConfig::Inherit,
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("daemon push URL check join failed: {error}"))?
+        .map_err(|error| format!("daemon push URL refused: {error}"))?;
+        Ok(url)
+    }
+
+    /// Build a daemon-only push command to the startup push URL (never the
+    /// worktree's `origin`), re-verifying that URL first. Managed agents'
+    /// ordinary pushes hit the worktree's poisoned `pushurl`; this explicit
+    /// protocol push does not. This is not credential isolation: D4 must
+    /// enforce that separately. Caller MUST hold `self.lock`.
     async fn daemon_push_cmd(
         &self,
         worktree_dir: &Path,
         refspec: &str,
         lease: &str,
     ) -> Result<Command, String> {
-        let mut get_url = self.git_cmd(worktree_dir);
-        get_url.args(["remote", "get-url", "origin"]);
-        let url = run_git(get_url, self.local_timeout, "git remote get-url origin").await?;
-        if !url.status.success() {
-            return Err(format!(
-                "git remote get-url origin failed: {}",
-                String::from_utf8_lossy(&url.stderr)
-            ));
-        }
-        let push_url = String::from_utf8_lossy(&url.stdout).trim().to_string();
-        if push_url.is_empty() {
-            return Err("git remote get-url origin returned an empty URL".into());
-        }
+        let push_url = self.verified_push_url(worktree_dir).await?;
+        // `git_command` already points `core.hooksPath` at nothing;
+        // `--no-verify` states the contract on the push itself: a daemon push
+        // never runs a repository `pre-push` hook.
         let mut push = self.git_base();
         push.arg("-C")
             .arg(worktree_dir)
-            .args(["push", &push_url, lease, refspec]);
+            .args(["push", "--no-verify", &push_url, lease, refspec]);
         Ok(push)
     }
 
@@ -768,7 +898,7 @@ impl WorktreeManager {
                 ));
             }
             // Reuse existing branch — preserves commits from a prior incarnation
-            let mut cmd = self.git_cmd(repo_dir);
+            let mut cmd = self.git_checkout_cmd(repo_dir);
             cmd.args(["worktree", "add"]);
             cmd.arg(&wt_path).arg(branch);
             let add = run_git(cmd, self.local_timeout, "git worktree add (reuse branch)").await?;
@@ -779,7 +909,7 @@ impl WorktreeManager {
                 ));
             }
         } else {
-            let mut cmd = self.git_cmd(repo_dir);
+            let mut cmd = self.git_checkout_cmd(repo_dir);
             cmd.args(["worktree", "add", "-b", branch]);
             cmd.arg(&wt_path).arg(base_ref);
             let add = run_git(cmd, self.local_timeout, "git worktree add").await?;
@@ -832,7 +962,7 @@ impl WorktreeManager {
             let _ = run_git(del_cmd, self.local_timeout, "git branch -D (stale)").await;
         }
 
-        let mut add_cmd = self.git_cmd(repo_dir);
+        let mut add_cmd = self.git_checkout_cmd(repo_dir);
         add_cmd.args(["worktree", "add", "-b", branch]);
         add_cmd.arg(&wt_path).arg(&base_ref);
         let add = run_git(add_cmd, self.local_timeout, "git worktree add").await?;
@@ -1359,7 +1489,7 @@ impl WorktreeManager {
                     "branch collision: '{branch}' already checked out in worktree '{existing}'"
                 ));
             }
-            let mut add = self.git_cmd(repo_dir);
+            let mut add = self.git_checkout_cmd(repo_dir);
             add.args(["worktree", "add"]);
             add.arg(worktree_dir).arg(branch);
             let added = run_git(
@@ -1378,7 +1508,7 @@ impl WorktreeManager {
         }
 
         let base = create_at.expect("create_at checked above");
-        let mut add = self.git_cmd(repo_dir);
+        let mut add = self.git_checkout_cmd(repo_dir);
         add.args(["worktree", "add", "-b", branch]);
         add.arg(worktree_dir).arg(base);
         let added = run_git(add, self.local_timeout, "git worktree add branch sync").await?;
@@ -1481,7 +1611,7 @@ impl WorktreeManager {
             let _ = run_git(del_cmd, self.local_timeout, "git branch -D (stale)").await;
         }
 
-        let mut add_cmd = self.git_cmd(repo_dir);
+        let mut add_cmd = self.git_checkout_cmd(repo_dir);
         add_cmd.args(["worktree", "add", "-b", branch]);
         add_cmd.arg(&wt_path).arg(&base_ref);
         let add = run_git(add_cmd, self.local_timeout, "git worktree add").await?;
@@ -1660,17 +1790,20 @@ impl WorktreeManager {
         remote_branch: &str,
         expected_remote_sha: &str,
         source_sha: &str,
-        base_branch: &str,
+        // Formerly exported to the repository `pre-push` hook. Daemon pushes
+        // run no hook, so it is unused; kept so call sites stay unchanged.
+        _base_branch: &str,
     ) -> Result<String, String> {
         let _guard = self.lock.lock().await;
         let remote_ref = format!("refs/heads/{remote_branch}");
+        let push_url = self.verified_push_url(worktree_dir).await?;
 
         let mut fetch = self.git_cmd(worktree_dir);
-        fetch.args(["fetch", "origin", &remote_ref]);
+        fetch.args(["fetch", &push_url, &remote_ref]);
         let fetched = run_git(fetch, self.fetch_timeout, "git fetch PR head").await?;
         if !fetched.status.success() {
             return Err(format!(
-                "git fetch origin {remote_ref} failed: {}",
+                "git fetch {push_url} {remote_ref} failed: {}",
                 String::from_utf8_lossy(&fetched.stderr)
             ));
         }
@@ -1738,23 +1871,17 @@ impl WorktreeManager {
 
         let refspec = format!("{source_sha}:{remote_ref}");
         let lease = format!("--force-with-lease={remote_ref}:{expected_remote_sha}");
-        let mut push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
-        push.env("QUORUM_CONTINUATION_BASE_BRANCH", base_branch);
+        let push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
         let pushed = run_git(push, self.fetch_timeout, "git push PR head").await?;
         if !pushed.status.success() {
             let mut refresh = self.git_cmd(worktree_dir);
-            refresh.args(["fetch", "origin", &remote_ref]);
+            refresh.args(["fetch", &push_url, &remote_ref]);
             let _ = run_git(refresh, self.fetch_timeout, "git refetch rejected PR push").await;
-            return Err(push_rejection(
-                &remote_ref,
-                false,
-                &pushed.stdout,
-                &pushed.stderr,
-            ));
+            return Err(push_rejection(&remote_ref, false, &pushed.stderr));
         }
 
         let mut verify = self.git_cmd(worktree_dir);
-        verify.args(["ls-remote", "--exit-code", "origin", &remote_ref]);
+        verify.args(["ls-remote", "--exit-code", &push_url, &remote_ref]);
         let verified = run_git(verify, self.fetch_timeout, "git ls-remote PR head").await?;
         if !verified.status.success() {
             return Err(format!(
@@ -1808,8 +1935,9 @@ impl WorktreeManager {
             ));
         }
 
+        let push_url = self.verified_push_url(worktree_dir).await?;
         let mut existing = self.git_cmd(worktree_dir);
-        existing.args(["ls-remote", "origin", &remote_ref]);
+        existing.args(["ls-remote", &push_url, &remote_ref]);
         let existing = run_git(existing, self.fetch_timeout, "git ls-remote new branch").await?;
         if !existing.status.success() {
             return Err(format!(
@@ -1836,15 +1964,10 @@ impl WorktreeManager {
         let push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
         let pushed = run_git(push, self.fetch_timeout, "git push new branch").await?;
         if !pushed.status.success() {
-            return Err(push_rejection(
-                &remote_ref,
-                true,
-                &pushed.stdout,
-                &pushed.stderr,
-            ));
+            return Err(push_rejection(&remote_ref, true, &pushed.stderr));
         }
         let mut verify = self.git_cmd(worktree_dir);
-        verify.args(["ls-remote", "--exit-code", "origin", &remote_ref]);
+        verify.args(["ls-remote", "--exit-code", &push_url, &remote_ref]);
         let verified = run_git(verify, self.fetch_timeout, "git ls-remote new branch").await?;
         let verified_stdout = String::from_utf8_lossy(&verified.stdout);
         let verified_sha = verified_stdout
@@ -2729,6 +2852,110 @@ impl WorktreeManager {
         }
     }
 
+    /// Short names of local branches under `refs/heads/<prefix>`.
+    pub async fn list_local_branches(
+        &self,
+        repo_dir: &Path,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let _guard = self.lock.lock().await;
+        let mut cmd = self.git_cmd(repo_dir);
+        cmd.args([
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/heads/{prefix}"),
+        ]);
+        let out = run_git(cmd, self.local_timeout, "git for-each-ref").await?;
+        if !out.status.success() {
+            return Err(format!(
+                "git for-each-ref refs/heads/{prefix} failed: {}",
+                git_diagnostic(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("refs/heads/"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Remove a finished branch sync's kept checkout at `worktree_dir` (a
+    /// direct child of `sync_root`) and its local `branch`. Idempotent across
+    /// any mix of missing directory, missing branch, and stale registration:
+    /// `git worktree prune` first drops registrations whose directory is gone,
+    /// a registered checkout is force-removed, and an unregistered leftover
+    /// directory goes through [`Self::remove_stale_unregistered_dir`]'s
+    /// refusal checks. Refuses, destroying nothing, while `branch` is checked
+    /// out in any other worktree. Ok means both are gone.
+    pub async fn remove_sync_checkout(
+        &self,
+        repo_dir: &Path,
+        sync_root: &Path,
+        worktree_dir: &Path,
+        branch: &str,
+    ) -> Result<(), String> {
+        {
+            let _guard = self.lock.lock().await;
+            let mut prune = self.git_cmd(repo_dir);
+            prune.args(["worktree", "prune"]);
+            let out = run_git(prune, self.local_timeout, "git worktree prune").await?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git worktree prune failed: {}",
+                    git_diagnostic(&out.stderr)
+                ));
+            }
+            let canonical = std::fs::canonicalize(worktree_dir).ok();
+            let branch_ref = format!("refs/heads/{branch}");
+            let mut registered = false;
+            for registration in self.list_worktrees_unlocked(repo_dir).await? {
+                let same_path = registration.path == worktree_dir
+                    || (canonical.is_some()
+                        && std::fs::canonicalize(&registration.path).ok() == canonical);
+                if same_path {
+                    registered = true;
+                } else if registration.branch.as_deref() == Some(branch_ref.as_str()) {
+                    return Err(format!(
+                        "refusing to remove {branch}: checked out in worktree {}",
+                        registration.path.display()
+                    ));
+                }
+            }
+            if registered {
+                let mut cmd = self.git_cmd(repo_dir);
+                cmd.args(["worktree", "remove", "--force"])
+                    .arg(worktree_dir);
+                let out = run_git(cmd, self.local_timeout, "git worktree remove").await?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "git worktree remove {} failed: {}",
+                        worktree_dir.display(),
+                        git_diagnostic(&out.stderr)
+                    ));
+                }
+            }
+        }
+        self.remove_stale_unregistered_dir(repo_dir, sync_root, worktree_dir, &[])
+            .await?;
+
+        let _guard = self.lock.lock().await;
+        if self.branch_exists_unlocked(repo_dir, branch).await? {
+            let mut cmd = self.git_cmd(repo_dir);
+            cmd.args(["branch", "-D", branch]);
+            let out = run_git(cmd, self.local_timeout, "git branch -D").await?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git branch -D {branch} failed: {}",
+                    git_diagnostic(&out.stderr)
+                ));
+            }
+        }
+        if self.branch_exists_unlocked(repo_dir, branch).await? {
+            return Err(format!("local branch {branch} still exists after removal"));
+        }
+        Ok(())
+    }
+
     /// Delete a local branch. Best-effort: logs but does not propagate errors
     /// (the branch may not exist if the worktree was never fully provisioned).
     pub async fn delete_branch(&self, repo_dir: &Path, branch: &str) {
@@ -2781,6 +3008,129 @@ mod tests {
             "git commit failed: {}",
             String::from_utf8_lossy(&commit.stderr)
         );
+    }
+
+    fn attr_source(cmd: &Command) -> Option<std::ffi::OsString> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "GIT_ATTR_SOURCE")
+            .and_then(|(_, value)| value.map(|value| value.to_os_string()))
+    }
+
+    #[test]
+    fn non_checkout_commands_carry_the_empty_attr_source_and_checkouts_do_not() {
+        let dir = Path::new("/repo");
+        for (format, empty_tree) in [
+            (ObjectFormat::Sha1, quorum_core::git::EMPTY_TREE_SHA1),
+            (ObjectFormat::Sha256, quorum_core::git::EMPTY_TREE_SHA256),
+        ] {
+            let mgr = WorktreeManager::new().with_object_format(format);
+            assert_eq!(mgr.object_format(), format);
+            for (label, cmd) in [("git_base", mgr.git_base()), ("git_cmd", mgr.git_cmd(dir))] {
+                assert_eq!(
+                    attr_source(&cmd).as_deref(),
+                    Some(std::ffi::OsStr::new(empty_tree)),
+                    "{label} {format:?}"
+                );
+            }
+            for (label, cmd) in [
+                ("git_checkout_cmd", mgr.git_checkout_cmd(dir)),
+                ("git_commit_cmd", mgr.git_commit_cmd(dir)),
+            ] {
+                assert_eq!(attr_source(&cmd), None, "{label} {format:?}");
+            }
+            let free = Command::from(git_non_checkout_command("git", format));
+            assert_eq!(
+                attr_source(&free).as_deref(),
+                Some(std::ffi::OsStr::new(empty_tree))
+            );
+        }
+        assert_eq!(
+            WorktreeManager::new().object_format(),
+            ObjectFormat::Sha1,
+            "an unconfigured manager assumes SHA-1"
+        );
+    }
+
+    #[test]
+    fn repository_object_format_probes_the_repository() {
+        let sha1 = tempfile::tempdir().unwrap();
+        init_git_repo(sha1.path());
+        assert_eq!(
+            repository_object_format(Some(sha1.path())),
+            ObjectFormat::Sha1
+        );
+
+        let sha256 = tempfile::tempdir().unwrap();
+        let init = StdCommand::new("git")
+            .args(["init", "-q", "--object-format=sha256"])
+            .arg(sha256.path())
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        assert_eq!(
+            repository_object_format(Some(sha256.path())),
+            ObjectFormat::Sha256
+        );
+
+        // Not a repository: SHA-1, the fail-safe fallback.
+        let plain = tempfile::tempdir().unwrap();
+        let missing = plain.path().join("missing");
+        assert_eq!(repository_object_format(Some(&missing)), ObjectFormat::Sha1);
+    }
+
+    /// A repository `.gitattributes` filter whose clean program creates a
+    /// tripwire file fires for a checkout-classified command (the control)
+    /// and never for the daemon's non-checkout `status`/`diff` probes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn planted_gitattributes_filter_never_fires_for_non_checkout_commands() {
+        let repo = tempfile::tempdir().unwrap();
+        init_git_repo(repo.path());
+        let trip_dir = tempfile::tempdir().unwrap();
+        let tripwire = trip_dir.path().join("fired");
+        let git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        std::fs::write(repo.path().join("file.txt"), "one\n").unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-q", "-m", "file"]);
+        std::fs::write(repo.path().join(".gitattributes"), "* filter=trip\n").unwrap();
+        git(&["add", ".gitattributes"]);
+        git(&["commit", "-q", "-m", "attributes"]);
+        let clean = format!("touch '{}'; cat", tripwire.display());
+        git(&["config", "filter.trip.clean", &clean]);
+        // Content changes, so status and diff must hash the file.
+        std::fs::write(repo.path().join("file.txt"), "two!\n").unwrap();
+
+        let mgr =
+            WorktreeManager::new().with_object_format(repository_object_format(Some(repo.path())));
+        for args in [&["status", "--porcelain"][..], &["diff", "--name-only"][..]] {
+            let mut cmd = mgr.git_cmd(repo.path());
+            cmd.args(args);
+            let out = run_git(cmd, DEFAULT_LOCAL_TIMEOUT, "probe").await.unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("file.txt"),
+                "{args:?}: {out:?}"
+            );
+            assert!(!tripwire.exists(), "{args:?} fired the planted filter");
+        }
+
+        // Control: without GIT_ATTR_SOURCE the same probe runs the filter.
+        let mut control = mgr.git_checkout_cmd(repo.path());
+        control.args(["status", "--porcelain"]);
+        let out = run_git(control, DEFAULT_LOCAL_TIMEOUT, "control")
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(tripwire.exists(), "control must fire the planted filter");
     }
 
     #[cfg(unix)]
@@ -4463,19 +4813,40 @@ mod tests {
 
     #[test]
     fn push_rejection_rejects_unsafe_captured_output() {
-        let error = push_rejection(
-            "refs/heads/daemon/test",
-            true,
-            b"hook\0output",
-            &[b'f', b'a', 0x80],
+        let invalid = push_rejection("refs/heads/daemon/test", true, &[b'f', b'a', 0x80]);
+        assert_eq!(
+            invalid,
+            "daemon push to new branch refs/heads/daemon/test rejected:\nstderr:\n\
+             git output rejected: invalid UTF-8"
         );
-        assert!(error.contains("hook-stdout:\ngit output rejected: contains embedded NUL"));
-        assert!(error.contains("stderr:\ngit output rejected: invalid UTF-8"));
-        assert!(!error.contains("hook\0output"));
+        let nul = push_rejection("refs/heads/daemon/test", false, b"remote\0output");
+        assert_eq!(
+            nul,
+            "daemon push to refs/heads/daemon/test rejected:\nstderr:\n\
+             git output rejected: contains embedded NUL"
+        );
+        let plain = push_rejection("refs/heads/daemon/test", false, b"error: rejected\n");
+        assert!(plain.ends_with("stderr:\nerror: rejected"), "{plain}");
+        for error in [&invalid, &nul, &plain] {
+            assert!(!error.contains("hook-stdout"), "{error}");
+        }
+        let oversized = push_rejection(
+            "refs/heads/daemon/test",
+            false,
+            format!("head\n{}\ntail", "x".repeat(4 * PUSH_REJECTION_MAX_BYTES)).as_bytes(),
+        );
+        assert!(oversized.len() <= PUSH_REJECTION_MAX_BYTES);
+        assert!(oversized.contains("stderr:\nhead"), "{oversized}");
+        assert!(oversized.ends_with("tail"), "{oversized}");
     }
 
     /// Repo with a real bare `origin` remote and `main` pushed. Returns
     /// (repo dir, bare remote dir) inside `base`.
+    /// The daemon push URL naming a test bare remote, as startup resolves it.
+    fn file_url(bare: &Path) -> String {
+        format!("file://{}", bare.display())
+    }
+
     fn init_repo_with_bare_remote(base: &Path) -> (PathBuf, PathBuf) {
         let bare = base.join("origin.git");
         let repo = base.join("repo");
@@ -4542,17 +4913,19 @@ mod tests {
         cmd.output().unwrap()
     }
 
+    /// Plant a `pre-push` hook that records itself in `tripwire` and rejects,
+    /// both in `repo`'s default hooks directory and through a configured
+    /// `core.hooksPath` (which shared-config worktrees inherit).
     #[cfg(unix)]
-    fn install_repository_pre_push_hook(repo: &Path, base: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let hooks = base.join("hooks");
+    fn plant_pre_push_tripwire(repo: &Path, base: &Path, tripwire: &Path) {
+        let script = format!(
+            "#!/bin/sh\necho pre-push >> '{}'\necho 'PREFLIGHT: FAIL planted hook'\nexit 1\n",
+            tripwire.display()
+        );
+        let hooks = base.join("planted-hooks");
         std::fs::create_dir(&hooks).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.githooks/pre-push");
-        let installed = hooks.join("pre-push");
-        std::fs::copy(&source, &installed)
-            .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
-        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::serve::hostile_git::write_executable(&hooks.join("pre-push"), &script);
+        crate::serve::hostile_git::write_executable(&repo.join(".git/hooks/pre-push"), &script);
         assert!(git_output(
             repo,
             &["config", "core.hooksPath", &hooks.to_string_lossy()]
@@ -4561,29 +4934,20 @@ mod tests {
         .success());
     }
 
+    /// Make the bare remote reject every push with `script` as `pre-receive`.
+    /// Remote-side hooks are the remote's own policy and still run.
     #[cfg(unix)]
-    fn install_rejecting_pre_push_hook(repo: &Path, base: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let hooks = base.join("rejecting-hooks");
-        std::fs::create_dir(&hooks).unwrap();
-        let hook = hooks.join("pre-push");
-        std::fs::write(&hook, script).unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(git_output(
-            repo,
-            &["config", "core.hooksPath", &hooks.to_string_lossy()]
-        )
-        .status
-        .success());
+    fn install_rejecting_pre_receive(bare: &Path, script: &str) {
+        crate::serve::hostile_git::write_executable(&bare.join("hooks/pre-receive"), script);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejected_daemon_push_captures_hook_stdout_and_git_stderr() {
+    async fn daemon_push_skips_planted_pre_push_hook_and_records_remote_stderr() {
         let tmp = tempfile::tempdir().unwrap();
-        let (repo, _) = init_repo_with_bare_remote(tmp.path());
-        let mgr = WorktreeManager::new();
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
+        let tripwire = tmp.path().join("tripwire");
 
         let pr_head = "fix/rejected-pr";
         let remote_tip = push_branch(&repo, pr_head);
@@ -4610,35 +4974,65 @@ mod tests {
         );
         let new_sha = git_rev_parse(&new_wt, "HEAD");
 
-        install_rejecting_pre_push_hook(
-            &repo,
-            tmp.path(),
-            "#!/bin/sh\nprintf 'PREFLIGHT: FAIL known hook marker\\n'\nexit 1\n",
-        );
+        plant_pre_push_tripwire(&repo, tmp.path(), &tripwire);
+        // The plant is live: git itself runs it for an ordinary push.
+        assert!(!git_output(&new_wt, &["hook", "run", "pre-push"])
+            .status
+            .success());
+        assert_eq!(std::fs::read_to_string(&tripwire).unwrap(), "pre-push\n");
+        std::fs::remove_file(&tripwire).unwrap();
 
+        // Daemon pushes succeed without running the planted hook.
+        mgr.push_new_branch(&new_wt, new_branch, &new_sha)
+            .await
+            .expect("new branch push must not run the planted pre-push hook");
+        mgr.push_to_pr_head(&existing_wt, pr_head, &remote_tip, &existing_sha, "main")
+            .await
+            .expect("PR head push must not run the planted pre-push hook");
+        assert_eq!(git_rev_parse(&bare, new_branch), new_sha);
+        assert_eq!(git_rev_parse(&bare, pr_head), existing_sha);
+        assert!(!tripwire.exists(), "daemon push ran the planted hook");
+
+        // A remote rejection still records git's and the remote's stderr.
+        assert!(
+            git_output(&existing_wt, &["commit", "--allow-empty", "-m", "more"])
+                .status
+                .success()
+        );
+        let next_sha = git_rev_parse(&existing_wt, "HEAD");
+        install_rejecting_pre_receive(
+            &bare,
+            "#!/bin/sh\necho 'REMOTE: FAIL known remote marker' >&2\nexit 1\n",
+        );
         let new_error = mgr
-            .push_new_branch(&new_wt, new_branch, &new_sha)
+            .push_new_branch(&new_wt, "daemon/rejected-again-t92", &new_sha)
             .await
-            .expect_err("new branch push must be rejected by the hook");
+            .expect_err("new branch push must be rejected by the remote");
         let existing_error = mgr
-            .push_to_pr_head(&existing_wt, pr_head, &remote_tip, &existing_sha, "main")
+            .push_to_pr_head(&existing_wt, pr_head, &existing_sha, &next_sha, "main")
             .await
-            .expect_err("existing branch push must be rejected by the hook");
+            .expect_err("existing branch push must be rejected by the remote");
 
         for error in [&new_error, &existing_error] {
-            assert!(error.contains("hook-stdout:\nPREFLIGHT: FAIL known hook marker"));
-            assert!(error.contains("stderr:\n"));
+            assert!(!error.contains("hook-stdout"), "{error}");
+            assert!(!error.contains("PREFLIGHT"), "{error}");
+            assert!(error.contains("stderr:\n"), "{error}");
+            assert!(
+                error.contains("REMOTE: FAIL known remote marker"),
+                "{error}"
+            );
             assert!(error.contains("failed to push some refs"), "{error}");
         }
+        assert!(!tripwire.exists(), "daemon push ran the planted hook");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejected_daemon_push_middle_truncates_oversized_hook_output() {
+    async fn rejected_daemon_push_middle_truncates_oversized_remote_output() {
         let tmp = tempfile::tempdir().unwrap();
-        let (repo, _) = init_repo_with_bare_remote(tmp.path());
-        let mgr = WorktreeManager::new();
-        let branch = "daemon/oversized-hook-t92";
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
+        let branch = "daemon/oversized-remote-t92";
         let worktree = tmp.path().join("worktree");
         mgr.provision(&repo, branch, &worktree, "origin/main")
             .await
@@ -4649,38 +5043,24 @@ mod tests {
                 .success()
         );
         let source_sha = git_rev_parse(&worktree, "HEAD");
-        install_rejecting_pre_push_hook(
-            &repo,
-            tmp.path(),
-            "#!/bin/sh\nprintf 'PREFLIGHT: FAIL hook headline\\n'\ni=0\nwhile [ \"$i\" -lt 4096 ]; do printf x; i=$((i + 1)); done\nprintf '\\nPREFLIGHT: FAIL hook tail\\n'\nexit 1\n",
+        install_rejecting_pre_receive(
+            &bare,
+            "#!/bin/sh\necho 'REMOTE: FAIL remote headline' >&2\ni=0\nwhile [ \"$i\" -lt 4096 ]; do printf x >&2; i=$((i + 1)); done\necho >&2\necho 'REMOTE: FAIL remote tail' >&2\nexit 1\n",
         );
 
         let error = mgr
             .push_new_branch(&worktree, branch, &source_sha)
             .await
-            .expect_err("push must be rejected by the hook");
+            .expect_err("push must be rejected by the remote");
         assert!(error.len() <= PUSH_REJECTION_MAX_BYTES, "{}", error.len());
-        assert!(error.contains("PREFLIGHT: FAIL hook headline"), "{error}");
+        assert!(error.contains("REMOTE: FAIL remote headline"), "{error}");
         assert!(error.contains("failed to push some refs"), "{error}");
         assert!(error.contains("<middle truncated>"), "{error}");
+        assert!(!error.contains("hook-stdout"), "{error}");
     }
 
     #[cfg(unix)]
     fn add_continuation_fixture_files(repo: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let preflight = repo.join("preflight.sh");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../preflight.sh");
-        std::fs::copy(&source, &preflight)
-            .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
-        std::fs::set_permissions(&preflight, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            repo.join("Cargo.toml"),
-            "[package]\nname = \"continuation-hook-fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        std::fs::create_dir(repo.join("src")).unwrap();
-        std::fs::write(repo.join("src/lib.rs"), "pub fn formatted() {}\n").unwrap();
         std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
         assert!(git_output(repo, &["add", "."]).status.success());
         assert!(git_output(repo, &["commit", "-m", "continuation fixture"])
@@ -4693,7 +5073,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn continuation_clean_non_main_base_publishes_fast_forward_through_real_hook() {
+    async fn continuation_clean_non_main_base_publishes_fast_forward() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         add_continuation_fixture_files(&repo);
@@ -4759,7 +5139,7 @@ mod tests {
             .success());
         let base_head = git_rev_parse(&repo, "HEAD");
 
-        let mgr = WorktreeManager::new();
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
         let worktree = tmp.path().join("clean-continuation-wt");
         mgr.fetch_and_provision(&repo, "remediation/Clean-t353", &worktree, pr_head)
             .await
@@ -4814,7 +5194,6 @@ mod tests {
             );
         }
 
-        install_repository_pre_push_hook(&repo, tmp.path());
         mgr.disable_push(&worktree)
             .await
             .expect("worker push lockout");
@@ -4826,13 +5205,13 @@ mod tests {
             "develop",
         )
         .await
-        .expect("daemon publication must pass the real ff-only pre-push hook");
+        .expect("daemon publication must fast-forward the PR head");
         assert_eq!(git_rev_parse(&bare, pr_head), integrated_head);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn continuation_conflict_remains_mergeable_and_publishes_through_real_hook() {
+    async fn continuation_conflict_remains_mergeable_and_publishes() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         add_continuation_fixture_files(&repo);
@@ -4887,7 +5266,7 @@ mod tests {
             .success());
         let base_head = git_rev_parse(&repo, "HEAD");
 
-        let mgr = WorktreeManager::new();
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
         let worktree = tmp.path().join("conflicting-continuation-wt");
         mgr.fetch_and_provision(&repo, "remediation/Conflict-t353", &worktree, pr_head)
             .await
@@ -4939,7 +5318,6 @@ mod tests {
             );
         }
 
-        install_repository_pre_push_hook(&repo, tmp.path());
         mgr.disable_push(&worktree)
             .await
             .expect("worker push lockout");
@@ -5008,7 +5386,7 @@ mod tests {
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let pr_head = "fix/stale-pr";
         let remote_tip = push_branch(&repo, pr_head);
-        let mgr = WorktreeManager::new();
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
         let wt_path = tmp.path().join("remediation-wt");
         mgr.fetch_and_provision(&repo, "remediation/Brass-t10", &wt_path, pr_head)
             .await
@@ -5030,7 +5408,9 @@ mod tests {
             )
             .await;
         assert!(
-            result.is_err(),
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("PR head changed before daemon push")),
             "stale PR head must fail closed: {result:?}"
         );
         assert_eq!(
@@ -5079,6 +5459,7 @@ mod tests {
         );
 
         let error = WorktreeManager::new()
+            .with_push_url(file_url(&bare))
             .push_to_pr_head(&repo, pr_head, &published_tip, &rewritten_source, "main")
             .await
             .expect_err("rewritten published ancestry must fail before push");
@@ -5100,7 +5481,7 @@ mod tests {
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let pr_head = "fix/source-sha";
         let remote_tip = push_branch(&repo, pr_head);
-        let mgr = WorktreeManager::new();
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
         let wt_path = tmp.path().join("remediation-wt");
         mgr.fetch_and_provision(&repo, "remediation/Source-t14", &wt_path, pr_head)
             .await
@@ -5136,7 +5517,7 @@ mod tests {
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let pr_head = "fix/publication-retry";
         let remote_tip = push_branch(&repo, pr_head);
-        let mgr = WorktreeManager::new();
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
 
         let first_wt = tmp.path().join("first-remediation");
         let first_branch = "remediation/First-t263";
@@ -5329,7 +5710,8 @@ mod tests {
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mgr =
-            WorktreeManager::with_config(shim, Duration::from_secs(10), Duration::from_secs(10));
+            WorktreeManager::with_config(shim, Duration::from_secs(10), Duration::from_secs(10))
+                .with_push_url(file_url(&bare));
         let source_sha = git_rev_parse(&wt_path, "HEAD");
         let result = mgr
             .push_to_pr_head(&wt_path, pr_head, &remote_tip, &source_sha, "main")
@@ -5395,7 +5777,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mgr =
-            WorktreeManager::with_config(shim, Duration::from_secs(10), Duration::from_secs(10));
+            WorktreeManager::with_config(shim, Duration::from_secs(10), Duration::from_secs(10))
+                .with_push_url(file_url(&bare));
         let source_sha = git_rev_parse(&wt_path, "HEAD");
         let result = mgr.push_new_branch(&wt_path, branch, &source_sha).await;
         assert!(
@@ -5411,7 +5794,7 @@ mod tests {
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let branch = "daemon/crash-window-t13";
         let wt_path = tmp.path().join("worker-wt");
-        let mgr = WorktreeManager::new();
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
         mgr.provision(&repo, branch, &wt_path, "origin/main")
             .await
             .expect("provision");
@@ -5438,6 +5821,152 @@ mod tests {
         assert_eq!(git_rev_parse(&bare, branch), local_sha);
     }
 
+    /// Provision a worker worktree on `branch` from `repo` and commit once.
+    async fn worktree_with_commit(
+        mgr: &WorktreeManager,
+        repo: &Path,
+        wt_path: &Path,
+        branch: &str,
+    ) -> String {
+        mgr.provision(repo, branch, wt_path, "origin/main")
+            .await
+            .expect("provision");
+        assert!(
+            git_output(wt_path, &["commit", "--allow-empty", "-m", "work"])
+                .status
+                .success()
+        );
+        git_rev_parse(wt_path, "HEAD")
+    }
+
+    fn remote_has_branch(bare: &Path, branch: &str) -> bool {
+        git_output(
+            bare,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .status
+        .success()
+    }
+
+    /// The daemon pushes to its startup URL, never the worktree's `origin`:
+    /// with `origin` repointed at a decoy remote, the push and its `ls-remote`
+    /// verification reach the configured remote, and the decoy URL is
+    /// neither used nor rewritten.
+    #[tokio::test]
+    async fn daemon_push_uses_startup_url_not_worktree_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+        let branch = "daemon/startup-url-t588";
+        let wt_path = tmp.path().join("worker-wt");
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
+        let local_sha = worktree_with_commit(&mgr, &repo, &wt_path, branch).await;
+
+        let decoy = tmp.path().join("decoy.git");
+        assert!(git_output(
+            tmp.path(),
+            &["init", "--bare", "-q", &decoy.to_string_lossy()]
+        )
+        .status
+        .success());
+        let decoy_url = decoy.to_string_lossy().to_string();
+        assert!(
+            git_output(&wt_path, &["remote", "set-url", "origin", &decoy_url])
+                .status
+                .success()
+        );
+
+        assert_eq!(
+            mgr.push_new_branch(&wt_path, branch, &local_sha)
+                .await
+                .unwrap(),
+            local_sha
+        );
+        assert_eq!(git_rev_parse(&bare, branch), local_sha);
+        assert!(!remote_has_branch(&decoy, branch));
+        let origin = git_output(&wt_path, &["config", "--get-all", "remote.origin.url"]);
+        assert_eq!(String::from_utf8_lossy(&origin.stdout).trim(), decoy_url);
+
+        // The PR-head path fetches, leases, and verifies against the same URL.
+        assert!(
+            git_output(&wt_path, &["commit", "--allow-empty", "-m", "more"])
+                .status
+                .success()
+        );
+        let next_sha = git_rev_parse(&wt_path, "HEAD");
+        assert_eq!(
+            mgr.push_to_pr_head(&wt_path, branch, &local_sha, &next_sha, "main")
+                .await
+                .unwrap(),
+            next_sha
+        );
+        assert_eq!(git_rev_parse(&bare, branch), next_sha);
+        assert!(!remote_has_branch(&decoy, branch));
+    }
+
+    /// A manager without a startup push URL refuses to push.
+    #[tokio::test]
+    async fn daemon_push_without_startup_url_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+        let branch = "daemon/no-url-t588";
+        let wt_path = tmp.path().join("worker-wt");
+        let mgr = WorktreeManager::new();
+        let local_sha = worktree_with_commit(&mgr, &repo, &wt_path, branch).await;
+        let error = mgr
+            .push_new_branch(&wt_path, branch, &local_sha)
+            .await
+            .unwrap_err();
+        assert!(error.contains("push URL is not configured"), "{error}");
+        assert!(!remote_has_branch(&bare, branch));
+    }
+
+    /// A startup URL that repository configuration rewrites at push time
+    /// (`insteadOf` or `pushInsteadOf`) is refused before any transport
+    /// command; nothing reaches either remote.
+    #[tokio::test]
+    async fn daemon_push_refuses_a_url_rewritten_after_startup() {
+        for rewrite in ["insteadOf", "pushInsteadOf"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+            let branch = "daemon/rewritten-t588";
+            let wt_path = tmp.path().join("worker-wt");
+            let url = file_url(&bare);
+            let mgr = WorktreeManager::new().with_push_url(url.clone());
+            let local_sha = worktree_with_commit(&mgr, &repo, &wt_path, branch).await;
+
+            let decoy = tmp.path().join("decoy.git");
+            assert!(git_output(
+                tmp.path(),
+                &["init", "--bare", "-q", &decoy.to_string_lossy()]
+            )
+            .status
+            .success());
+            let key = format!("url.{}.{rewrite}", file_url(&decoy));
+            assert!(git_output(&wt_path, &["config", &key, &url])
+                .status
+                .success());
+
+            let error = mgr
+                .push_new_branch(&wt_path, branch, &local_sha)
+                .await
+                .unwrap_err();
+            assert!(error.contains("push URL refused"), "{rewrite}: {error}");
+            assert!(error.contains("rewritten"), "{rewrite}: {error}");
+            let error = mgr
+                .push_to_pr_head(&wt_path, branch, &local_sha, &local_sha, "main")
+                .await
+                .unwrap_err();
+            assert!(error.contains("push URL refused"), "{rewrite}: {error}");
+            assert!(!remote_has_branch(&bare, branch), "{rewrite}");
+            assert!(!remote_has_branch(&decoy, branch), "{rewrite}");
+        }
+    }
+
     /// The protocol reserves publication for the daemon and best-effort blocks
     /// ordinary agent pushes; credential enforcement is the separate D4 boundary.
     #[tokio::test]
@@ -5447,7 +5976,7 @@ mod tests {
         let pr_head = "fix/upstream-pr";
         let remote_tip = push_branch(&repo, pr_head);
 
-        let mgr = WorktreeManager::new();
+        let mgr = WorktreeManager::new().with_push_url(file_url(&bare));
         let local_branch = "remediation/Bolt-t9";
         let wt_path = tmp.path().join("remediation-wt");
         mgr.fetch_and_provision(&repo, local_branch, &wt_path, pr_head)

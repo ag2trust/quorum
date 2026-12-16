@@ -59,7 +59,7 @@ fn init_git_repo(dir: &Path) {
         let mut command = Command::new("git");
         command.arg("-C").arg(dir).args(&args);
         if args[0] == "remote" {
-            command.arg(dir);
+            command.arg(format!("file://{}", dir.display()));
         }
         assert!(command.status().unwrap().success());
     }
@@ -109,7 +109,7 @@ fn seed_task(home: &Path, title: &str) -> i64 {
 }
 
 fn serve_command(home: &Path, repo: &Path, worktrees: &Path, agent_bin: &Path) -> Command {
-    let mut command = common::test_daemon_command(quorum_bin());
+    let mut command = common::test_daemon_command(quorum_bin(), home);
     command
         .env("QUORUM_HOME", home)
         .env("QUORUM_REPO", REPO)
@@ -637,16 +637,6 @@ fn real_claude_worker_submits_work_over_http_agent_mcp() {
     assert_eq!(agent, worker);
 }
 
-/// The daemon's agent endpoint socket for `db`, as `quorum serve` derives it.
-fn endpoint_path(db: &Path) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    db.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("quorum-agent-{:016x}", hasher.finish()))
-        .join("endpoint.sock")
-}
-
 /// A `gh` stand-in for the daemon executor: the credential lookup and one
 /// failed CI check on PR 77's head.
 fn install_check_runs_gh(dir: &Path) {
@@ -914,7 +904,7 @@ fn real_claude_worker_continued_into_rework_reads_check_runs_over_http_agent_mcp
     );
     let serve = Serve::spawn(command);
     let db = db_path(home.path());
-    let endpoint = endpoint_path(&db);
+    let endpoint = common::daemon_agent_endpoint(home.path(), &db);
     // Startup recovery reaps a `working` task no daemon slot owns, so the
     // run is installed only once the daemon reports it is serving.
     let mut seen = Vec::new();

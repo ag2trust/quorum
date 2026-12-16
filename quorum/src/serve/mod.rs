@@ -29,6 +29,78 @@ pub mod fallback_preflight;
 pub mod fallback_retire;
 pub mod github_outbox;
 pub mod grok_agent;
+// The shared adversarial fixture, for daemon-side unit tests of private
+// resolution helpers (the integration suites include the same file).
+#[cfg(all(test, unix))]
+#[path = "../../tests/support/hostile_git.rs"]
+mod hostile_git;
+
+/// Shared assertions for the daemon's ported `gh` call sites: the fake gh
+/// records the call, then asks git (as gh would) for a repository and its
+/// `remote.origin.url`, so a decoy remote reaching the child is observable.
+#[cfg(all(test, unix))]
+pub(crate) mod gh_port_support {
+    use crate::github_credentials::fake_gh::{FakeGhRecorder, GhCall};
+    use std::path::{Path, PathBuf};
+
+    /// A recorder whose calls probe git discovery before running `tail`.
+    pub(crate) fn probing_recorder(tail: &str) -> FakeGhRecorder {
+        FakeGhRecorder::with_tail(&format!(
+            "( export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n\
+             git rev-parse --git-dir > \"$call/discover\" 2>&1\n\
+             git config --get remote.origin.url > \"$call/remote\" 2>&1\n\
+             echo $? > \"$call/remote-status\" )\n{tail}"
+        ))
+    }
+
+    /// A git repository at `root/name` carrying the hostile repo-dir plant,
+    /// including a decoy `ext::` `remote.origin.url`.
+    pub(crate) fn decoy_repo(
+        root: &Path,
+        name: &str,
+        tripwire: &super::hostile_git::Tripwire,
+    ) -> PathBuf {
+        use super::hostile_git::{git, plant_repo_dir};
+        let dir = root.join(name);
+        git(root, &["init", "-q", dir.to_str().unwrap()]);
+        plant_repo_dir(&dir.join(".git"), tripwire);
+        dir
+    }
+
+    /// The call ran from the empty directory with the nonexistent `GIT_DIR`,
+    /// targeted `repo` (`GH_REPO` always, `--repo` except on `gh api`), got
+    /// `token` only via `GH_TOKEN`, and git found no repository or remote.
+    pub(crate) fn assert_hardened_call(call: &GhCall, repo: &str, token: &str) {
+        let empty = quorum_core::git::process_empty_dir().unwrap();
+        assert_eq!(call.cwd, std::fs::canonicalize(empty.path()).unwrap());
+        let git_dir = empty.git_dir();
+        assert_eq!(call.env("GIT_DIR"), Some(git_dir.to_str().unwrap()));
+        assert!(!git_dir.exists(), "GIT_DIR must not exist");
+        assert_eq!(call.env("GH_REPO"), Some(repo), "{:?}", call.argv);
+        if call.argv.first().map(String::as_str) != Some("api") {
+            let at = call.argv.iter().position(|arg| arg == "--repo");
+            assert_eq!(
+                at.and_then(|at| call.argv.get(at + 1)).map(String::as_str),
+                Some(repo),
+                "{:?}",
+                call.argv
+            );
+        }
+        assert_eq!(call.env("GH_TOKEN"), Some(token));
+        assert!(!call.argv.iter().any(|arg| arg.contains(token)));
+        if let Some(discover) = call.artifact("discover") {
+            assert!(
+                discover.contains("not a git repository"),
+                "git discovered a repository: {discover}"
+            );
+            assert_ne!(call.artifact("remote-status").unwrap().trim(), "0");
+            let remote = call.artifact("remote").unwrap();
+            assert!(!remote.contains("ext::"), "decoy remote reached: {remote}");
+            assert!(!remote.contains("github.com"), "a remote reached: {remote}");
+        }
+    }
+}
+
 pub mod merge;
 pub mod merged_continuation;
 pub mod names;
@@ -77,7 +149,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::github_credentials::{GithubCredentialSource, GithubToken};
+use crate::github_credentials::{
+    GhCommand, GithubCredentialError, GithubCredentialSource, GithubOperation, GithubToken,
+};
 use std::time::Duration;
 
 fn load_graph_review_context(db_path: &Path, task_id: i64) -> Result<Option<String>> {
@@ -374,6 +448,7 @@ const CLAIM_SKIP_LOG_CAPACITY: usize = 64;
 const PUBLICATION_GH_TIMEOUT: Duration = Duration::from_secs(30);
 const PUBLICATION_GH_PIPE_LIMIT: usize = 1024 * 1024;
 const SELF_UPDATE_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+const SELF_UPDATE_GIT_OUTPUT_LIMIT: usize = 1024 * 1024;
 /// One error row is enough for an operator to diagnose a failed provision;
 /// keep it safely below every downstream status/rendering limit.
 const MAX_PROVISIONING_CAUSE_BYTES: usize = 2048;
@@ -2070,24 +2145,67 @@ async fn publication_github_token(
     label: &str,
 ) -> std::result::Result<GithubToken, String> {
     let source = Arc::clone(credentials);
-    tokio::task::spawn_blocking(move || source.token())
+    tokio::task::spawn_blocking(move || source.token(GithubOperation::Api))
         .await
         .map_err(|error| format!("{label}: GitHub credential lookup join: {error}"))?
         .map_err(|error| format!("{label}: GitHub credential unavailable (gh not run): {error}"))
 }
 
-/// Run one publication-owned `gh` child with `GH_TOKEN` from the daemon
-/// credential source set on that child only. A source failure returns before
-/// the child is spawned; there is no fallback to ambient `gh` auth.
-async fn run_credentialed_gh_command(
-    mut command: tokio::process::Command,
+/// Split the one `--repo owner/name` pair a publication argv names its
+/// repository with from the rest of the argv. [`GhCommand`] fixes the
+/// repository itself (and rejects a caller `--repo`), so the pair is removed
+/// here and handed to its constructor. An argv without the pair names no
+/// repository; there is no fallback to a checkout.
+fn split_gh_repo_arg(args: &[String]) -> std::result::Result<(Option<&str>, Vec<&str>), String> {
+    let mut repo = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--repo" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--repo requires a value".to_string())?;
+            if repo.replace(value.as_str()).is_some() {
+                return Err("--repo given more than once".to_string());
+            }
+        } else {
+            rest.push(arg.as_str());
+        }
+    }
+    Ok((repo, rest))
+}
+
+/// Run one daemon-owned `gh` child built by [`GhCommand`] for the repository
+/// `args` names with `--repo`: cwd is the process empty directory, `GIT_DIR`
+/// never exists, and `GH_TOKEN` comes from `credentials` only. The token is
+/// fetched off the async runtime and before any spawn, so a missing
+/// repository or credential spawns nothing. `input`, when present, is
+/// streamed to the child's stdin (`--body-file -`).
+async fn run_repo_gh(
+    args: &[String],
+    input: Option<Vec<u8>>,
     credentials: &Arc<dyn GithubCredentialSource>,
+    program: &Path,
     timeout: Duration,
     label: &str,
 ) -> std::result::Result<std::process::Output, String> {
-    let token = publication_github_token(credentials, label).await?;
-    token.apply_to_tokio_command(&mut command);
-    run_publication_gh_command(command, timeout, label).await
+    let (repo, rest) = split_gh_repo_arg(args).map_err(|error| format!("{label}: {error}"))?;
+    let gh = GhCommand::new(repo, Arc::clone(credentials))
+        .map_err(|error| format!("{label}: {error}"))?
+        .with_program(program);
+    let rest: Vec<String> = rest.into_iter().map(str::to_string).collect();
+    let command = tokio::task::spawn_blocking(move || gh.std_command(&rest))
+        .await
+        .map_err(|error| format!("{label}: gh command build join: {error}"))?
+        .map_err(|error| format!("{label}: {error}"))?;
+    run_bounded_gh_command_with_input(
+        tokio::process::Command::from(command),
+        input,
+        timeout,
+        PUBLICATION_GH_PIPE_LIMIT,
+    )
+    .await
+    .map_err(|error| error.describe(label, timeout, PUBLICATION_GH_PIPE_LIMIT))
 }
 
 async fn run_publication_gh(
@@ -2099,16 +2217,24 @@ async fn run_publication_gh(
     run_publication_gh_with_program(args, repo_dir, credentials, Path::new("gh"), label).await
 }
 
+/// `repo_dir` is never the child's cwd: the repository comes from the argv's
+/// `--repo` pair only.
 async fn run_publication_gh_with_program(
     args: &[String],
-    repo_dir: &Path,
+    _repo_dir: &Path,
     credentials: &Arc<dyn GithubCredentialSource>,
     program: &Path,
     label: &str,
 ) -> std::result::Result<std::process::Output, String> {
-    let mut command = tokio::process::Command::new(program);
-    command.args(args).current_dir(repo_dir);
-    run_credentialed_gh_command(command, credentials, PUBLICATION_GH_TIMEOUT, label).await
+    run_repo_gh(
+        args,
+        None,
+        credentials,
+        program,
+        PUBLICATION_GH_TIMEOUT,
+        label,
+    )
+    .await
 }
 
 async fn resolve_publication_pr_target(
@@ -2139,18 +2265,17 @@ async fn resolve_publication_pr_target_with_program(
     .await
 }
 
+/// `repo_dir` is never the child's cwd; a `None` `gh_repo` is an error.
 async fn resolve_pr_target_with_program(
     pr: i64,
-    repo_dir: &Path,
+    _repo_dir: &Path,
     gh_repo: Option<&str>,
     credentials: &Arc<dyn GithubCredentialSource>,
     timeout: Duration,
     program: &Path,
 ) -> std::result::Result<PrTarget, String> {
     let args = pr_target_args(pr, gh_repo);
-    let mut command = tokio::process::Command::new(program);
-    command.args(&args).current_dir(repo_dir);
-    let output = run_credentialed_gh_command(command, credentials, timeout, "gh pr view").await?;
+    let output = run_repo_gh(&args, None, credentials, program, timeout, "gh pr view").await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr view failed: {}",
@@ -2172,7 +2297,7 @@ fn parse_created_pr_number(stdout: &[u8]) -> Option<i64> {
 /// Create the initial PR only after the daemon has published and verified the
 /// new daemon-owned branch. Existing PRs never take this path.
 async fn create_initial_pr(
-    repo_dir: &Path,
+    _repo_dir: &Path,
     repo: &str,
     base_branch: &str,
     branch: &str,
@@ -2181,7 +2306,15 @@ async fn create_initial_pr(
     credentials: &Arc<dyn GithubCredentialSource>,
 ) -> std::result::Result<i64, String> {
     let args = initial_pr_args(repo, base_branch, branch, task_id, title);
-    let output = run_publication_gh(&args, repo_dir, credentials, "gh pr create").await?;
+    let output = run_repo_gh(
+        &args,
+        Some(initial_pr_body(task_id).into_bytes()),
+        credentials,
+        Path::new("gh"),
+        PUBLICATION_GH_TIMEOUT,
+        "gh pr create",
+    )
+    .await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr create failed: {}",
@@ -2190,6 +2323,10 @@ async fn create_initial_pr(
     }
     parse_created_pr_number(&output.stdout)
         .ok_or_else(|| "gh pr create succeeded but did not return a pull-request URL".to_string())
+}
+
+fn initial_pr_body(task_id: i64) -> String {
+    format!("Daemon-owned delivery for task #{task_id}.")
 }
 
 fn initial_pr_args(
@@ -2208,8 +2345,10 @@ fn initial_pr_args(
         base_branch.to_string(),
         "--title".to_string(),
         format!("Task #{task_id}: {title}"),
-        "--body".to_string(),
-        format!("Daemon-owned delivery for task #{task_id}."),
+        // The body streams on stdin ([`initial_pr_body`]); `--head`/`--base`
+        // with a body source mean `gh pr create` never inspects a branch.
+        "--body-file".to_string(),
+        "-".to_string(),
     ];
     if !repo.is_empty() {
         args.push("--repo".to_string());
@@ -5153,6 +5292,10 @@ pub struct ServeConfig {
     /// Resolved once at startup by `serve_config::resolve_commit_identity`
     /// (flag, then `[commit_identity]`, then host global git identity).
     pub commit_identity: worktree::CommitIdentity,
+    /// Daemon push URL resolved once at startup by
+    /// `serve_config::resolve_push_url` (`remote_url`, or derived from
+    /// `repo_dir`, then URL-rewrite checked). `None` refuses every daemon push.
+    pub push_url: Option<String>,
 }
 
 /// Fixed identity for test `ServeConfig` fixtures.
@@ -5167,9 +5310,17 @@ pub(crate) fn test_commit_identity() -> worktree::CommitIdentity {
 impl ServeConfig {
     /// The daemon's worktree manager. Every production manager comes from
     /// here so branch-sync and remediation/continuation base merges carry the
-    /// identity resolved at startup instead of ambient git config.
+    /// identity resolved at startup instead of ambient git config, and the
+    /// repository's object format, which selects the `GIT_ATTR_SOURCE` empty
+    /// tree of every non-checkout command.
     pub fn worktree_manager(&self) -> WorktreeManager {
-        WorktreeManager::new().with_commit_identity(self.commit_identity.clone())
+        let manager = WorktreeManager::new()
+            .with_commit_identity(self.commit_identity.clone())
+            .with_object_format(worktree::repository_object_format(Some(&self.repo_dir)));
+        match &self.push_url {
+            Some(url) => manager.with_push_url(url.clone()),
+            None => manager,
+        }
     }
 
     /// Per-graph working-children limit bound by both the dispatch listing
@@ -6422,13 +6573,17 @@ async fn fold_late_reviewer_verdict(
                     |r| r.get(0),
                 )
                 .ok()?;
-            let output = quorum_core::git::git_command("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(worktree)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .output()
-                .ok()?;
+            let worktree = Path::new(&worktree);
+            let output = worktree::git_non_checkout_command(
+                "git",
+                worktree::repository_object_format(Some(worktree)),
+            )
+            .args(["rev-parse", "HEAD"])
+            .current_dir(worktree)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .ok()?;
             output
                 .status
                 .success()
@@ -6589,42 +6744,161 @@ fn build_staleness_decision(build_sha: &str, remote_sha: &str) -> BuildStaleness
     }
 }
 
-/// Snapshot the sha of origin's self-update branch via a bounded `git ls-remote`.
-/// This runs outside DB work; inability to reach origin is an operational
-/// warning, not a daemon failure.
-fn poll_origin_self_update_sha(
-    repo_dir: &std::path::Path,
-    self_update_branch: &str,
-) -> Result<String> {
-    let refspec = format!("refs/heads/{}", self_update_branch);
-    let mut child = quorum_core::git::git_command("git")
-        .args(["ls-remote", "origin", &refspec])
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| QuorumError::Io(format!("git ls-remote spawn: {error}")))?;
-    let deadline = std::time::Instant::now() + SELF_UPDATE_REMOTE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+/// Where the self-update staleness poll gets its explicit remote URL.
+enum SelfUpdateUrlSource {
+    /// Default (`self_update_source_dir` is `repo_dir`): the configured
+    /// identity (`self_repo`, else `repo`), resolved by
+    /// `gh repo view <owner/name> --json url`. `repo_dir`'s remote is never read.
+    Identity(crate::github_credentials::GhCommand),
+    /// An operator-configured `self_update_source_dir` distinct from
+    /// `repo_dir` (the supervisor's own checkout): its `remote.origin.url`.
+    Checkout(PathBuf),
+}
+
+/// Choose the URL source. Paths are compared canonically when both resolve,
+/// so a second spelling of `repo_dir` still takes the identity path.
+fn self_update_url_source(
+    repo_dir: &Path,
+    self_update_source_dir: &Path,
+    identity: &str,
+    credentials: Arc<dyn GithubCredentialSource>,
+) -> Result<SelfUpdateUrlSource> {
+    let same = match (
+        std::fs::canonicalize(repo_dir),
+        std::fs::canonicalize(self_update_source_dir),
+    ) {
+        (Ok(repo), Ok(source)) => repo == source,
+        _ => repo_dir == self_update_source_dir,
+    };
+    if !same {
+        return Ok(SelfUpdateUrlSource::Checkout(
+            self_update_source_dir.to_path_buf(),
+        ));
+    }
+    crate::github_credentials::GhCommand::new(Some(identity), credentials)
+        .map(SelfUpdateUrlSource::Identity)
+        .map_err(|error| QuorumError::Io(format!("self-update identity {identity:?}: {error}")))
+}
+
+/// Resolve the self-update URL once, when the serve loop starts. Runs outside
+/// every DB transaction. The URL is validated with the transport profile's
+/// scheme rules so an unusable URL disables the poll at startup, loudly.
+async fn resolve_self_update_url(source: SelfUpdateUrlSource) -> Result<String> {
+    let url = match source {
+        SelfUpdateUrlSource::Identity(gh) => {
+            // Building the child fetches the token, which may run a bounded
+            // `gh auth token`; keep that off the async runtime.
+            let command = tokio::task::spawn_blocking(move || {
+                gh.std_command(&["repo", "view", "--json", "url"])
+            })
+            .await
+            .map_err(|error| QuorumError::Io(format!("gh repo view join: {error}")))?
+            .map_err(|error| QuorumError::Io(format!("gh repo view: {error}")))?;
+            let output = run_publication_gh_command(
+                tokio::process::Command::from(command),
+                PUBLICATION_GH_TIMEOUT,
+                "gh repo view",
+            )
+            .await
+            .map_err(QuorumError::Io)?;
+            if !output.status.success() {
                 return Err(QuorumError::Io(format!(
-                    "git ls-remote timed out after {}s",
-                    SELF_UPDATE_REMOTE_TIMEOUT.as_secs()
+                    "gh repo view failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(error) => return Err(QuorumError::Io(format!("git ls-remote wait: {error}"))),
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .ok()
+                .and_then(|value| value.get("url")?.as_str().map(str::to_string))
+                .ok_or_else(|| QuorumError::Io("gh repo view returned no url".into()))?
         }
+        SelfUpdateUrlSource::Checkout(dir) => {
+            tokio::task::spawn_blocking(move || read_checkout_origin_url(&dir))
+                .await
+                .map_err(|error| QuorumError::Io(format!("git config join: {error}")))??
+        }
+    };
+    quorum_core::git::remote_url_scheme(&url)?;
+    Ok(url)
+}
+
+/// `remote.origin.url` of the checkout at `dir`, read under the local profile
+/// with `git config --file <dir>/.git/config` from the process empty
+/// directory. Only that one file is read: no includes, and no repository
+/// discovery from the daemon's cwd.
+fn read_checkout_origin_url(dir: &Path) -> Result<String> {
+    let empty = quorum_core::git::process_empty_dir()?;
+    let config_file = dir.join(".git").join("config");
+    let output = quorum_core::git::HardenedGit::startup(
+        "git",
+        empty.state_dir(),
+        quorum_core::git::WorkspaceMode::LinkedWorktree,
+    )?
+    .local(empty.git_dir(), quorum_core::git::ObjectFormat::Sha1)
+    .command("config")
+    .arg("--file")
+    .arg(&config_file)
+    .args(["--get", "remote.origin.url"])
+    .output_bounded(
+        None,
+        SELF_UPDATE_GIT_OUTPUT_LIMIT,
+        SELF_UPDATE_REMOTE_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(QuorumError::Io(format!(
+            "git config --file {} --get remote.origin.url failed (exit {:?}): {}",
+            config_file.display(),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| QuorumError::Io(format!("git ls-remote output: {error}")))?;
+    let url = String::from_utf8(output.stdout)
+        .map_err(|_| QuorumError::Io("remote.origin.url is not UTF-8".into()))?;
+    let url = url.trim_end_matches('\n');
+    // A checkout cloned from a local path records the bare path, which git
+    // reads as the `file` transport; name that transport explicitly. Any
+    // other form (relative paths included) is left for scheme validation.
+    Ok(if url.starts_with('/') {
+        format!("file://{url}")
+    } else {
+        url.to_string()
+    })
+}
+
+/// The transport-profile `ls-remote <url> refs/heads/<branch>` child: cwd is
+/// the process empty directory and `--git-dir` its nonexistent `.none`, so no
+/// repository (and no `remote.origin.*`) is discovered or consulted.
+fn self_update_ls_remote_command(
+    remote_url: &str,
+    self_update_branch: &str,
+) -> Result<quorum_core::git::GitCommand> {
+    let empty = quorum_core::git::process_empty_dir()?;
+    let refspec = format!("refs/heads/{self_update_branch}");
+    quorum_core::git::HardenedGit::startup(
+        "git",
+        empty.state_dir(),
+        quorum_core::git::WorkspaceMode::LinkedWorktree,
+    )?
+    .transport(
+        empty.git_dir(),
+        quorum_core::git::ObjectFormat::Sha1,
+        remote_url,
+        quorum_core::git::TransportConfig::Inherit,
+    )?
+    .command("ls-remote")
+    .data(remote_url)
+    .ref_name(&refspec)
+}
+
+/// Snapshot the sha of the self-update branch at `remote_url` via a bounded
+/// `git ls-remote`. This runs outside DB work; inability to reach the remote
+/// is an operational warning, not a daemon failure.
+fn poll_origin_self_update_sha(remote_url: &str, self_update_branch: &str) -> Result<String> {
+    let output = self_update_ls_remote_command(remote_url, self_update_branch)?.output_bounded(
+        None,
+        SELF_UPDATE_GIT_OUTPUT_LIMIT,
+        SELF_UPDATE_REMOTE_TIMEOUT,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(QuorumError::Io(format!(
@@ -6659,25 +6933,42 @@ fn run_drift_check(
     run_drift_check_with_program(db_path, repo, credentials, Path::new("gh"))
 }
 
+/// A credential source that yields one token already fetched from the
+/// daemon's [`GithubCredentialSource`], so a caller holding only a borrowed
+/// source can still build a [`GhCommand`] child.
+struct FetchedToken(GithubToken);
+
+impl GithubCredentialSource for FetchedToken {
+    fn token(
+        &self,
+        _op: GithubOperation,
+    ) -> std::result::Result<GithubToken, GithubCredentialError> {
+        Ok(self.0.clone())
+    }
+}
+
 fn run_drift_check_with_program(
     db_path: &std::path::Path,
     repo: &str,
     credentials: &dyn GithubCredentialSource,
     program: &Path,
 ) -> Result<()> {
-    let token = credentials.token().map_err(|error| {
+    // Credential fetch → spawn: the token is fetched once, here, before the
+    // child is built; a source failure returns before `gh` spawns.
+    let token = credentials.token(GithubOperation::Api).map_err(|error| {
         QuorumError::Io(format!(
             "gh pr list: GitHub credential unavailable (gh not run): {error}"
         ))
     })?;
-    let mut command = std::process::Command::new(program);
-    token.apply_to_command(&mut command);
-    let output = command
-        .args([
+    // GhCommand runs the child from the empty directory with `--repo` and
+    // `GH_REPO` for the configured repository, never the daemon's cwd.
+    let gh = GhCommand::new(Some(repo), Arc::new(FetchedToken(token)))
+        .map_err(|error| QuorumError::Io(format!("gh pr list: {error}")))?
+        .with_program(program);
+    let output = gh
+        .std_command(&[
             "pr",
             "list",
-            "--repo",
-            repo,
             "--json",
             "number,title,headRefName",
             "--state",
@@ -6685,7 +6976,7 @@ fn run_drift_check_with_program(
             "--limit",
             "100",
         ])
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .map_err(|error| QuorumError::Io(format!("gh pr list: {error}")))?
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .map_err(|e| QuorumError::Io(format!("gh pr list: {e}")))?;
@@ -14399,6 +14690,42 @@ async fn tick_loop_owning_doctor(
     let mut profile_cooldown = ProfileCooldown::new();
     let mut reviewer_slot_queue = ReviewerSlotQueue::default();
     let mut drain_state = DrainState::new();
+    // The build-staleness poll's explicit remote URL, resolved once here and
+    // owned by the loop. `None` disables the poll, loudly.
+    let self_update_url: Option<String> = if config.self_update_drain {
+        // The `gh repo view` token comes from the daemon's selected publication
+        // source (`GithubOperation::Api`): the configured credential command
+        // when set, else the local default. No other source is consulted.
+        let source = self_update_url_source(
+            &config.repo_dir,
+            &config.self_update_source_dir,
+            config.self_repo.as_deref().unwrap_or(&config.repo),
+            config.merge_executor.publication_credentials(),
+        );
+        let resolved = match source {
+            Ok(source) => resolve_self_update_url(source).await,
+            Err(error) => Err(error),
+        };
+        match resolved {
+            Ok(url) => {
+                log(&format!(
+                    "self-update-drain: build staleness poll targets {url} branch={}",
+                    config.self_update_branch
+                ));
+                Some(url)
+            }
+            Err(error) => {
+                log(&format!(
+                    "WARN: self-update-drain build staleness poll disabled: cannot resolve the \
+                     self-update remote URL (source_dir={}): {error}",
+                    config.self_update_source_dir.display()
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut lifetime_roster = LifetimeRoster::new();
     let mut last_drift_check: Option<std::time::Instant> = None;
     let mut last_publication_ref_reconcile: Option<std::time::Instant> = None;
@@ -14441,6 +14768,9 @@ async fn tick_loop_owning_doctor(
     branch_sync::reconcile_failed_ci_fix_comment(config).await?;
     // Release one sync row whose judgment task was cancelled while no daemon ran.
     reconcile_cancelled_branch_sync_judgment(config, &wt_mgr).await?;
+    // Reclaim finished syncs' kept checkouts, including leftovers from before
+    // this reconciler and from a crash after a row's terminal write.
+    reclaim_finished_branch_sync_checkouts(config, &wt_mgr, &[]).await;
 
     // `attempting` means the prior daemon crossed the durable boundary before
     // a merge network call (ordinary reviewed merge or explicit replay), but
@@ -14809,16 +15139,17 @@ async fn tick_loop_owning_doctor(
 
         // Trigger B: periodically compare the executable's build SHA to origin.
         // The network operation is deliberately outside all database transactions.
-        if drain_request.is_none()
-            && config.self_update_drain
-            && !drain_state.draining
-            && drain_state.should_poll_sha(config.sha_poll_interval_secs)
-        {
+        if let Some(self_update_url) = self_update_url.as_ref().filter(|_| {
+            drain_request.is_none()
+                && config.self_update_drain
+                && !drain_state.draining
+                && drain_state.should_poll_sha(config.sha_poll_interval_secs)
+        }) {
             drain_state.last_sha_poll = Some(std::time::Instant::now());
-            let self_update_source_dir = config.self_update_source_dir.clone();
+            let self_update_url = self_update_url.clone();
             let self_update_branch = config.self_update_branch.clone();
             match tokio::task::spawn_blocking(move || {
-                poll_origin_self_update_sha(&self_update_source_dir, &self_update_branch)
+                poll_origin_self_update_sha(&self_update_url, &self_update_branch)
             })
                 .await
             {
@@ -14956,6 +15287,12 @@ async fn tick_loop_owning_doctor(
         if last_session_sweep.elapsed().as_secs() >= SESSION_SWEEP_INTERVAL_SECS {
             last_session_sweep = std::time::Instant::now();
             sweep_session_trees(config, SESSION_SWEEP_LIMIT).await;
+            let live_worktrees: Vec<PathBuf> = workers
+                .iter()
+                .chain(reviewers.iter())
+                .map(|slot| slot.worktree_path.clone())
+                .collect();
+            reclaim_finished_branch_sync_checkouts(config, &wt_mgr, &live_worktrees).await;
         }
 
         // ── Drift check: unbacked/twin PR detection (~15 min cadence) ──
@@ -28367,15 +28704,15 @@ async fn reconcile_cancelled_branch_sync_judgment(
     Ok(())
 }
 
-/// Remove a cancelled judgment's kept worktree and its `sync/<id>` branch,
-/// locally and on `origin`. The branch name is re-derived from the row id and
-/// must match the durable binding; the sync `from` and `to` are never touched.
-/// Every step is idempotent so a replay after a crash converges.
-async fn remove_branch_sync_branch(
+/// Remove a sync row's kept worktree and local `sync/<id>` branch, returning
+/// the branch name. The branch and path are re-derived from the row id; the
+/// branch must match the durable binding and never equal the sync `from` or
+/// `to`. Idempotent; remote refs are untouched.
+async fn remove_branch_sync_checkout(
     config: &ServeConfig,
     wt_mgr: &WorktreeManager,
     sync: &quorum_core::branch_sync::BranchSync,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<String, String> {
     let branch = format!("sync/{}", sync.id);
     if sync.sync_branch.as_deref() != Some(branch.as_str())
         || branch == sync.source_branch
@@ -28386,22 +28723,132 @@ async fn remove_branch_sync_branch(
             sync.sync_branch, sync.source_branch, sync.target_branch
         ));
     }
-    let worktree = branch_sync_worktree_path(config, sync.id);
-    if worktree.exists() {
-        wt_mgr.remove(&config.repo_dir, &worktree).await?;
+    wt_mgr
+        .remove_sync_checkout(
+            &config.repo_dir,
+            &branch_sync_worktree_root(config),
+            &branch_sync_worktree_path(config, sync.id),
+            &branch,
+        )
+        .await?;
+    Ok(branch)
+}
+
+/// A `branch-sync-worktrees/<name>` or `sync/<name>` component that is the
+/// canonical decimal spelling of a positive row id.
+fn parse_branch_sync_id(name: &str) -> Option<i64> {
+    name.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == name)
+}
+
+/// Housekeeping (daemon startup and a periodic tick): remove the kept
+/// worktree and local `sync/<id>` branch of every finished branch sync. A
+/// candidate is a directory directly under the sync worktree root or a local
+/// `sync/*` branch whose name is a row id; it is reclaimed only when that row
+/// is terminal and its bound judgment task, if any, is terminal too, and no
+/// live slot holds the worktree. Remote branches and PRs are untouched. A
+/// removal failure is logged and retried on a later pass; it never writes an
+/// `errors` row or changes the sync row. No git runs inside a transaction.
+async fn reclaim_finished_branch_sync_checkouts(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    live_worktrees: &[PathBuf],
+) {
+    let root = branch_sync_worktree_root(config);
+    let mut ids = std::collections::BTreeSet::new();
+    match std::fs::read_dir(&root) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if let Some(id) = entry.file_name().to_str().and_then(parse_branch_sync_id) {
+                    ids.insert(id);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log(&format!(
+            "WARN: branch sync checkout reclaim cannot read {}: {error}",
+            root.display()
+        )),
     }
+    match wt_mgr.list_local_branches(&config.repo_dir, "sync/").await {
+        Ok(branches) => {
+            for branch in branches {
+                if let Some(id) = branch.strip_prefix("sync/").and_then(parse_branch_sync_id) {
+                    ids.insert(id);
+                }
+            }
+        }
+        Err(error) => log(&format!(
+            "WARN: branch sync checkout reclaim cannot list sync branches: {error}"
+        )),
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let ids: Vec<i64> = ids.into_iter().collect();
+    let p = config.db_path.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        let conn = quorum_core::db::open(&p)?;
+        quorum_core::branch_sync::reclaimable_checkouts(&conn, &ids)
+    })
+    .await;
+    let rows = match rows {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(error)) => {
+            log(&format!(
+                "WARN: branch sync checkout reclaim lookup failed: {error}"
+            ));
+            return;
+        }
+        Err(error) => {
+            log(&format!(
+                "WARN: branch sync checkout reclaim lookup join: {error}"
+            ));
+            return;
+        }
+    };
+    for sync in rows {
+        let worktree = branch_sync_worktree_path(config, sync.id);
+        let canonical = std::fs::canonicalize(&worktree).ok();
+        if live_worktrees.iter().any(|live| {
+            live == &worktree
+                || (canonical.is_some() && std::fs::canonicalize(live).ok() == canonical)
+        }) {
+            continue;
+        }
+        match remove_branch_sync_checkout(config, wt_mgr, &sync).await {
+            Ok(branch) => log(&format!(
+                "branch sync #{}: {} — reclaimed worktree {} and local branch {branch}",
+                sync.id,
+                sync.phase,
+                worktree.display()
+            )),
+            Err(error) => log(&format!(
+                "WARN: branch sync #{}: checkout reclaim failed (retrying later): {error}",
+                sync.id
+            )),
+        }
+    }
+}
+
+/// Remove a cancelled judgment's kept worktree and its `sync/<id>` branch,
+/// locally and on `origin`. The branch name is re-derived from the row id and
+/// must match the durable binding; the sync `from` and `to` are never touched.
+/// Every step is idempotent so a replay after a crash converges.
+async fn remove_branch_sync_branch(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    sync: &quorum_core::branch_sync::BranchSync,
+) -> std::result::Result<(), String> {
+    let branch = remove_branch_sync_checkout(config, wt_mgr, sync).await?;
     let local_ref = format!("refs/heads/{branch}");
-    wt_mgr.delete_branch(&config.repo_dir, &branch).await;
-    if wt_mgr
-        .resolve_ref_sha(&config.repo_dir, &local_ref)
-        .await
-        .is_ok()
-    {
-        return Err(format!("local branch {branch} still exists after removal"));
-    }
 
     let git = |args: &[&str]| {
-        let mut command = tokio::process::Command::from(quorum_core::git::git_command("git"));
+        let mut command = tokio::process::Command::from(worktree::git_non_checkout_command(
+            "git",
+            wt_mgr.object_format(),
+        ));
         command
             .arg("-C")
             .arg(&config.repo_dir)
@@ -30892,22 +31339,21 @@ fn fallback_launch_failure(detail: impl Into<String>) -> runner::RunnerFailure {
 fn routed_provider_executable(
     config: &ServeConfig,
     kind: runner::AgentKind,
-    worktree: &Path,
 ) -> std::result::Result<String, runner::RunnerFailure> {
     let path = std::env::var_os("PATH");
-    routed_provider_executable_in_path(config, kind, worktree, path.as_deref())
+    routed_provider_executable_in_path(config, kind, path.as_deref())
 }
 
-/// Resolve a routed executable using the provider child's PATH semantics.
+/// Resolve a routed executable to an absolute path.
 ///
 /// Tests pass an explicit PATH so route validation remains deterministic; the
 /// production caller above supplies the daemon environment inherited by the
-/// child.  Relative and empty PATH components must be relative to `worktree`,
-/// because every provider adapter sets that as the child current directory.
+/// child.  A configured path must be absolute, and a bare name searches only
+/// absolute PATH entries, so the result never depends on the child's current
+/// directory (the managed worktree).
 fn routed_provider_executable_in_path(
     config: &ServeConfig,
     kind: runner::AgentKind,
-    worktree: &Path,
     path: Option<&std::ffi::OsStr>,
 ) -> std::result::Result<String, runner::RunnerFailure> {
     let requested = match (agent_bin_for_kind(config, kind), kind) {
@@ -30933,40 +31379,28 @@ fn routed_provider_executable_in_path(
         )));
     }
 
-    // Returning absolute candidates closes the cwd race between validation
-    // and exec.  It also gives bare routes the same interpretation as the
-    // adapter, which calls `current_dir(worktree)` on its child command.
-    let worktree_base = if worktree.is_absolute() {
-        worktree.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| {
-                fallback_launch_failure(format!("cannot resolve fallback worktree: {error}"))
-            })?
-            .join(worktree)
-    };
+    // Returning an absolute candidate closes the cwd race between validation
+    // and exec.  Nothing resolves relative to the managed worktree: the
+    // adapter runs its child with `current_dir(worktree)`, so a relative
+    // configured path or a relative/empty PATH entry would execute a
+    // run-written file (sandboxed-workspace spec, REMOVE row R18).
     let requested_path = Path::new(requested);
     let explicit_path = requested_path.is_absolute() || requested_path.components().count() > 1;
     let candidates = if explicit_path {
-        // Configured relative paths are relative to the managed worktree.
-        // `PathBuf::join` retains an absolute requested path unchanged.
-        let base = worktree_base;
-        vec![base.join(requested_path)]
+        if !requested_path.is_absolute() {
+            return Err(fallback_launch_failure(format!(
+                "routed {kind} executable '{requested}' must be an absolute path"
+            )));
+        }
+        vec![requested_path.to_path_buf()]
     } else {
+        // Bare names search only absolute PATH entries, in PATH order.  Empty
+        // (`::`, leading/trailing `:`), `.`, and other relative entries are
+        // skipped rather than rebased.
         path.map(|path| {
             std::env::split_paths(path)
-                .map(|directory| {
-                    let directory = if directory.is_absolute() {
-                        directory
-                    } else {
-                        // An empty PATH entry means the current directory;
-                        // relative entries have the same base.  The adapter's
-                        // current directory is the managed worktree, not the
-                        // daemon process cwd.
-                        worktree_base.join(directory)
-                    };
-                    directory.join(requested_path)
-                })
+                .filter(|directory| directory.is_absolute())
+                .map(|directory| directory.join(requested_path))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default()
@@ -31056,7 +31490,7 @@ async fn launch_and_commit_fallback(
             return Err(fallback_launch_failure(reason));
         }
     }
-    let executable = routed_provider_executable(config, kind, launch.worktree)?;
+    let executable = routed_provider_executable(config, kind)?;
     let adapter = runner_adapter_config(config, Some(&executable));
     let (mut proc, gate) = runner::RunnerProc::launch_gated(launch, &adapter).await?;
 
@@ -36783,6 +37217,7 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -37471,6 +37906,222 @@ mod tests {
             )
             .unwrap();
         assert_eq!(errors, 1);
+    }
+
+    fn local_branch_exists(repo: &Path, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn worktree_registered(repo: &Path, path: &Path) -> bool {
+        // The path may be gone; compare through its (existing) parent.
+        let expected = std::fs::canonicalize(path.parent().unwrap())
+            .unwrap()
+            .join(path.file_name().unwrap());
+        sync_fixture_git(repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|listed| Path::new(listed) == path || Path::new(listed) == expected)
+    }
+
+    #[tokio::test]
+    async fn finished_judgment_sync_checkout_is_reclaimed_after_task_and_slot_finish() {
+        let fx = published_judgment_fixture().await;
+        let sync_branch = format!("sync/{}", fx.sync_id);
+        let remote_sync = |fx: &PublishedJudgmentFixture| {
+            sync_fixture_git(&fx.bare, &["for-each-ref", "--format=%(refname)"])
+                .contains(&format!("refs/heads/{sync_branch}"))
+        };
+
+        // Active row with a live judgment task: untouched.
+        reclaim_finished_branch_sync_checkouts(&fx.config, &fx.mgr, &[]).await;
+        assert!(fx.worker_path.exists());
+        assert!(local_branch_exists(&fx.repo, &sync_branch));
+
+        sync_fixture_git(&fx.worker_path, &["push", "origin", "HEAD:main"]);
+        set_judgment_task_merging(&fx);
+        complete_approved_task_merge(&fx.config, &fx.mgr, fx.task_id, 91, fx.worker_merge.clone())
+            .await
+            .unwrap();
+        let (row, status) = judgment_row_and_task_status(&fx);
+        assert_eq!((row.phase.as_str(), status.as_str()), ("done", "done"));
+
+        // A live slot still holding the worktree defers the reclaim.
+        reclaim_finished_branch_sync_checkouts(
+            &fx.config,
+            &fx.mgr,
+            std::slice::from_ref(&fx.worker_path),
+        )
+        .await;
+        assert!(fx.worker_path.exists());
+        assert!(local_branch_exists(&fx.repo, &sync_branch));
+
+        reclaim_finished_branch_sync_checkouts(&fx.config, &fx.mgr, &[]).await;
+        assert!(
+            !fx.worker_path.exists(),
+            "finished sync worktree is removed"
+        );
+        assert!(!worktree_registered(&fx.repo, &fx.worker_path));
+        assert!(!local_branch_exists(&fx.repo, &sync_branch));
+        assert!(remote_sync(&fx), "remote sync branch is never deleted here");
+        let (row, _) = judgment_row_and_task_status(&fx);
+        assert_eq!(row.phase, "done", "reclaim never changes the row");
+
+        // Replay converges without error.
+        reclaim_finished_branch_sync_checkouts(&fx.config, &fx.mgr, &[]).await;
+        let sync = judgment_row_and_task_status(&fx).0;
+        assert_eq!(
+            remove_branch_sync_checkout(&fx.config, &fx.mgr, &sync)
+                .await
+                .unwrap(),
+            sync_branch
+        );
+        let conn = quorum_core::db::open(&fx.config.db_path).unwrap();
+        let errors: i64 = conn
+            .query_row("SELECT count(*) FROM errors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 0);
+        drop(fx.tmp);
+    }
+
+    #[tokio::test]
+    async fn finished_sync_checkouts_are_reclaimed_and_live_ones_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sync_fixture_git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+        sync_fixture_git(&repo, &["init", "-b", "main"]);
+        sync_fixture_git(&repo, &["config", "user.email", "test@test.com"]);
+        sync_fixture_git(&repo, &["config", "user.name", "Test"]);
+        sync_fixture_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        sync_fixture_git(&repo, &["add", "shared.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "base"]);
+        // `develop` conflicts with `main`; `release` merges cleanly.
+        sync_fixture_git(&repo, &["checkout", "-b", "develop"]);
+        std::fs::write(repo.join("shared.txt"), "source\n").unwrap();
+        sync_fixture_git(&repo, &["commit", "-am", "source change"]);
+        sync_fixture_git(&repo, &["checkout", "-b", "release", "main"]);
+        std::fs::write(repo.join("release.txt"), "release\n").unwrap();
+        sync_fixture_git(&repo, &["add", "release.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "release change"]);
+        sync_fixture_git(&repo, &["checkout", "main"]);
+        std::fs::write(repo.join("shared.txt"), "target\n").unwrap();
+        sync_fixture_git(&repo, &["commit", "-am", "target change"]);
+        sync_fixture_git(&repo, &["push", "origin", "main", "develop", "release"]);
+
+        let db_path = tmp.path().join("quorum.db");
+        let mut config = pre_review_checks_config(db_path.clone(), repo.clone());
+        config.worktree_base = tmp.path().join("worktrees");
+        std::fs::create_dir_all(&config.worktree_base).unwrap();
+        let mgr = WorktreeManager::new();
+        let mut checks = branch_sync::BranchSyncChecks::default();
+        let drive = |from: &'static str| {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            match quorum_core::branch_sync::request(&mut conn, from, "main", "owner", 1).unwrap() {
+                quorum_core::branch_sync::RequestOutcome::Requested(row) => row.id,
+                quorum_core::branch_sync::RequestOutcome::AlreadyActive(_) => unreachable!(),
+            }
+        };
+        let conflicted = drive("develop");
+        for _ in 0..2 {
+            branch_sync::reconcile_one(&config, &mgr, &mut checks)
+                .await
+                .unwrap();
+        }
+        let clean = drive("release");
+        for _ in 0..2 {
+            branch_sync::reconcile_one(&config, &mgr, &mut checks)
+                .await
+                .unwrap();
+        }
+        let row = |id: i64| {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            quorum_core::branch_sync::get(&conn, id).unwrap().unwrap()
+        };
+        assert_eq!(row(conflicted).phase, "conflict");
+        assert_eq!(row(clean).phase, "prepared");
+        let path = |id: i64| branch_sync_worktree_path(&config, id);
+        let branch = |id: i64| format!("sync/{id}");
+        assert!(path(conflicted).join(".git").exists());
+        assert!(path(clean).exists());
+        let set_phase = |id: i64, phase: &str, active: i64| {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE branch_syncs SET phase=?1, active=?2 WHERE id=?3",
+                rusqlite::params![phase, active, id],
+            )
+            .unwrap();
+        };
+        // Non-terminal rows (`published`, judgment-pending `conflict`) and
+        // directory names that are not terminal row ids are left intact.
+        set_phase(clean, "published", 1);
+        let root = branch_sync_worktree_root(&config);
+        std::fs::create_dir_all(root.join("999")).unwrap();
+        std::fs::create_dir_all(root.join("not-a-sync")).unwrap();
+        std::fs::create_dir_all(root.join(format!("0{clean}"))).unwrap();
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(path(clean).exists() && local_branch_exists(&repo, &branch(clean)));
+        assert!(path(conflicted).exists() && local_branch_exists(&repo, &branch(conflicted)));
+
+        // The clean sync finishes `done`: worktree, registration, and local
+        // branch are reclaimed. The conflicted sync still holds MERGE_HEAD.
+        set_phase(clean, "done", 0);
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(!path(clean).exists());
+        assert!(!worktree_registered(&repo, &path(clean)));
+        assert!(!local_branch_exists(&repo, &branch(clean)));
+        let merge_head = sync_fixture_git(&path(conflicted), &["rev-parse", "MERGE_HEAD"]);
+        assert!(!merge_head.is_empty());
+        assert!(local_branch_exists(&repo, &branch(conflicted)));
+        for leftover in ["999", "not-a-sync", &format!("0{clean}")] {
+            assert!(root.join(leftover).exists(), "{leftover} must be untouched");
+        }
+
+        // A hand-removed worktree (stale registration, branch left) of a
+        // `failed` row converges.
+        std::fs::remove_dir_all(path(conflicted)).unwrap();
+        {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            quorum_core::branch_sync::fail(&mut conn, conflicted, "conflict", "boom", 9)
+                .unwrap()
+                .unwrap();
+        }
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(!worktree_registered(&repo, &path(conflicted)));
+        assert!(!local_branch_exists(&repo, &branch(conflicted)));
+        assert_eq!(row(conflicted).phase, "failed");
+
+        // Replay over already-reclaimed rows is a clean no-op.
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        for id in [clean, conflicted] {
+            remove_branch_sync_checkout(&config, &mgr, &row(id))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sync_fixture_git(
+                &repo,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/sync/"]
+            ),
+            ""
+        );
+        drop(tmp);
+    }
+
+    #[test]
+    fn branch_sync_id_parse_accepts_only_canonical_positive_ids() {
+        assert_eq!(parse_branch_sync_id("12"), Some(12));
+        for name in ["0", "-1", "012", "+1", "1a", "", "not-a-sync"] {
+            assert_eq!(parse_branch_sync_id(name), None, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -41167,6 +41818,7 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -41326,49 +41978,170 @@ mod tests {
         }
     }
 
+    /// Plan §5 / REMOVE row R18: with the daemon (and so the provider child)
+    /// running in a hostile workspace that plants every provider binary at its
+    /// root, `.`, empty, and relative PATH entries are skipped, so a bare
+    /// provider name resolves only to the absolute `<bin>` entry.
     #[cfg(unix)]
     #[test]
-    fn routed_provider_executable_uses_worktree_for_relative_and_empty_path_entries() {
-        use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
+    fn routed_provider_executable_skips_dot_empty_and_relative_path_entries() {
+        use super::hostile_git::{plant_workspace, write_executable, Tripwire};
 
         let root = tempfile::tempdir().unwrap();
-        let worktree = root.path().join("worker-wt");
-        let tools = worktree.join("tools");
-        std::fs::create_dir_all(&tools).unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
+        let bin = root.path().join("bin");
+        for provider in ["claude", "codex", "grok"] {
+            write_executable(&bin.join(provider), "#!/bin/sh\nexit 0\n");
+        }
+
+        // The child resolves through the production entry point, reading
+        // its real PATH, with its cwd in the planted workspace exactly as a
+        // provider child's would be.  Re-exec keeps this process's cwd
+        // untouched for concurrently running tests.
+        for path_var in [
+            format!(".:{}", bin.display()),
+            format!("::{}", bin.display()),
+            format!("workspace:../workspace:{}:", bin.display()),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::tests::routed_provider_executable_path_entries_child",
+                    "--ignored",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .current_dir(&workspace.dir)
+                .env(ROUTED_PATH_ENTRIES_ROOT, root.path())
+                .env("PATH", &path_var)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "PATH={path_var}: child resolution failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        tripwire.assert_empty();
+    }
+
+    const ROUTED_PATH_ENTRIES_ROOT: &str = "QUORUM_TEST_ROUTED_PATH_ENTRIES_ROOT";
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child process for routed_provider_executable_skips_dot_empty_and_relative_path_entries"]
+    fn routed_provider_executable_path_entries_child() {
+        let root = PathBuf::from(std::env::var_os(ROUTED_PATH_ENTRIES_ROOT).unwrap());
+        let workspace = root.join("workspace");
+        assert_eq!(
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            std::fs::canonicalize(&workspace).unwrap()
+        );
+        let runner = live_fallback_runner(&root);
+        let mut config = live_fallback_test_config(
+            root.join("path-entries.db"),
+            &root,
+            &runner,
+            Arc::new(TimedOutPreReviewChecks),
+        );
+        config.agent_bin = None;
+        for (kind, name) in [
+            (runner::AgentKind::Claude, "claude"),
+            (runner::AgentKind::Codex, "codex"),
+            (runner::AgentKind::Grok, "grok"),
+        ] {
+            // The planted workspace binary is reachable through `.`, an
+            // empty entry, or a relative entry; only `<bin>` may win.
+            assert!(workspace.join(name).is_file());
+            let resolved = routed_provider_executable(&config, kind).unwrap();
+            assert_eq!(Path::new(&resolved), root.join("bin").join(name));
+        }
+        // With only non-absolute entries nothing resolves, loudly.
+        let error = routed_provider_executable_in_path(
+            &config,
+            runner::AgentKind::Codex,
+            Some(std::ffi::OsStr::new(".::workspace:../workspace")),
+        )
+        .unwrap_err();
+        assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
+        assert!(
+            error.detail().contains("missing or not executable"),
+            "{error}"
+        );
+    }
+
+    /// Plan §5 / REMOVE row R18: a relative configured executable (here
+    /// `agent_bin`, naming a planted workspace binary) fails the fallback
+    /// launch with `NonFailover` before any process starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_agent_bin_fails_fallback_launch_non_failover() {
+        use super::hostile_git::{plant_workspace, Tripwire};
+
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
         let runner = live_fallback_runner(root.path());
         let mut config = live_fallback_test_config(
-            root.path().join("worktree-path.db"),
+            root.path().join("relative-agent-bin.db"),
             root.path(),
             &runner,
             Arc::new(TimedOutPreReviewChecks),
         );
-        config.agent_bin = Some("fallback-codex".into());
+        seed_gated_fallback_journal(&config.db_path, &workspace.dir);
+        let environment = Vec::new();
 
-        let relative = tools.join("fallback-codex");
-        std::fs::write(&relative, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&relative, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let resolved = routed_provider_executable_in_path(
-            &config,
-            runner::AgentKind::Codex,
-            &worktree,
-            Some(OsString::from("tools").as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(Path::new(&resolved), relative);
-
-        let empty = worktree.join("fallback-codex");
-        std::fs::write(&empty, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let empty_path = OsString::from(":/definitely/not/a/provider-directory");
-        let resolved = routed_provider_executable_in_path(
-            &config,
-            runner::AgentKind::Codex,
-            &worktree,
-            Some(empty_path.as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(Path::new(&resolved), empty);
+        // Each would name the planted workspace `codex` if joined to the
+        // worktree (the child's cwd).
+        for relative in ["./codex", "../workspace/codex", "././/codex"] {
+            config.agent_bin = Some(relative.into());
+            let error = match launch_and_commit_fallback(
+                &config,
+                runner::AgentKind::Codex,
+                &runner::LaunchRequest {
+                    runner: runner::AgentKind::Codex,
+                    model: "gpt-5.6-terra",
+                    effort: "high",
+                    worktree: &workspace.dir,
+                    prompt: "must not execute",
+                    environment: &environment,
+                    mode: runner::LaunchMode::Normal,
+                    continuation_id: None,
+                    managed: None,
+                },
+                None,
+                gated_fallback_journal(&config.db_path, &workspace.dir),
+            )
+            .await
+            {
+                Ok(proc) => {
+                    let _ = proc.kill_and_reap().await;
+                    panic!("relative agent_bin {relative} must not launch");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.disposition(),
+                runner::FailureDisposition::NonFailover,
+                "{error}"
+            );
+            assert!(
+                error.detail().contains("must be an absolute path"),
+                "{error}"
+            );
+            let conn = quorum_core::db::open(&config.db_path).unwrap();
+            let marker: (String, Option<i32>) = conn
+                .query_row(
+                    "SELECT phase,pid FROM journal WHERE agent='Gated-Fallback'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(marker, ("fallback-pending".into(), None));
+        }
+        tripwire.assert_empty();
     }
 
     #[cfg(unix)]
@@ -41402,9 +42175,9 @@ mod tests {
             std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        let path_var = OsString::from("tools");
+        let path_var = OsString::from(&tools);
         let resolve = |config: &ServeConfig, kind| {
-            routed_provider_executable_in_path(config, kind, &worktree, Some(path_var.as_os_str()))
+            routed_provider_executable_in_path(config, kind, Some(path_var.as_os_str()))
         };
 
         // No declaration: loud non-failover refusal, even with agent_bin set.
@@ -41425,7 +42198,7 @@ mod tests {
         assert_eq!(error.detail(), external_agent::DETAIL_NO_EXECUTABLE);
         assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
 
-        // Declared bare executable resolves through PATH relative to the worktree.
+        // Declared bare executable resolves through the absolute PATH entry.
         let declared = tools.join("declared-runner");
         make_exec(&declared);
         let mut with_exec = spec.clone();
@@ -41434,11 +42207,21 @@ mod tests {
         let resolved = resolve(&config, runner::AgentKind::External).unwrap();
         assert_eq!(Path::new(&resolved), declared);
 
-        // Declared relative path resolves against the worktree.
-        with_exec.executable = Some("tools/declared-runner".into());
-        config.external_runner = Some(Arc::new(with_exec));
+        // Declared absolute path resolves unchanged.
+        with_exec.executable = Some(declared.to_string_lossy().into_owned());
+        config.external_runner = Some(Arc::new(with_exec.clone()));
         let resolved = resolve(&config, runner::AgentKind::External).unwrap();
         assert_eq!(Path::new(&resolved), declared);
+
+        // Declared relative path is refused, never joined to the worktree.
+        with_exec.executable = Some("tools/declared-runner".into());
+        config.external_runner = Some(Arc::new(with_exec));
+        let error = resolve(&config, runner::AgentKind::External).unwrap_err();
+        assert!(
+            error.detail().contains("must be an absolute path"),
+            "{error}"
+        );
+        assert_eq!(error.disposition(), runner::FailureDisposition::NonFailover);
 
         // Declared but missing executable fails with the existing path error.
         let mut missing = spec.clone();
@@ -53052,6 +53835,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
         }
     }
 
@@ -56560,8 +57344,316 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[test]
     fn origin_poll_failure_is_nonfatal_result() {
-        let repo = tempfile::tempdir().unwrap();
-        assert!(poll_origin_self_update_sha(repo.path(), "main").is_err());
+        let root = tempfile::tempdir().unwrap();
+        let missing = super::hostile_git::file_url(&root.path().join("missing.git"));
+        assert!(poll_origin_self_update_sha(&missing, "main").is_err());
+    }
+
+    /// A repository with one commit on `main`; returns `(file URL, sha)`.
+    fn self_update_upstream(root: &Path) -> (String, String) {
+        use super::hostile_git::{file_url, git};
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "-b", "main"]);
+        git(
+            &upstream,
+            &["commit", "-q", "--allow-empty", "-m", "upstream"],
+        );
+        let sha = git(&upstream, &["rev-parse", "HEAD"]);
+        (file_url(&upstream), sha)
+    }
+
+    fn self_update_credentials() -> Arc<dyn GithubCredentialSource> {
+        Arc::new(crate::github_credentials::FakeCredentialSource::token(
+            "ghp_selfupdatesecret",
+        ))
+    }
+
+    /// E4: the ls-remote child is the transport profile with the explicit URL
+    /// as data (never `origin`), cwd the empty directory, and `--git-dir` its
+    /// nonexistent `.none`.
+    #[test]
+    fn self_update_ls_remote_uses_transport_profile_and_explicit_url() {
+        let root = tempfile::tempdir().unwrap();
+        let (url, sha) = self_update_upstream(root.path());
+        let empty = quorum_core::git::process_empty_dir().unwrap();
+        let command = self_update_ls_remote_command(&url, "main").unwrap();
+        assert_eq!(command.current_dir(), empty.path());
+        assert!(!empty.git_dir().exists());
+        let argv: Vec<String> = command
+            .argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv.first().map(String::as_str),
+            Some(format!("--git-dir={}", empty.git_dir().display()).as_str())
+        );
+        assert!(
+            argv.contains(&"protocol.allow=never".to_string()),
+            "{argv:?}"
+        );
+        assert_eq!(
+            argv[argv.len() - 4..],
+            [
+                "ls-remote",
+                "--end-of-options",
+                url.as_str(),
+                "refs/heads/main"
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "origin"), "{argv:?}");
+        assert_eq!(poll_origin_self_update_sha(&url, "main").unwrap(), sha);
+        // Option-like or malformed branch text never reaches git.
+        assert!(self_update_ls_remote_command(&url, "main..x").is_err());
+    }
+
+    /// The default identity is `self_repo` when set, otherwise `repo`; a
+    /// `self_update_source_dir` naming `repo_dir` (even by another spelling)
+    /// takes the identity path.
+    #[test]
+    fn self_update_url_source_defaults_to_configured_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let identity = |self_repo: Option<&str>, source_dir: &Path| match self_update_url_source(
+            &repo_dir,
+            source_dir,
+            self_repo.unwrap_or("owner/managed"),
+            self_update_credentials(),
+        )
+        .unwrap()
+        {
+            SelfUpdateUrlSource::Identity(gh) => gh.repo().as_str().to_string(),
+            SelfUpdateUrlSource::Checkout(dir) => panic!("checkout {}", dir.display()),
+        };
+        assert_eq!(identity(Some("owner/quorum"), &repo_dir), "owner/quorum");
+        assert_eq!(identity(None, &repo_dir), "owner/managed");
+        assert_eq!(identity(None, &repo_dir.join(".")), "owner/managed");
+        assert!(
+            self_update_url_source(&repo_dir, &repo_dir, "", self_update_credentials()).is_err()
+        );
+    }
+
+    /// An operator-configured `self_update_source_dir` distinct from
+    /// `repo_dir` supplies the URL through `git config --file`; the hostile
+    /// `repo_dir` (with its decoy `remote.origin.url`) is never read.
+    #[tokio::test]
+    async fn self_update_url_from_distinct_source_dir_ignores_repo_dir() {
+        use super::hostile_git::{git, plant_workspace, Tripwire};
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
+        let (url, sha) = self_update_upstream(root.path());
+        let supervisor = root.path().join("supervisor");
+        std::fs::create_dir_all(&supervisor).unwrap();
+        git(&supervisor, &["init", "-q", "-b", "main"]);
+        git(&supervisor, &["remote", "add", "origin", &url]);
+
+        let source = self_update_url_source(
+            &workspace.dir,
+            &supervisor,
+            "owner/name",
+            self_update_credentials(),
+        )
+        .unwrap();
+        assert!(matches!(&source, SelfUpdateUrlSource::Checkout(dir) if *dir == supervisor));
+        let resolved = resolve_self_update_url(source).await.unwrap();
+        assert_eq!(resolved, url);
+        assert_eq!(poll_origin_self_update_sha(&resolved, "main").unwrap(), sha);
+
+        // A checkout cloned from a local path records the bare path; it is
+        // named as the `file` transport.
+        let path_clone = root.path().join("path-clone");
+        std::fs::create_dir_all(&path_clone).unwrap();
+        git(&path_clone, &["init", "-q"]);
+        let upstream = root.path().join("upstream");
+        git(
+            &path_clone,
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+        );
+        assert_eq!(
+            resolve_self_update_url(SelfUpdateUrlSource::Checkout(path_clone))
+                .await
+                .unwrap(),
+            url
+        );
+
+        // A checkout without `remote.origin.url` resolves nothing.
+        let bare = root.path().join("no-origin");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "-q"]);
+        assert!(resolve_self_update_url(SelfUpdateUrlSource::Checkout(bare))
+            .await
+            .is_err());
+        tripwire.assert_empty();
+    }
+
+    /// With a credential command selected, the startup `gh repo view` lookup
+    /// takes its token from the command (argv plus exactly `pr`); a failing
+    /// command fails the lookup before any `gh` child is spawned, and the
+    /// error never carries the command's stdout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_update_url_lookup_takes_token_from_credential_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let issuer = |name: &str, body: &str| -> Arc<dyn GithubCredentialSource> {
+            let path = root.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Arc::new(
+                crate::github_credentials_command::CommandCredentialSource::new(
+                    // Through `sh`: no ETXTBSY from a concurrent fork.
+                    vec![
+                        "/bin/sh".into(),
+                        path.to_str().unwrap().to_string(),
+                        "--flag".into(),
+                    ],
+                    Duration::from_secs(5),
+                ),
+            )
+        };
+        let log = root.path().join("issuer-calls");
+        let ok = issuer(
+            "issuer-ok",
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\necho cmd-lookup-secret",
+                log.display()
+            ),
+        );
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail(
+            "printf '%s\\n' '{\"url\":\"https://github.com/owner/quorum.git\"}'",
+        );
+        let SelfUpdateUrlSource::Identity(gh) =
+            self_update_url_source(&repo_dir, &repo_dir, "owner/quorum", ok).unwrap()
+        else {
+            panic!("default configuration must resolve through the identity");
+        };
+        let url = resolve_self_update_url(SelfUpdateUrlSource::Identity(recorder.install(gh)))
+            .await
+            .unwrap();
+        assert_eq!(url, "https://github.com/owner/quorum.git");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "--flag pr\n");
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].env("GH_TOKEN"), Some("cmd-lookup-secret"));
+        assert!(!calls[0]
+            .argv
+            .iter()
+            .any(|arg| arg.contains("cmd-lookup-secret")));
+
+        let failing = issuer(
+            "issuer-fail",
+            "echo cmd-failing-secret\necho issuer refused >&2\nexit 1",
+        );
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::new();
+        let SelfUpdateUrlSource::Identity(gh) =
+            self_update_url_source(&repo_dir, &repo_dir, "owner/quorum", failing).unwrap()
+        else {
+            panic!("default configuration must resolve through the identity");
+        };
+        let error = resolve_self_update_url(SelfUpdateUrlSource::Identity(recorder.install(gh)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("issuer refused"), "{error}");
+        assert!(!error.contains("cmd-failing-secret"), "{error}");
+        assert!(recorder.calls().is_empty(), "no gh child may be spawned");
+    }
+
+    const SELF_UPDATE_DECOY_ROOT: &str = "QUORUM_TEST_SELF_UPDATE_DECOY_ROOT";
+    const SELF_UPDATE_DECOY_GH: &str = "QUORUM_TEST_SELF_UPDATE_DECOY_GH";
+
+    /// E4 decoy: with hostile `remote.origin.url` decoys in both `repo_dir`
+    /// and the daemon's cwd, the default-configuration poll targets the URL
+    /// derived from the configured identity and no planted command fires.
+    #[cfg(unix)]
+    #[test]
+    fn self_update_poll_ignores_repo_dir_and_cwd_origin_decoys() {
+        use super::hostile_git::{git, plant_repo_dir, plant_workspace, Tripwire};
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        plant_workspace(&root.path().join("workspace"), &tripwire);
+        let cwd = root.path().join("daemon-cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        git(&cwd, &["init", "-q", "-b", "main"]);
+        plant_repo_dir(&cwd.join(".git"), &tripwire);
+        let (url, sha) = self_update_upstream(root.path());
+        std::fs::write(root.path().join("expected-sha"), &sha).unwrap();
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail(&format!(
+            "printf '%s\\n' '{{\"url\":\"{url}\"}}'"
+        ));
+
+        // Re-exec so the child's cwd is the planted checkout without moving
+        // this process's cwd under concurrently running tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "serve::tests::self_update_poll_decoy_child",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .current_dir(&cwd)
+            .env(SELF_UPDATE_DECOY_ROOT, root.path())
+            .env(SELF_UPDATE_DECOY_GH, recorder.script())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "decoy child failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].argv,
+            ["repo", "view", "owner/quorum", "--json", "url"]
+        );
+        tripwire.assert_empty();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "child process for self_update_poll_ignores_repo_dir_and_cwd_origin_decoys"]
+    async fn self_update_poll_decoy_child() {
+        let root = PathBuf::from(std::env::var_os(SELF_UPDATE_DECOY_ROOT).unwrap());
+        let gh_script = PathBuf::from(std::env::var_os(SELF_UPDATE_DECOY_GH).unwrap());
+        assert_eq!(
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            std::fs::canonicalize(root.join("daemon-cwd")).unwrap()
+        );
+        let repo_dir = root.join("workspace");
+        let source = self_update_url_source(
+            &repo_dir,
+            &repo_dir,
+            "owner/quorum",
+            self_update_credentials(),
+        )
+        .unwrap();
+        let SelfUpdateUrlSource::Identity(gh) = source else {
+            panic!("default configuration must resolve through the identity");
+        };
+        let url =
+            resolve_self_update_url(SelfUpdateUrlSource::Identity(gh.with_gh_script(gh_script)))
+                .await
+                .unwrap();
+        assert_eq!(url, super::hostile_git::file_url(&root.join("upstream")));
+        let expected = std::fs::read_to_string(root.join("expected-sha")).unwrap();
+        let remote_sha =
+            tokio::task::spawn_blocking(move || poll_origin_self_update_sha(&url, "main"))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(remote_sha, expected);
+        assert_eq!(
+            build_staleness_decision(&expected[..8], &remote_sha),
+            BuildStalenessDecision::Current
+        );
     }
 
     #[test]
@@ -60006,7 +61098,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         RestartPublicationFixture {
             _dir: dir,
             config,
-            wt_mgr: WorktreeManager::new(),
+            wt_mgr: WorktreeManager::new().with_push_url(format!("file://{}", remote.display())),
             task_id,
             mailbox_id,
             row,
@@ -61921,7 +63013,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         ));
         let published = publish_worker_completion(
             &config,
-            &WorktreeManager::new(),
+            &WorktreeManager::new().with_push_url(format!("file://{}", remote.display())),
             task_id,
             &repo,
             fresh_branch,
@@ -63081,7 +64173,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             crate::github_credentials::FakeCredentialSource::token("publication-secret"),
         );
         let (gh, seen) = token_recording_gh(dir.path(), "https://github.com/o/r/pull/9");
-        let args = vec!["pr".to_string(), "create".to_string()];
+        let args = ["pr", "create", "--repo", "o/r"].map(String::from).to_vec();
         let output =
             run_publication_gh_with_program(&args, dir.path(), &credentials, &gh, "gh pr create")
                 .await
@@ -63113,7 +64205,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     async fn publication_gh_credential_failure_spawns_no_gh() {
         let dir = tempfile::tempdir().unwrap();
         let (gh, marker) = marker_gh(dir.path());
-        let args = vec!["pr".to_string(), "list".to_string()];
+        let args = ["pr", "list", "--repo", "o/r"].map(String::from).to_vec();
         let error = run_publication_gh_with_program(
             &args,
             dir.path(),
@@ -63155,7 +64247,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let executor: Arc<dyn merge::MergeExecutor> = Arc::new(executor);
 
         let (gh, seen) = token_recording_gh(dir.path(), "https://github.com/o/r/pull/9");
-        let args = vec!["pr".to_string(), "create".to_string()];
+        let args = ["pr", "create", "--repo", "o/r"].map(String::from).to_vec();
         run_publication_gh_with_program(
             &args,
             dir.path(),
@@ -63171,9 +64263,231 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
         let shared = executor.github_credentials();
         assert_eq!(
-            shared.token().unwrap().expose_secret(),
+            shared.token(GithubOperation::Api).unwrap().expose_secret(),
             "merge-account-secret"
         );
+    }
+
+    // ── GhCommand children for publication / PR target / branch sync ────
+
+    /// A recording fake `gh` whose tail probes git (as `gh` would) for a
+    /// repository and its origin, saves stdin, then answers `pr view`,
+    /// `pr create`, and `pr list`. Returns the recorder and an executable
+    /// wrapper path for the `program` seams.
+    #[cfg(unix)]
+    pub(crate) fn probing_gh_recorder(
+        dir: &Path,
+    ) -> (crate::github_credentials::fake_gh::FakeGhRecorder, PathBuf) {
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail(
+            "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n\
+             git rev-parse --git-dir > \"$call/discover\" 2>&1\n\
+             git config --get remote.origin.url > \"$call/remote\" 2>&1\n\
+             cat > \"$call/stdin\"\n\
+             case \"$1 $2\" in\n\
+             \x20 'pr view') echo '{\"headRefName\":\"daemon/x\",\"headRefOid\":\"abc123\",\"isCrossRepository\":false,\"baseRefName\":\"main\",\"state\":\"OPEN\"}' ;;\n\
+             \x20 'pr create') echo 'https://github.com/o/r/pull/9' ;;\n\
+             \x20 'pr list') echo '[]' ;;\n\
+             esac\nexit 0",
+        );
+        let wrapper = write_fake_gh_script(
+            dir,
+            "recording-gh",
+            &format!(
+                "#!/bin/sh\nexec /bin/sh '{}' \"$@\"\n",
+                recorder.script().display()
+            ),
+        );
+        (recorder, wrapper)
+    }
+
+    /// A repo_dir checkout whose config carries a planted decoy
+    /// `remote.origin.url` (and hooks that trip if anything runs them).
+    #[cfg(unix)]
+    pub(crate) fn decoy_repo_dir(root: &Path) -> (PathBuf, super::hostile_git::Tripwire) {
+        use super::hostile_git::{git, plant_repo_dir, Tripwire};
+        let tripwire = Tripwire::new(root);
+        let repo_dir = root.join("repo");
+        git(root, &["init", "-q", repo_dir.to_str().unwrap()]);
+        plant_repo_dir(&repo_dir.join(".git"), &tripwire);
+        let probe = std::process::Command::new("git")
+            .args(["config", "--get", "remote.origin.url"])
+            .current_dir(&repo_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&probe.stdout).contains("ext::"),
+            "control: the decoy remote must be visible from repo_dir"
+        );
+        (repo_dir, tripwire)
+    }
+
+    /// One GhCommand child: cwd is the empty dir, GIT_DIR is the nonexistent
+    /// path, the repository is `repo` (argv and GH_REPO), and neither the
+    /// repo_dir decoy nor the daemon's own cwd checkout was discovered.
+    #[cfg(unix)]
+    pub(crate) fn assert_repo_gh_call(
+        call: &crate::github_credentials::fake_gh::GhCall,
+        repo: &str,
+    ) {
+        let empty = quorum_core::git::process_empty_dir().unwrap();
+        assert_eq!(call.cwd, std::fs::canonicalize(empty.path()).unwrap());
+        let git_dir = empty.git_dir();
+        assert!(!git_dir.exists(), "GIT_DIR must not exist");
+        assert_eq!(call.env("GIT_DIR"), Some(git_dir.to_str().unwrap()));
+        assert_eq!(call.env("GH_REPO"), Some(repo));
+        assert_eq!(
+            call.argv[2..4],
+            ["--repo".to_string(), repo.to_string()],
+            "{:?}",
+            call.argv
+        );
+        let discover = call.artifact("discover").unwrap();
+        assert!(
+            discover.contains("not a git repository"),
+            "git discovered a repository: {discover}"
+        );
+        let remote = call.artifact("remote").unwrap();
+        assert!(!remote.contains("ext::"), "decoy remote reached: {remote}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_and_pr_target_gh_run_in_empty_dir_for_the_configured_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (repo_dir, tripwire) = decoy_repo_dir(&root);
+        let (recorder, gh) = probing_gh_recorder(&root);
+        let credentials: Arc<dyn GithubCredentialSource> = Arc::new(
+            crate::github_credentials::FakeCredentialSource::token("publication-secret"),
+        );
+
+        // E1 `gh pr create`: --head/--base/--title/--body-file -, body on stdin.
+        let args = initial_pr_args("o/r", "develop", "daemon/worker-t7", 7, "work");
+        let output = run_repo_gh(
+            &args,
+            Some(initial_pr_body(7).into_bytes()),
+            &credentials,
+            &gh,
+            PUBLICATION_GH_TIMEOUT,
+            "gh pr create",
+        )
+        .await
+        .unwrap();
+        assert_eq!(parse_created_pr_number(&output.stdout), Some(9));
+        // E1 `gh pr list` through the publication helper.
+        let list = ["pr", "list", "--head", "daemon/worker-t7", "--repo", "o/r"]
+            .map(String::from)
+            .to_vec();
+        run_publication_gh_with_program(&list, &repo_dir, &credentials, &gh, "gh pr list")
+            .await
+            .unwrap();
+        // E2 `gh pr view`.
+        let target = resolve_pr_target_with_program(
+            9,
+            &repo_dir,
+            Some("o/r"),
+            &credentials,
+            PUBLICATION_GH_TIMEOUT,
+            &gh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.head_sha, "abc123");
+
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for call in &calls {
+            assert_repo_gh_call(call, "o/r");
+            assert_eq!(call.env("GH_TOKEN"), Some("publication-secret"));
+        }
+        assert_eq!(
+            calls[0].argv,
+            [
+                "pr",
+                "create",
+                "--repo",
+                "o/r",
+                "--head",
+                "daemon/worker-t7",
+                "--base",
+                "develop",
+                "--title",
+                "Task #7: work",
+                "--body-file",
+                "-",
+            ]
+        );
+        assert_eq!(
+            calls[0].artifact("stdin").as_deref(),
+            Some("Daemon-owned delivery for task #7.")
+        );
+        assert_eq!(calls[1].argv[..2], ["pr", "list"]);
+        assert_eq!(
+            calls[2].argv,
+            [
+                "pr",
+                "view",
+                "--repo",
+                "o/r",
+                "9",
+                "--json",
+                "headRefName,headRefOid,isCrossRepository,baseRefName,state",
+            ]
+        );
+        tripwire.assert_empty();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_and_pr_target_gh_without_a_repo_fail_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recorder, gh) = probing_gh_recorder(dir.path());
+        let credentials: Arc<dyn GithubCredentialSource> =
+            Arc::new(crate::github_credentials::FakeCredentialSource::token("t"));
+        let error = resolve_pr_target_with_program(
+            9,
+            dir.path(),
+            None,
+            &credentials,
+            PUBLICATION_GH_TIMEOUT,
+            &gh,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.starts_with("gh pr view: no GitHub repository"),
+            "{error}"
+        );
+        let args = initial_pr_args("", "main", "daemon/worker-t7", 7, "work");
+        let error =
+            run_publication_gh_with_program(&args, dir.path(), &credentials, &gh, "gh pr create")
+                .await
+                .unwrap_err();
+        assert!(
+            error.starts_with("gh pr create: no GitHub repository"),
+            "{error}"
+        );
+        assert!(recorder.calls().is_empty(), "no gh child may be spawned");
+    }
+
+    #[test]
+    fn split_gh_repo_arg_takes_exactly_one_repo_pair() {
+        let args = ["pr", "list", "--repo", "o/r", "--limit", "2"].map(String::from);
+        assert_eq!(
+            split_gh_repo_arg(&args).unwrap(),
+            (Some("o/r"), vec!["pr", "list", "--limit", "2"])
+        );
+        let none = ["pr", "list"].map(String::from);
+        assert_eq!(
+            split_gh_repo_arg(&none).unwrap(),
+            (None, vec!["pr", "list"])
+        );
+        let twice = ["pr", "list", "--repo", "a/b", "--repo", "c/d"].map(String::from);
+        assert!(split_gh_repo_arg(&twice).is_err());
+        let dangling = ["pr", "list", "--repo"].map(String::from);
+        assert!(split_gh_repo_arg(&dangling).is_err());
     }
 
     /// Regression guard: every daemon PR-authoring / PR-target / drift /
@@ -63209,6 +64523,50 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         run_drift_check_with_program(&db, "o/r", &source, &gh).unwrap();
         assert_eq!(std::fs::read_to_string(seen).unwrap(), "drift-secret");
         assert_eq!(source.calls(), 1);
+    }
+
+    /// E3: the drift listing runs from the empty directory with `--repo` and
+    /// `GH_REPO` for the configured repository and the nonexistent `GIT_DIR`,
+    /// not the daemon cwd (here the test's own checkout, plus a planted decoy
+    /// repository alongside).
+    #[cfg(unix)]
+    #[test]
+    fn drift_check_gh_is_hardened_and_ignores_decoy_remotes() {
+        use super::gh_port_support::{assert_hardened_call, decoy_repo, probing_recorder};
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tripwire = super::hostile_git::Tripwire::new(&root);
+        decoy_repo(&root, "repo", &tripwire);
+        let db = root.join("drift.db");
+        drop(quorum_core::db::open(&db).unwrap());
+        let recorder = probing_recorder("echo '[]'");
+        let program = recorder.script().to_path_buf();
+        let body = std::fs::read_to_string(&program).unwrap();
+        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let source = crate::github_credentials::FakeCredentialSource::token("drift-e3");
+        run_drift_check_with_program(&db, "configured/repo", &source, &program).unwrap();
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].argv,
+            [
+                "pr",
+                "list",
+                "--repo",
+                "configured/repo",
+                "--json",
+                "number,title,headRefName",
+                "--state",
+                "open",
+                "--limit",
+                "100"
+            ]
+        );
+        assert_hardened_call(&calls[0], "configured/repo", "drift-e3");
+        assert_eq!(source.calls(), 1);
+        tripwire.assert_empty();
     }
 
     #[cfg(unix)]
@@ -78680,7 +80038,7 @@ exec /bin/cat '{stdout}'
         std::fs::write(
             &git_wrapper,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = -c ] && [ \"$2\" = core.fsmonitor=false ]; then shift 2; fi\nif [ \"$1\" = rev-parse ]; then exec '{}' \"$@\"; fi\ncase \" $* \" in *\" read-tree \"*|*\" cat-file \"*) exec '{}' \"$@\";; esac\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
+                "#!/bin/sh\nwhile [ \"$1\" = -c ]; do shift 2; done\nif [ \"$1\" = rev-parse ]; then exec '{}' \"$@\"; fi\ncase \" $* \" in *\" read-tree \"*|*\" cat-file \"*) exec '{}' \"$@\";; esac\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
                 real_git,
                 real_git,
                 archive_pid.display()

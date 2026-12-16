@@ -5,7 +5,10 @@
 //! profiles from the sandboxed-workspace specification ("Hardened git
 //! invocation"): a cleared environment, `--git-dir` only, a daemon-owned empty
 //! working directory, a fixed `-c` list, and `--end-of-options` before data.
-//! They are additive; no daemon path uses them yet.
+//! [`EmptyDir`] and [`process_empty_dir`] provide the empty working directory
+//! and nonexistent `GIT_DIR` for repository-less git (EMPTY-DIR rows);
+//! `tasks::validate_target_branch` (E11) is the first caller ported to the
+//! local profile.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -15,19 +18,51 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::{QuorumError, Result};
 
-/// Construct a Git command with filesystem monitoring disabled.
+/// Command-line configuration every [`git_command`] carries, in order.
 ///
-/// A repository-local fsmonitor daemon can be hung or misconfigured. Disabling
-/// it for Quorum-owned Git probes keeps daemon and CLI operations bounded.
+/// - `core.fsmonitor=false`: a repository-local fsmonitor daemon can be hung or
+///   misconfigured, so Quorum-owned git stays bounded.
+/// - `core.hooksPath=/dev/null`: no repository, worktree, or operator hook
+///   runs. A literal empty value resolves hooks to `/<hook>` at the filesystem
+///   root; `/dev/null/<hook>` can never exist.
+/// - `protocol.allow=never` plus explicit allows for `file` and the transport
+///   schemes [`remote_url_scheme`] accepts (`https`, `ssh`). `ext` and `fd`
+///   stay refused.
+/// - Signing and signature-verification programs set to `false`, so no
+///   configured gpg/ssh/x509 program runs.
+pub const GIT_COMMAND_CONFIG: &[&str] = &[
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "protocol.allow=never",
+    "protocol.file.allow=always",
+    "protocol.https.allow=always",
+    "protocol.ssh.allow=always",
+    "gpg.program=false",
+    "gpg.ssh.program=false",
+    "gpg.x509.program=false",
+];
+
+/// Construct a Git command with the shared [`GIT_COMMAND_CONFIG`] overrides:
+/// filesystem monitoring and hooks disabled, the protocol allowlist, and
+/// signing programs set to `false`. Applies in every workspace mode.
 pub fn git_command(bin: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(bin);
-    command.args(["-c", "core.fsmonitor=false"]);
+    for setting in GIT_COMMAND_CONFIG {
+        command.arg("-c").arg(setting);
+    }
     command
+}
+
+/// Set `GIT_ATTR_SOURCE` on `command` to the empty tree of `format`, so git
+/// reads no `.gitattributes` from the working tree or index. For callers that
+/// do not check out files; a checkout needs the tree's own attributes.
+pub fn set_empty_attr_source(command: &mut Command, format: ObjectFormat) -> &mut Command {
+    command.env("GIT_ATTR_SOURCE", format.empty_tree())
 }
 
 /// Lowest git release the hardened constructor supports. `GIT_ATTR_SOURCE`
@@ -189,6 +224,23 @@ pub fn validate_ref_name(name: &str) -> Result<()> {
         if component.is_empty() || component.starts_with('.') || component.ends_with(".lock") {
             return Err(invalid());
         }
+    }
+    Ok(())
+}
+
+/// Validate one `git_fsck_ignore` entry: an fsck message ID such as
+/// `missingEmail` (ASCII letters and digits, at most 64 bytes). `skipList`
+/// names a file, not a message, and is refused. Git skips an unknown ID with
+/// a warning, so a typo never disables a check.
+pub fn validate_fsck_msg_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        || id.eq_ignore_ascii_case("skipList")
+    {
+        return Err(QuorumError::Usage(format!(
+            "git_fsck_ignore: invalid fsck message ID {id:?}"
+        )));
     }
     Ok(())
 }
@@ -468,13 +520,18 @@ impl HardenedGit {
         attr_source: &str,
         scheme: &str,
         config: Option<TransportConfig>,
+        extra_config: Vec<String>,
     ) -> GitCommand {
         let inherit = config == Some(TransportConfig::Inherit);
         let mut command = self.base_command(attr_source, scheme, inherit);
         let mut git_dir_arg = OsString::from("--git-dir=");
         git_dir_arg.push(git_dir);
         command.argv.push(git_dir_arg);
-        for setting in self.config_args(scheme, inherit) {
+        for setting in self
+            .config_args(scheme, inherit)
+            .into_iter()
+            .chain(extra_config)
+        {
             command.argv.push("-c".into());
             command.argv.push(setting.into());
         }
@@ -567,10 +624,142 @@ impl LocalGit {
             .arg("--remerge-diff")
     }
 
+    /// `git <sub>` against an import quarantine (technical spec, rule 9):
+    /// `GIT_OBJECT_DIRECTORY` is `quarantine`, which must lie inside this
+    /// repository's `objects/`, and `GIT_ALTERNATE_OBJECT_DIRECTORIES` is the
+    /// repository's `objects/`. New objects land only in the quarantine;
+    /// existing ones resolve through the alternate. Both paths must be
+    /// absolute and free of the `:` alternates separator and of quoting.
+    pub fn quarantine_command(&self, sub: &'static str, quarantine: &Path) -> Result<GitCommand> {
+        let objects = self.git_dir.join("objects");
+        for path in [&objects, &quarantine.to_path_buf()] {
+            let bytes = path.as_os_str().as_bytes();
+            if !path.is_absolute() || bytes.contains(&b':') || bytes.contains(&b'"') {
+                return Err(QuorumError::Io(format!(
+                    "quarantine path {} must be absolute and contain no ':' or '\"'",
+                    path.display()
+                )));
+            }
+        }
+        if quarantine
+            .parent()
+            .is_none_or(|parent| !parent.starts_with(&objects))
+            || quarantine
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(QuorumError::Io(format!(
+                "quarantine {} is not inside {}",
+                quarantine.display(),
+                objects.display()
+            )));
+        }
+        let mut command = self.command(sub);
+        command
+            .env
+            .push(("GIT_OBJECT_DIRECTORY".into(), quarantine.into()));
+        command
+            .env
+            .push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".into(), objects.into()));
+        Ok(command)
+    }
+
     fn with_attr_source(&self, sub: &'static str, attr_source: &str) -> GitCommand {
         self.ctx
-            .repo_command(&self.git_dir, sub, attr_source, "file", None)
+            .repo_command(&self.git_dir, sub, attr_source, "file", None, Vec::new())
     }
+}
+
+/// Default `RLIMIT_AS` of an import git process (technical spec, rule 16).
+pub const IMPORT_ADDRESS_SPACE_LIMIT: u64 = 2 << 30;
+/// Default `RLIMIT_CPU` of an import git process, in seconds.
+pub const IMPORT_CPU_LIMIT_SECS: u64 = 120;
+
+/// Resource bounds of one import git process (technical spec, rule 16). The
+/// rlimits apply on Linux only; elsewhere the pre-scan and the timeout bound
+/// the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportLimits {
+    /// `RLIMIT_AS`, bytes.
+    pub address_space: u64,
+    /// `RLIMIT_CPU`, seconds.
+    pub cpu_secs: u64,
+    /// `RLIMIT_FSIZE`, bytes.
+    pub file_size: u64,
+    /// Wall-clock bound; the process group is killed and reaped past it.
+    pub timeout: Duration,
+}
+
+impl ImportLimits {
+    /// The spec defaults: 2 GiB, 120 s, and `2 × max_bundle_bytes`.
+    pub fn new(max_bundle_bytes: u64, timeout: Duration) -> Self {
+        ImportLimits {
+            address_space: IMPORT_ADDRESS_SPACE_LIMIT,
+            cpu_secs: IMPORT_CPU_LIMIT_SECS,
+            file_size: max_bundle_bytes.saturating_mul(2),
+            timeout,
+        }
+    }
+}
+
+/// How one [`GitCommand::run_import`] process ended.
+#[derive(Debug)]
+pub struct ImportRun {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Set when Quorum killed the process group: the timeout or an output
+    /// bound was exceeded.
+    pub killed: Option<String>,
+}
+
+/// Lower each import rlimit in the child, never above its current hard limit.
+/// Runs between `fork` and `exec`: only async-signal-safe calls.
+#[cfg(target_os = "linux")]
+fn apply_import_rlimits(limits: &ImportLimits) -> std::io::Result<()> {
+    for (resource, value) in [
+        (libc::RLIMIT_AS, limits.address_space),
+        (libc::RLIMIT_CPU, limits.cpu_secs),
+        (libc::RLIMIT_FSIZE, limits.file_size),
+    ] {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit only read and write the local struct.
+        if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let value = (value as libc::rlim_t).min(current.rlim_max);
+        let lowered = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        if unsafe { libc::setrlimit(resource, &lowered) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Whether child `pid` has exited, leaving it unreaped (`WNOWAIT`) so its
+/// process group id cannot be reused before the group is swept.
+fn exited_unreaped(pid: libc::pid_t) -> std::io::Result<bool> {
+    // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid filled (or left zeroed) the struct; si_pid reads it.
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 /// Transport profile: fetch, push, and `ls-remote` against `remote_url`. Allows
@@ -596,12 +785,30 @@ impl TransportGit {
 
     /// `git <sub>` under the transport profile.
     pub fn command(&self, sub: &'static str) -> GitCommand {
+        self.with_config(sub, Vec::new())
+    }
+
+    /// `git fetch` under the transport profile, with `-c
+    /// fetch.fsck.<id>=ignore` appended to the command-line configuration
+    /// for each `git_fsck_ignore` message ID. Each ID is validated first
+    /// ([`validate_fsck_msg_id`]); the fixed list keeps fetch-time fsck on.
+    pub fn fetch(&self, fsck_ignore: &[String]) -> Result<GitCommand> {
+        let mut extra = Vec::with_capacity(fsck_ignore.len());
+        for id in fsck_ignore {
+            validate_fsck_msg_id(id)?;
+            extra.push(format!("fetch.fsck.{id}=ignore"));
+        }
+        Ok(self.with_config("fetch", extra))
+    }
+
+    fn with_config(&self, sub: &'static str, extra_config: Vec<String>) -> GitCommand {
         self.ctx.repo_command(
             &self.git_dir,
             sub,
             self.format.empty_tree(),
             self.scheme,
             Some(self.config),
+            extra_config,
         )
     }
 
@@ -780,15 +987,7 @@ impl GitCommand {
         limit: usize,
         timeout: Duration,
     ) -> Result<Output> {
-        let label = self
-            .argv
-            .iter()
-            .find(|arg| {
-                let arg = arg.as_bytes();
-                !arg.starts_with(b"-") && !arg.contains(&b'=')
-            })
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "git".into());
+        let label = self.label();
         let mut command = self.into_command();
         command
             .stdin(if stdin.is_some() {
@@ -849,6 +1048,100 @@ impl GitCommand {
             stderr,
         })
     }
+
+    /// Run one import process (technical spec, rule 16) with stdin from
+    /// `stdin`, each output pipe bounded to `output_limit` bytes. The process
+    /// runs in its own process group; on Linux, `pre_exec` lowers
+    /// `RLIMIT_AS`, `RLIMIT_CPU`, and `RLIMIT_FSIZE` to `limits`. Past the
+    /// timeout or an output bound the whole group is killed
+    /// ([`ImportRun::killed`]). After the leader exits, any remaining group
+    /// member is killed before the leader is reaped.
+    ///
+    /// An `Err` is an infrastructure failure: the process could not be
+    /// spawned (including a failed `pre_exec`) or waited for.
+    pub fn run_import(
+        self,
+        stdin: std::fs::File,
+        limits: &ImportLimits,
+        output_limit: usize,
+    ) -> Result<ImportRun> {
+        use std::os::unix::process::CommandExt;
+        let label = self.label();
+        let mut command = self.into_command();
+        command
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let limits = *limits;
+            // SAFETY: the hook only calls getrlimit/setrlimit, which are
+            // async-signal-safe, and allocates nothing.
+            unsafe {
+                command.pre_exec(move || apply_import_rlimits(&limits));
+            }
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| QuorumError::Io(format!("spawn git {label}: {error}")))?;
+        let pgid = child.id() as libc::pid_t;
+        let kill_group = || {
+            // SAFETY: the leader is unreaped, so `pgid` still names its group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        };
+        let overflow = Arc::new(AtomicBool::new(false));
+        let stdout = spawn_bounded_reader(child.stdout.take(), output_limit, overflow.clone());
+        let stderr = spawn_bounded_reader(child.stderr.take(), output_limit, overflow.clone());
+        let deadline = Instant::now() + limits.timeout;
+        let killed = loop {
+            match exited_unreaped(pgid) {
+                Ok(true) => break None,
+                Ok(false) => {}
+                Err(error) => {
+                    kill_group();
+                    let _ = child.wait();
+                    return Err(QuorumError::Io(format!("wait git {label}: {error}")));
+                }
+            }
+            if overflow.load(Ordering::SeqCst) {
+                break Some(format!("output exceeded {output_limit}-byte limit"));
+            }
+            if Instant::now() >= deadline {
+                break Some(format!("timed out after {}s", limits.timeout.as_secs_f64()));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        kill_group();
+        let status = child
+            .wait()
+            .map_err(|error| QuorumError::Io(format!("wait git {label}: {error}")))?;
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        let killed = killed.or_else(|| {
+            overflow
+                .load(Ordering::SeqCst)
+                .then(|| format!("output exceeded {output_limit}-byte limit"))
+        });
+        Ok(ImportRun {
+            status,
+            stdout,
+            stderr,
+            killed: killed.map(|reason| format!("git {label}: {reason}")),
+        })
+    }
+
+    /// The subcommand name for error messages.
+    fn label(&self) -> String {
+        self.argv
+            .iter()
+            .find(|arg| {
+                let arg = arg.as_bytes();
+                !arg.starts_with(b"-") && !arg.contains(&b'=')
+            })
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "git".into())
+    }
 }
 
 fn spawn_bounded_reader(
@@ -873,26 +1166,51 @@ fn spawn_bounded_reader(
 /// Create `path` as an empty directory with mode 0500, or verify an existing
 /// one is a real, empty directory and reset its mode to 0500.
 fn prepare_empty_dir(path: &Path) -> Result<()> {
+    ensure_empty_dir(path, 0o500, true)
+}
+
+/// Create `path` with `mode`, or verify an existing entry. A symlink, a
+/// non-directory, or a non-empty directory is refused. `force` resets the mode
+/// to `mode` every time; otherwise only a mode that grants group/other access
+/// or lacks owner read/search is reset. A concurrent creator is tolerated: the
+/// entry is inspected (never followed) after the create attempt either way.
+fn ensure_empty_dir(path: &Path, mode: u32, force: bool) -> Result<()> {
     let io = |what: &str, error: std::io::Error| {
         QuorumError::Io(format!("{what} {}: {error}", path.display()))
     };
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => std::fs::DirBuilder::new()
-            .mode(0o500)
-            .create(path)
-            .map_err(|error| io("create", error))?,
-        Err(error) => return Err(io("inspect", error)),
-        Ok(meta) if !meta.file_type().is_dir() => {
-            return Err(QuorumError::Io(format!(
-                "{} must be a directory, not a file or symlink",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
+    let mut created = false;
+    match std::fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => created = true,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io("create", error)),
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500))
-        .map_err(|error| io("chmod", error))?;
-    let mut entries = std::fs::read_dir(path).map_err(|error| io("read", error))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|error| io("inspect", error))?;
+    if !meta.file_type().is_dir() {
+        return Err(QuorumError::Io(format!(
+            "{} must be a directory, not a file or symlink",
+            path.display()
+        )));
+    }
+    let current = meta.permissions().mode() & 0o7777;
+    if created || force || current & 0o077 != 0 || current & 0o500 != 0o500 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|error| io("chmod", error))?;
+    }
+    verify_empty_dir(path)
+}
+
+/// Refuse anything at `path` but a real, empty directory.
+fn verify_empty_dir(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| QuorumError::Io(format!("inspect {}: {error}", path.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(QuorumError::Io(format!(
+            "{} must be a directory, not a file or symlink",
+            path.display()
+        )));
+    }
+    let mut entries = std::fs::read_dir(path)
+        .map_err(|error| QuorumError::Io(format!("read {}: {error}", path.display())))?;
     if entries.next().is_some() {
         return Err(QuorumError::Io(format!(
             "{} must be empty; refusing a planted entry",
@@ -900,6 +1218,149 @@ fn prepare_empty_dir(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A daemon- or process-owned empty directory, `<state dir>/empty`: the
+/// working directory of repository-less git (EMPTY-DIR rows). Only
+/// [`EmptyDir::ensure`] constructs one, so every value names a directory that
+/// was verified empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmptyDir {
+    state_dir: PathBuf,
+    path: PathBuf,
+}
+
+impl EmptyDir {
+    /// Create `<state_dir>/empty` with mode 0700, or validate an existing one.
+    /// Refuses a relative `state_dir`, and a symlink, non-directory, or
+    /// non-empty directory at `<state_dir>/empty`: a planted entry is never
+    /// reused. An existing private mode (such as the 0500
+    /// [`HardenedGit::startup`] sets on the same path) is kept.
+    pub fn ensure(state_dir: impl Into<PathBuf>) -> Result<Self> {
+        let state_dir = state_dir.into();
+        if !state_dir.is_absolute() {
+            return Err(QuorumError::Io(format!(
+                "empty-directory state dir {} must be absolute",
+                state_dir.display()
+            )));
+        }
+        let path = state_dir.join("empty");
+        ensure_empty_dir(&path, 0o700, false)?;
+        Ok(EmptyDir { state_dir, path })
+    }
+
+    /// The working directory for repository-less git.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The `GIT_DIR` target, `<empty>/.none`. It never exists: the directory
+    /// is verified empty.
+    pub fn git_dir(&self) -> PathBuf {
+        self.path.join(".none")
+    }
+
+    /// The state directory, which is also the `GIT_CEILING_DIRECTORIES` value.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// The `GIT_CEILING_DIRECTORIES` value: `<state dir>`.
+    pub fn ceiling_directories(&self) -> &OsStr {
+        self.state_dir.as_os_str()
+    }
+
+    /// Re-check that the directory is still a real, empty directory, so a
+    /// later-planted entry (including `.none`) is refused rather than used.
+    pub fn verify(&self) -> Result<()> {
+        verify_empty_dir(&self.path)
+    }
+}
+
+static PROCESS_EMPTY_DIR: OnceLock<EmptyDir> = OnceLock::new();
+static FALLBACK_EMPTY_DIR: OnceLock<EmptyDir> = OnceLock::new();
+
+/// Register this process's empty directory (the daemon registers
+/// `<state dir>/empty` at serve startup). Set-once: registering the same
+/// directory again is a no-op, a different one is an error.
+pub fn register_process_empty_dir(dir: EmptyDir) -> Result<()> {
+    let registered = PROCESS_EMPTY_DIR.get_or_init(|| dir.clone());
+    if *registered != dir {
+        return Err(QuorumError::Io(format!(
+            "process empty directory is already registered as {}; refusing {}",
+            registered.path.display(),
+            dir.path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// This process's empty directory, re-verified empty on every call.
+///
+/// Returns the registered directory; when nothing is registered (CLI
+/// processes, unit tests, and the daemon before registration), a lazily
+/// created private directory `<temp dir>/quorum-<uid>-empty-state/empty`,
+/// owned by this user with no group or other access. The fallback never
+/// occupies the registration slot.
+pub fn process_empty_dir() -> Result<&'static EmptyDir> {
+    let dir = match PROCESS_EMPTY_DIR.get() {
+        Some(dir) => dir,
+        None => match FALLBACK_EMPTY_DIR.get() {
+            Some(dir) => dir,
+            None => {
+                let dir = fallback_empty_dir()?;
+                FALLBACK_EMPTY_DIR.get_or_init(|| dir)
+            }
+        },
+    };
+    dir.verify()?;
+    Ok(dir)
+}
+
+/// The per-user fallback state directory under the temporary directory. The
+/// current uid comes from a probe file this process creates, and an existing
+/// state directory must be a real directory owned by that uid with no group or
+/// other access, so another user cannot pre-plant it.
+fn fallback_empty_dir() -> Result<EmptyDir> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let tmp = std::env::temp_dir();
+    if !tmp.is_absolute() {
+        return Err(QuorumError::Io(format!(
+            "temporary directory {} must be absolute",
+            tmp.display()
+        )));
+    }
+    let probe = tmp.join(format!(".quorum-uid-probe-{}", uuid::Uuid::new_v4()));
+    let uid = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .and_then(|file| file.metadata())
+        .map(|meta| meta.uid());
+    let _ = std::fs::remove_file(&probe);
+    let uid =
+        uid.map_err(|error| QuorumError::Io(format!("probe {}: {error}", probe.display())))?;
+    let state_dir = tmp.join(format!("quorum-{uid}-empty-state"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&state_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "create {}: {error}",
+                state_dir.display()
+            )))
+        }
+    }
+    let meta = std::fs::symlink_metadata(&state_dir)
+        .map_err(|error| QuorumError::Io(format!("inspect {}: {error}", state_dir.display())))?;
+    if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(QuorumError::Io(format!(
+            "{} must be a private directory owned by uid {uid}",
+            state_dir.display()
+        )));
+    }
+    EmptyDir::ensure(state_dir)
 }
 
 /// `mktree` entries of one directory: name to (`<mode> <type>`, object name).
@@ -1302,12 +1763,264 @@ mod tests {
     }
 
     #[test]
-    fn disables_fsmonitor_before_git_subcommands() {
+    fn git_command_disables_hooks_signing_and_unlisted_protocols() {
         let command = git_command("git");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            ["-c", "core.fsmonitor=false"]
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "protocol.ssh.allow=always",
+                "-c",
+                "gpg.program=false",
+                "-c",
+                "gpg.ssh.program=false",
+                "-c",
+                "gpg.x509.program=false",
+            ]
         );
+        // Every scheme `remote_url_scheme` accepts is allowed; nothing else is.
+        for url in [
+            "https://example.invalid/r.git",
+            "ssh://git@example.invalid/r.git",
+            "git@example.invalid:r.git",
+            "file:///srv/r.git",
+        ] {
+            let scheme = remote_url_scheme(url).unwrap();
+            let allow = format!("protocol.{scheme}.allow=always");
+            assert!(GIT_COMMAND_CONFIG.contains(&allow.as_str()), "{allow}");
+        }
+        assert!(!GIT_COMMAND_CONFIG
+            .iter()
+            .any(|setting| setting.starts_with("protocol.ext.")
+                || setting.starts_with("protocol.fd.")));
+    }
+
+    /// Real git: a planted hook, an `ext::` remote, and a configured signing
+    /// program are all refused through `git_command`.
+    #[cfg(unix)]
+    #[test]
+    fn git_command_runs_no_hook_signer_or_ext_transport() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let tripwire = tmp.path().join("tripwire");
+        let run = |args: &[&str]| {
+            let mut command = git_command("git");
+            command
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+            command.output().unwrap()
+        };
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let script = tmp.path().join("plant");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n",
+                tripwire.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hooks = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::copy(&script, hooks.join("pre-commit")).unwrap();
+        std::fs::copy(&script, hooks.join("commit-msg")).unwrap();
+        let script = script.to_str().unwrap();
+        for key in ["gpg.program", "gpg.ssh.program", "gpg.x509.program"] {
+            assert!(run(&["config", key, script]).status.success());
+        }
+
+        let commit = run(&["commit", "-q", "--allow-empty", "-m", "unsigned"]);
+        assert!(commit.status.success(), "{commit:?}");
+        let signed = run(&["commit", "-q", "--allow-empty", "-S", "-m", "signed"]);
+        assert!(!signed.status.success(), "signing must fail: {signed:?}");
+        let verify = run(&["verify-commit", "HEAD"]);
+        assert!(!verify.status.success());
+        let ext = run(&["ls-remote", &format!("ext::sh -c {script}")]);
+        assert!(!ext.status.success());
+        assert!(
+            String::from_utf8_lossy(&ext.stderr).contains("transport 'ext' not allowed"),
+            "{ext:?}"
+        );
+        assert!(
+            !tripwire.exists(),
+            "{:?}",
+            std::fs::read_to_string(&tripwire)
+        );
+    }
+
+    #[test]
+    fn empty_attr_source_matches_object_format() {
+        for (format, tree) in [
+            (ObjectFormat::Sha1, EMPTY_TREE_SHA1),
+            (ObjectFormat::Sha256, EMPTY_TREE_SHA256),
+        ] {
+            let mut command = git_command("git");
+            set_empty_attr_source(&mut command, format);
+            let env: Vec<_> = command.get_envs().collect();
+            assert_eq!(
+                env,
+                [(OsStr::new("GIT_ATTR_SOURCE"), Some(OsStr::new(tree)))]
+            );
+            // Argument list is untouched.
+            assert_eq!(command.get_args().count(), 2 * GIT_COMMAND_CONFIG.len());
+        }
+    }
+
+    /// Real git: with the empty attribute source, a checked-out
+    /// `.gitattributes` is not read, in SHA-1 and SHA-256 repositories.
+    #[test]
+    fn empty_attr_source_hides_worktree_attributes() {
+        for (format, flag) in [
+            (ObjectFormat::Sha1, "--object-format=sha1"),
+            (ObjectFormat::Sha256, "--object-format=sha256"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path();
+            assert!(Command::new("git")
+                .args(["init", "-q", flag])
+                .arg(repo)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(repo.join(".gitattributes"), "* export-subst\n").unwrap();
+            let check = |isolated: bool| {
+                let mut command = git_command("git");
+                command
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["check-attr", "export-subst", "--", "file.txt"])
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null");
+                if isolated {
+                    set_empty_attr_source(&mut command, format);
+                }
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{format:?}: {output:?}");
+                String::from_utf8(output.stdout).unwrap()
+            };
+            assert_eq!(check(false), "file.txt: export-subst: set\n");
+            assert_eq!(check(true), "file.txt: export-subst: unspecified\n");
+        }
+    }
+
+    /// Unit-test modules intentionally construct their own fixture Git
+    /// commands. Each top-level `#[cfg(test)] mod … {` block, through its
+    /// rustfmt column-0 closing brace, is blanked; line numbers are kept.
+    fn production_part(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut lines = source.lines().peekable();
+        let mut in_test_module = false;
+        while let Some(line) = lines.next() {
+            if !in_test_module
+                && line == "#[cfg(test)]"
+                && lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with("mod ") && next.ends_with(" {"))
+            {
+                in_test_module = true;
+            }
+            if !in_test_module {
+                out.push_str(line);
+            } else if line == "}" {
+                in_test_module = false;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Modules that may give a process `-C` or `current_dir`. Every entry is
+    /// an exact workspace-relative file, except the private-repository
+    /// module, which is one directory. Nothing here is a pattern: a new module
+    /// must be added by name.
+    const WORKING_DIRECTORY_ALLOWLIST: &[&str] = &[
+        // The private-repository module (clone mode).
+        "quorum-core/src/private_repo/",
+        // The local launcher's export step (plan slice 11; not yet written).
+        "quorum/src/serve/export.rs",
+        // Existing linked-worktree git/gh call sites, audited on this base.
+        "quorum/src/serve/agent_endpoint.rs",
+        "quorum/src/serve/merge.rs",
+        "quorum/src/serve/mod.rs",
+        "quorum/src/serve/repository_service.rs",
+        "quorum/src/serve/worktree.rs",
+        // Provider adapters (the local launcher). They start the provider
+        // CLI, not git or gh, with `current_dir(workspace)`; codex's own
+        // `-C` names the workspace. The spec's launcher seam keeps both.
+        "quorum/src/serve/agent.rs",
+        "quorum/src/serve/codex_agent.rs",
+        "quorum/src/serve/external_agent.rs",
+        "quorum/src/serve/grok_agent.rs",
+    ];
+
+    /// Exact sites outside the allowlist whose working directory is the fixed
+    /// empty directory, never a repository. Each must occur exactly once.
+    const EMPTY_DIRECTORY_SITES: &[(&str, &str)] = &[
+        ("quorum-core/src/git.rs", ".current_dir(self.cwd)"),
+        (
+            "quorum/src/github_credentials.rs",
+            ".current_dir(empty.path())",
+        ),
+        (
+            "quorum/src/github_credentials_command.rs",
+            ".current_dir(empty.path())",
+        ),
+    ];
+
+    /// Reports every `-C` argument or `current_dir` call in the production
+    /// part of `source`, a file at workspace-relative `path`, unless the file
+    /// is allowlisted. Any production `-C` or `current_dir` call is reported,
+    /// not only one textually tied to git or gh, so a git process built from
+    /// a variable program cannot evade the scan.
+    fn working_directory_violations(path: &str, source: &str) -> Vec<String> {
+        if WORKING_DIRECTORY_ALLOWLIST.iter().any(|allowed| {
+            path == *allowed || (allowed.ends_with('/') && path.starts_with(allowed))
+        }) {
+            return Vec::new();
+        }
+        let mut production = production_part(source);
+        for (site_path, site) in EMPTY_DIRECTORY_SITES {
+            if *site_path == path {
+                assert_eq!(
+                    production.matches(site).count(),
+                    1,
+                    "empty-directory site {site} in {path} must occur exactly once"
+                );
+                production = production.replacen(site, "", 1);
+            }
+        }
+        let mut violations = Vec::new();
+        for (index, line) in production.lines().enumerate() {
+            for needle in ["\"-C\"", ".current_dir(", "Command::current_dir("] {
+                if line.contains(needle) {
+                    violations.push(format!("{path}:{}: {needle}", index + 1));
+                }
+            }
+        }
+        violations
     }
 
     #[test]
@@ -1317,11 +2030,10 @@ mod tests {
         production_sources(&workspace.join("quorum-core/src"), &mut sources);
         production_sources(&workspace.join("quorum/src"), &mut sources);
 
+        let mut violations = Vec::new();
         for source_path in sources {
             let source = std::fs::read_to_string(&source_path).unwrap();
-            // Unit-test modules intentionally construct their own fixture Git
-            // commands. Production source precedes the module in this project.
-            let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let production = production_part(&source);
             for bypass in [
                 "Command::new(\"git\")",
                 "Command::new(git_bin)",
@@ -1333,7 +2045,143 @@ mod tests {
                     source_path.display()
                 );
             }
+            let relative = source_path.strip_prefix(workspace).unwrap();
+            violations.extend(working_directory_violations(
+                relative.to_str().unwrap(),
+                &source,
+            ));
         }
+        assert!(
+            violations.is_empty(),
+            "production -C/current_dir outside the allowlist:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn working_directory_scan_rejects_planted_sites_outside_the_allowlist() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        // A fixture copy of a real module outside the linked-worktree list.
+        let path = "quorum/src/serve/cleanup.rs";
+        assert!(!WORKING_DIRECTORY_ALLOWLIST.contains(&path));
+        let source = std::fs::read_to_string(workspace.join(path)).unwrap();
+        assert_eq!(
+            working_directory_violations(path, &source),
+            Vec::<String>::new()
+        );
+
+        let plant = |planted: &str| {
+            let (production, tests) = source.split_once("#[cfg(test)]\nmod tests {").unwrap();
+            format!(
+                "{production}\nfn planted() {{\n{planted}\n}}\n#[cfg(test)]\nmod tests {{{tests}"
+            )
+        };
+        for (planted, needle) in [
+            (
+                "    let _ = git_command(\"git\").arg(\"-C\").arg(dir).output();",
+                "\"-C\"",
+            ),
+            (
+                "    let _ = git_command(\"git\").current_dir(dir).output();",
+                ".current_dir(",
+            ),
+            (
+                "    let _ = Command::new(\"gh\").args([\"-C\", dir]).output();",
+                "\"-C\"",
+            ),
+        ] {
+            let violations = working_directory_violations(path, &plant(planted));
+            assert_eq!(violations.len(), 1, "{planted}: {violations:?}");
+            assert!(violations[0].starts_with(&format!("{path}:")));
+            assert!(violations[0].ends_with(needle), "{violations:?}");
+        }
+
+        // The same plant in an allowlisted linked-worktree module passes, and
+        // the allowlist does not admit a sibling by pattern.
+        let planted = plant("    let _ = git_command(\"git\").current_dir(dir).output();");
+        assert!(working_directory_violations("quorum/src/serve/worktree.rs", &planted).is_empty());
+        assert!(
+            working_directory_violations("quorum-core/src/private_repo/fetch.rs", &planted)
+                .is_empty()
+        );
+        assert!(
+            !working_directory_violations("quorum/src/serve/worktree2.rs", &planted).is_empty()
+        );
+        assert!(
+            !working_directory_violations("quorum/src/serve/worktree/new.rs", &planted).is_empty()
+        );
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    #[test]
+    fn empty_dir_is_created_private_and_empty_with_a_nonexistent_git_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let empty = EmptyDir::ensure(state.path()).unwrap();
+        assert_eq!(empty.path(), state.path().join("empty"));
+        assert_eq!(mode(empty.path()), 0o700);
+        assert_eq!(empty.git_dir(), state.path().join("empty/.none"));
+        assert!(std::fs::symlink_metadata(empty.git_dir()).is_err());
+        assert_eq!(empty.ceiling_directories(), state.path().as_os_str());
+        assert_eq!(empty.state_dir(), state.path());
+        // Idempotent; HardenedGit's 0500 on the same path is kept, a mode that
+        // grants group/other access is reset to 0700.
+        assert_eq!(EmptyDir::ensure(state.path()).unwrap(), empty);
+        std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        EmptyDir::ensure(state.path()).unwrap();
+        assert_eq!(mode(empty.path()), 0o500);
+        std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        EmptyDir::ensure(state.path()).unwrap();
+        assert_eq!(mode(empty.path()), 0o700);
+    }
+
+    #[test]
+    fn empty_dir_refuses_symlink_file_nonempty_and_relative_paths() {
+        let symlinked = tempfile::tempdir().unwrap();
+        let target = symlinked.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, symlinked.path().join("empty")).unwrap();
+        EmptyDir::ensure(symlinked.path()).unwrap_err();
+        assert_eq!(mode(&target), 0o755, "symlink target must not be chmodded");
+
+        let file = tempfile::tempdir().unwrap();
+        std::fs::write(file.path().join("empty"), b"").unwrap();
+        EmptyDir::ensure(file.path()).unwrap_err();
+
+        // A repository planted at the empty-directory path is never reused.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("empty/.git")).unwrap();
+        EmptyDir::ensure(repo.path()).unwrap_err();
+
+        let none = tempfile::tempdir().unwrap();
+        let empty = EmptyDir::ensure(none.path()).unwrap();
+        std::fs::create_dir(empty.git_dir()).unwrap();
+        empty.verify().unwrap_err();
+        EmptyDir::ensure(none.path()).unwrap_err();
+
+        EmptyDir::ensure("relative/state").unwrap_err();
+    }
+
+    #[test]
+    fn process_empty_dir_registration_is_set_once() {
+        // The only test that registers: it registers the fallback directory
+        // itself, so other tests in this binary keep a valid empty directory.
+        let fallback = process_empty_dir().unwrap().clone();
+        fallback.verify().unwrap();
+        assert!(std::fs::symlink_metadata(fallback.git_dir()).is_err());
+        assert_eq!(mode(fallback.state_dir()) & 0o077, 0);
+        register_process_empty_dir(fallback.clone()).unwrap();
+        register_process_empty_dir(fallback.clone()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        register_process_empty_dir(EmptyDir::ensure(other.path()).unwrap()).unwrap_err();
+        assert_eq!(process_empty_dir().unwrap(), &fallback);
     }
 
     fn parent_env() -> Vec<(OsString, OsString)> {
@@ -1549,6 +2397,44 @@ mod tests {
         expected.push("push".into());
         assert_eq!(strings(command.argv()), expected);
         assert_eq!(env_strings(&command), hermetic_env("https"));
+    }
+
+    #[test]
+    fn transport_fetch_appends_fsck_ignores_after_the_fixed_list() {
+        let ignore = vec!["missingEmail".to_string(), "hasDotgit".to_string()];
+        let command = transport(TransportConfig::Hermetic).fetch(&ignore).unwrap();
+        let mut expected = expected_config("https", true);
+        expected.extend([
+            "-c".to_string(),
+            "fetch.fsck.missingEmail=ignore".into(),
+            "-c".into(),
+            "fetch.fsck.hasDotgit=ignore".into(),
+            "fetch".into(),
+        ]);
+        assert_eq!(strings(command.argv()), expected);
+        assert_eq!(env_strings(&command), hermetic_env("https"));
+
+        let mut plain = expected_config("https", true);
+        plain.push("fetch".into());
+        let command = transport(TransportConfig::Hermetic).fetch(&[]).unwrap();
+        assert_eq!(strings(command.argv()), plain);
+
+        for bad in [
+            "",
+            "skipList",
+            "SKIPLIST",
+            "a=b",
+            "a.b",
+            "a b",
+            "-c",
+            "missing\nEmail",
+            &"x".repeat(65),
+        ] {
+            let error = transport(TransportConfig::Inherit)
+                .fetch(&[bad.to_string()])
+                .unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{bad:?}: {error}");
+        }
     }
 
     #[test]
