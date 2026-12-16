@@ -38178,7 +38178,7 @@ mod tests {
         std::fs::write(outside_dir.join("inner.txt"), "inner\n").unwrap();
         std::fs::write(&outside_file, "outside\n").unwrap();
         std::fs::set_permissions(
-            &outside_dir.join("inner.txt"),
+            outside_dir.join("inner.txt"),
             PermissionsExt::from_mode(0o444),
         )
         .unwrap();
