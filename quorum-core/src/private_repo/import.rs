@@ -23,8 +23,24 @@
 //! copy: a rejected bundle never adds an object or a ref to the private
 //! repository. An infrastructure failure (a spawn failure, `ENOSPC`, a
 //! filesystem error) also removes the quarantine and moves no ref, but keeps
-//! the staged copy for a retry. Replay of a staged copy and crash recovery
-//! between promotion steps are not handled here.
+//! the staged copy for a retry.
+//!
+//! Import is idempotent. Every import of a staged copy runs every check
+//! again; the promotion is then keyed by the pack checksum `index-pack`
+//! printed, which names the files `pack-<checksum>.*` and fixes their bytes:
+//!
+//! - a pack already promoted (every quarantined file present under its name
+//!   in `objects/pack/`) is not promoted again;
+//! - a partial promotion (a `.pack`, and possibly its `.rev`, without its
+//!   `.idx`, as a crash between renames leaves) is redone in the same order,
+//!   each rename replacing a file of identical content, `.idx` still last;
+//! - a head ref that already names the tip is not updated again; otherwise
+//!   `update-ref` runs with the expected-old value read under this hold.
+//!
+//! So a replay after a crash at any step yields exactly one promoted pack
+//! and one ref move. Startup verification removes the leftover quarantine
+//! ([`PrivateRepo::remove_leftover_quarantines`]); an orphaned `.pack` is
+//! invisible to readers, which find packs through their `.idx`.
 
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Seek, SeekFrom};
@@ -137,6 +153,19 @@ impl ImportOutcome {
     }
 }
 
+/// A test-only crash injection point for [`PrivateRepo::import_bundle_with_fail_point`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailPoint {
+    /// Stop as a crash would after the `.pack` (and `.rev`) renames and
+    /// before the `.idx` rename: the quarantine and the staged copy stay,
+    /// no ref moves, and the outcome is [`ImportOutcome::Infrastructure`].
+    CrashBeforeIdx,
+}
+
+/// The detail of the outcome a fired [`FailPoint`] returns.
+const CRASHED: &str = "fail point: simulated crash before the .idx rename";
+
 /// `refs/quorum/tasks/<task_id>/head`.
 pub fn task_head_ref(task_id: i64) -> String {
     format!("refs/quorum/tasks/{task_id}/head")
@@ -170,9 +199,21 @@ impl PrivateRepo {
         staged_copy: &Path,
         expectation: &Expectation,
     ) -> Result<ImportOutcome> {
+        self.import_bundle_with_fail_point(staged_copy, expectation, None)
+    }
+
+    /// [`PrivateRepo::import_bundle`] with an optional injected crash, for
+    /// crash-consistency tests only.
+    #[doc(hidden)]
+    pub fn import_bundle_with_fail_point(
+        &self,
+        staged_copy: &Path,
+        expectation: &Expectation,
+        fail_point: Option<FailPoint>,
+    ) -> Result<ImportOutcome> {
         let head_ref = validate_expectation(expectation, self.object_format())?;
         let guard = self.guard();
-        let outcome = self.import_locked(&guard, staged_copy, expectation, &head_ref);
+        let outcome = self.import_locked(&guard, staged_copy, expectation, &head_ref, fail_point);
         let outcome = match outcome {
             ImportOutcome::Infrastructure { .. } => outcome,
             ImportOutcome::Imported { .. } | ImportOutcome::Rejected(_) => {
@@ -191,13 +232,15 @@ impl PrivateRepo {
     }
 
     /// Steps 1–7 but the staged-copy deletion, under a held manager mutex.
-    /// Every path out of a created quarantine removes it.
+    /// Every path out of a created quarantine removes it, except a fired
+    /// [`FailPoint`], which leaves it as a crash would.
     fn import_locked(
         &self,
         guard: &MutexGuard<'_, ()>,
         staged_copy: &Path,
         expectation: &Expectation,
         head_ref: &str,
+        fail_point: Option<FailPoint>,
     ) -> ImportOutcome {
         let format = self.object_format();
         let limits = &expectation.limits;
@@ -266,7 +309,13 @@ impl PrivateRepo {
             max_blob_bytes: limits.max_blob_bytes,
         };
         let outcome = match self.check_import_locked(guard, &quarantine, &inputs) {
-            Ok(Ok(())) => self.promote_locked(guard, &pack, head_ref, &header.tip, &old),
+            Ok(Ok(())) => {
+                match self.promote_locked(guard, &pack, head_ref, &header.tip, &old, fail_point) {
+                    Some(outcome) => outcome,
+                    // A crash: the quarantine (which has no `Drop`) stays.
+                    None => return infra(CRASHED),
+                }
+            }
             Ok(Err(rejection)) => ImportOutcome::Rejected(rejection),
             Err(error) => infra(error.to_string()),
         };
@@ -278,7 +327,9 @@ impl PrivateRepo {
         }
     }
 
-    /// Promotion and the expected-old ref update.
+    /// Promotion and the expected-old ref update, each skipped when a
+    /// replay finds it already done (see the module documentation). `None`
+    /// when `fail_point` fired.
     fn promote_locked(
         &self,
         guard: &MutexGuard<'_, ()>,
@@ -286,31 +337,67 @@ impl PrivateRepo {
         head_ref: &str,
         tip: &str,
         old: &str,
-    ) -> ImportOutcome {
+        fail_point: Option<FailPoint>,
+    ) -> Option<ImportOutcome> {
+        Some(match self.promote_pack(pack, fail_point)? {
+            Err(outcome) => outcome,
+            Ok(()) if old == tip => ImportOutcome::Imported {
+                tip: tip.to_string(),
+            },
+            Ok(()) => self.update_head_locked(guard, head_ref, tip, old),
+        })
+    }
+
+    /// Rename the quarantined pack files into `objects/pack/` unless the
+    /// pack is already promoted. `None` when `fail_point` fired; `Err` with
+    /// an infrastructure outcome.
+    fn promote_pack(
+        &self,
+        pack: &IndexedPack,
+        fail_point: Option<FailPoint>,
+    ) -> Option<std::result::Result<(), ImportOutcome>> {
         let dest = self.path().join("objects").join("pack");
         match std::fs::symlink_metadata(&dest) {
             Ok(meta) if meta.file_type().is_dir() => {}
             Ok(_) => {
-                return infra(format!(
+                return Some(Err(infra(format!(
                     "{} must be a directory, not a file or symlink",
                     dest.display()
-                ))
+                ))))
             }
-            Err(error) => return infra(format!("inspect {}: {error}", dest.display())),
+            Err(error) => return Some(Err(infra(format!("inspect {}: {error}", dest.display())))),
         }
         let moves = match promotion_moves(pack, &dest) {
             Ok(moves) => moves,
-            Err(error) => return infra(error.to_string()),
+            Err(error) => return Some(Err(infra(error.to_string()))),
         };
-        for (from, to) in moves {
+        if already_promoted(&moves) {
+            return Some(Ok(()));
+        }
+        let last = moves.len() - 1;
+        for (i, (from, to)) in moves.into_iter().enumerate() {
+            if i == last && fail_point == Some(FailPoint::CrashBeforeIdx) {
+                return None;
+            }
             if let Err(error) = std::fs::rename(&from, &to) {
-                return infra(format!(
+                return Some(Err(infra(format!(
                     "promote {} to {}: {error}",
                     from.display(),
                     to.display()
-                ));
+                ))));
             }
         }
+        Some(Ok(()))
+    }
+
+    /// `update-ref --no-deref <head_ref> <tip> <old>`.
+    fn update_head_locked(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        head_ref: &str,
+        tip: &str,
+        old: &str,
+    ) -> ImportOutcome {
         let command = self
             .git
             .command("update-ref")
@@ -325,6 +412,17 @@ impl PrivateRepo {
             Err(error) => infra(error.to_string()),
         }
     }
+}
+
+/// Whether every promotion target already exists as a regular file: the pack
+/// with this checksum was promoted by an earlier import. A `.pack` without
+/// its `.idx` is a partial promotion and is redone.
+fn already_promoted(moves: &[(PathBuf, PathBuf)]) -> bool {
+    moves.iter().all(|(_, to)| {
+        std::fs::symlink_metadata(to)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false)
+    })
 }
 
 /// The promotion renames, in order: the `.pack`, then the `.rev` if

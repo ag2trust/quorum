@@ -20,14 +20,15 @@ use hostile_git::*;
 use quorum_core::bundle::{parse_header, Rejection, RuleCode};
 use quorum_core::git::{HardenedGit, ObjectFormat, WorkspaceMode};
 use quorum_core::pack::{prescan, PrescanLimits};
+use quorum_core::private_repo::import::FailPoint;
 use quorum_core::private_repo::quarantine::QUARANTINE_ROOT;
 use quorum_core::private_repo::{
-    task_head_ref, Expectation, ImportLimits, ImportOutcome, PrivateRepo,
+    task_head_ref, Expectation, ImportLimits, ImportOutcome, PrivateRepo, VerifyPaths,
 };
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -38,6 +39,7 @@ const FORMATS: [ObjectFormat; 2] = [ObjectFormat::Sha1, ObjectFormat::Sha256];
 struct Fixture {
     root: TempDir,
     format: ObjectFormat,
+    hardened: HardenedGit,
     repo: PrivateRepo,
     scene: BundleScene,
     tripwire: Tripwire,
@@ -112,6 +114,7 @@ impl Fixture {
         let fx = Fixture {
             root,
             format,
+            hardened,
             repo,
             scene,
             tripwire,
@@ -268,6 +271,67 @@ impl Fixture {
         assert_eq!(self.head().as_deref(), Some(tip));
         assert!(self.quarantines().is_empty(), "{:?}", self.quarantines());
         assert!(!staged.exists(), "the staged copy must be deleted");
+    }
+
+    /// A daemon restart: a fresh handle on the private repository after
+    /// startup verification (which removes leftover quarantines).
+    fn restart(&self) -> PrivateRepo {
+        let paths = VerifyPaths {
+            repo_dir: self.path().join("checkout"),
+            worktree_base: self.path().join("worktrees"),
+            log_dir: self.path().join("log"),
+            staging_dir: self.path().join("worktrees/.staging"),
+        };
+        for dir in [&paths.repo_dir, &paths.staging_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let repo = PrivateRepo::open(&self.hardened, self.repo.path(), self.format);
+        repo.verify(&paths).unwrap();
+        repo
+    }
+
+    /// Each `objects/pack` entry's inode: a rename onto a name gives it a new
+    /// inode, so an unchanged map proves no file was promoted again.
+    fn pack_inodes(&self) -> Vec<(String, u64)> {
+        self.snapshot()
+            .packs
+            .into_iter()
+            .map(|name| {
+                let path = self.repo.path().join("objects/pack").join(&name);
+                let ino = std::fs::symlink_metadata(path).unwrap().ino();
+                (name, ino)
+            })
+            .collect()
+    }
+
+    /// Every `.idx` in `objects/pack` has its `.pack`, and `fsck` is clean.
+    fn assert_consistent(&self) {
+        let packs = self.snapshot().packs;
+        for idx in packs.iter().filter_map(|name| name.strip_suffix(".idx")) {
+            assert!(
+                packs.contains(&format!("{idx}.pack")),
+                "{idx}.idx without its pack: {packs:?}"
+            );
+        }
+        self.repo_git(&["fsck", "--strict", "--no-dangling"]);
+    }
+
+    /// A thin delivery on a seeded base, as the export command writes it:
+    /// `(base, tip, bundle)`.
+    fn thin_delivery(&self) -> (String, String, PathBuf) {
+        let text: String = (0..500)
+            .map(|i| format!("line {i} of the base\n"))
+            .collect();
+        let (base, _, _) = self.commit(
+            &[&self.scene.start],
+            &[("file.txt", text.as_bytes())],
+            "base",
+        );
+        self.seed(&base, &format!("refs/quorum/tasks/{TASK}/base"));
+        let changed = text + "one more line\n";
+        let (tip, _, _) = self.commit(&[&base], &[("file.txt", changed.as_bytes())], "tip");
+        let file = self.export("thin", &tip, &[&base]);
+        (base, tip, file)
     }
 
     fn start_tree(&self) -> String {
@@ -867,4 +931,147 @@ fn planted_operator_config_and_parent_env_do_not_fire_during_import() {
     let bundle = fx.scene.foreign_blob();
     fx.assert_rejected(&bundle.path, fx.first_run(), RuleCode::ForeignObject);
     fx.tripwire.assert_empty();
+}
+
+/// The `objects/pack` entries in `after` but not in `before`.
+fn new_packs(before: &Snapshot, after: &Snapshot) -> Vec<String> {
+    after
+        .packs
+        .iter()
+        .filter(|name| !before.packs.contains(name))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn replaying_a_staged_copy_promotes_once() {
+    for format in FORMATS {
+        let fx = Fixture::new(format);
+        let (base, tip, file) = fx.thin_delivery();
+        let expectation = fx.expect(&[&base], &[&base]);
+        let before = fx.snapshot();
+        fx.assert_imported(&file, expectation.clone(), &tip);
+        let imported = fx.snapshot();
+        let inodes = fx.pack_inodes();
+        let promoted = new_packs(&before, &imported);
+        assert_eq!(
+            promoted
+                .iter()
+                .filter(|name| name.ends_with(".pack"))
+                .count(),
+            1,
+            "{promoted:?}"
+        );
+
+        // The same staged copy again (a crash after update-ref and before
+        // the staged copy's deletion): no second promotion, no ref move.
+        fx.assert_imported(&file, expectation.clone(), &tip);
+        assert_eq!(fx.snapshot(), imported, "{format:?}");
+        assert_eq!(fx.pack_inodes(), inodes, "a second promotion");
+
+        // A crash after the .idx rename and before update-ref: the pack is
+        // already promoted, so a replay only moves the ref from the null id.
+        fx.repo_git(&["update-ref", "-d", &task_head_ref(TASK)]);
+        fx.assert_imported(&file, expectation, &tip);
+        assert_eq!(fx.snapshot(), imported, "{format:?}");
+        assert_eq!(fx.pack_inodes(), inodes, "a second promotion");
+        fx.assert_consistent();
+        fx.tripwire.assert_empty();
+    }
+}
+
+#[test]
+fn a_crash_between_the_pack_and_idx_renames_recovers_and_reimports_idempotently() {
+    for format in FORMATS {
+        let fx = Fixture::new(format);
+        let (base, tip, file) = fx.thin_delivery();
+        let expectation = fx.expect(&[&base], &[&base]);
+        let staged = fx.stage(&file, &expectation);
+        let before = fx.snapshot();
+
+        let outcome = fx
+            .repo
+            .import_bundle_with_fail_point(&staged, &expectation, Some(FailPoint::CrashBeforeIdx))
+            .unwrap();
+        assert!(
+            matches!(&outcome, ImportOutcome::Infrastructure { detail } if detail.contains("fail point")),
+            "{outcome:?}"
+        );
+        // The crash left the .pack (and .rev) promoted without the .idx, the
+        // quarantine, and the staged copy; no ref moved.
+        let crashed = fx.snapshot();
+        let partial = new_packs(&before, &crashed);
+        assert!(
+            partial.iter().any(|name| name.ends_with(".pack")),
+            "{partial:?}"
+        );
+        assert!(
+            !partial.iter().any(|name| name.ends_with(".idx")),
+            "{partial:?}"
+        );
+        assert_eq!(
+            crashed.objects, before.objects,
+            "an orphaned pack is invisible"
+        );
+        assert_eq!(crashed.task_refs, before.task_refs);
+        assert_eq!(fx.quarantines(), std::slice::from_ref(&expectation.run_id));
+        assert!(staged.exists());
+
+        // Restart: startup verification removes the quarantine and the
+        // repository is consistent.
+        let repo = fx.restart();
+        assert!(fx.quarantines().is_empty(), "{:?}", fx.quarantines());
+        fx.assert_consistent();
+        assert_eq!(fx.head(), None);
+
+        // The re-import completes the promotion: one pack for the run, with
+        // the .idx last.
+        let outcome = repo.import_bundle(&staged, &expectation).unwrap();
+        assert_eq!(outcome, ImportOutcome::Imported { tip: tip.clone() });
+        assert_eq!(fx.head().as_deref(), Some(tip.as_str()));
+        assert!(!staged.exists());
+        assert!(fx.quarantines().is_empty());
+        let imported = fx.snapshot();
+        let promoted = new_packs(&before, &imported);
+        let stem = partial
+            .iter()
+            .find_map(|name| name.strip_suffix(".pack"))
+            .unwrap();
+        let mut want: Vec<String> = partial.clone();
+        want.push(format!("{stem}.idx"));
+        want.sort();
+        assert_eq!(promoted, want, "{format:?}");
+        assert_eq!(
+            fx.repo_git(&["rev-parse", &format!("{}^{{commit}}", task_head_ref(TASK))]),
+            tip
+        );
+        fx.assert_consistent();
+
+        // A further replay is idempotent.
+        let inodes = fx.pack_inodes();
+        let staged = fx.stage(&file, &expectation);
+        let outcome = repo.import_bundle(&staged, &expectation).unwrap();
+        assert_eq!(outcome, ImportOutcome::Imported { tip: tip.clone() });
+        assert_eq!(fx.snapshot(), imported, "{format:?}");
+        assert_eq!(fx.pack_inodes(), inodes, "a second promotion");
+        assert!(!staged.exists());
+        fx.tripwire.assert_empty();
+    }
+}
+
+#[test]
+fn the_fail_point_is_inert_unless_set() {
+    let fx = Fixture::new(ObjectFormat::Sha1);
+    let (tip, bundle) = fx.feature("inert", &[&fx.scene.start]);
+    let expectation = fx.first_run();
+    let staged = fx.stage(&bundle, &expectation);
+    let outcome = fx
+        .repo
+        .import_bundle_with_fail_point(&staged, &expectation, None)
+        .unwrap();
+    assert_eq!(outcome, ImportOutcome::Imported { tip: tip.clone() });
+    assert_eq!(fx.head(), Some(tip));
+    assert!(fx.quarantines().is_empty());
+    assert!(!staged.exists());
+    fx.assert_consistent();
 }
