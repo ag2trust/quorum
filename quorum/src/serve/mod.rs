@@ -38160,6 +38160,140 @@ mod tests {
         drop(tmp);
     }
 
+    #[tokio::test]
+    async fn finished_sync_checkout_with_read_only_tree_and_outside_symlinks_is_reclaimed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sync_fixture_git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+        sync_fixture_git(&repo, &["init", "-b", "main"]);
+        sync_fixture_git(&repo, &["config", "user.email", "test@test.com"]);
+        sync_fixture_git(&repo, &["config", "user.name", "Test"]);
+        sync_fixture_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        sync_fixture_git(&repo, &["add", "shared.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "base"]);
+        sync_fixture_git(&repo, &["checkout", "-b", "release"]);
+        std::fs::write(repo.join("release.txt"), "release\n").unwrap();
+        sync_fixture_git(&repo, &["add", "release.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "release change"]);
+        sync_fixture_git(&repo, &["checkout", "main"]);
+        sync_fixture_git(&repo, &["push", "origin", "main", "release"]);
+
+        let db_path = tmp.path().join("quorum.db");
+        let mut config = pre_review_checks_config(db_path.clone(), repo.clone());
+        config.worktree_base = tmp.path().join("worktrees");
+        std::fs::create_dir_all(&config.worktree_base).unwrap();
+        let mgr = WorktreeManager::new();
+        let mut checks = branch_sync::BranchSyncChecks::default();
+        let id = {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            match quorum_core::branch_sync::request(&mut conn, "release", "main", "owner", 1)
+                .unwrap()
+            {
+                quorum_core::branch_sync::RequestOutcome::Requested(row) => row.id,
+                quorum_core::branch_sync::RequestOutcome::AlreadyActive(_) => unreachable!(),
+            }
+        };
+        for _ in 0..2 {
+            branch_sync::reconcile_one(&config, &mgr, &mut checks)
+                .await
+                .unwrap();
+        }
+        let checkout = branch_sync_worktree_path(&config, id);
+        let branch = format!("sync/{id}");
+        assert!(worktree_registered(&repo, &checkout));
+        {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE branch_syncs SET phase='done', active=0 WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        }
+
+        // Outside sentinels, reachable from the checkout only via symlinks.
+        let outside = tmp.path().join("outside");
+        let outside_dir = outside.join("dir");
+        let outside_file = outside.join("file.txt");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("inner.txt"), "inner\n").unwrap();
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        std::fs::set_permissions(
+            outside_dir.join("inner.txt"),
+            PermissionsExt::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(&outside_dir, PermissionsExt::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&outside_file, PermissionsExt::from_mode(0o444)).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let before = [
+            mode(&outside_dir),
+            mode(&outside_dir.join("inner.txt")),
+            mode(&outside_file),
+        ];
+        std::os::unix::fs::symlink(&outside_dir, checkout.join("link-to-dir")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, checkout.join("link-to-file")).unwrap();
+
+        // A read-only subtree, like a Go module cache: 0555 dirs, 0444 files.
+        let cache = checkout.join("pkg/mod/example.com/m@v1");
+        std::fs::create_dir_all(cache.join("sub")).unwrap();
+        std::fs::write(cache.join("go.mod"), "module m\n").unwrap();
+        std::fs::write(cache.join("sub/x.go"), "package sub\n").unwrap();
+        for file in [cache.join("go.mod"), cache.join("sub/x.go")] {
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o444)).unwrap();
+        }
+        for dir in [
+            cache.join("sub"),
+            cache.clone(),
+            checkout.join("pkg/mod/example.com"),
+            checkout.join("pkg/mod"),
+            checkout.join("pkg"),
+        ] {
+            std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o555)).unwrap();
+        }
+
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(
+            std::fs::symlink_metadata(&checkout).is_err(),
+            "read-only checkout is removed"
+        );
+        assert!(!worktree_registered(&repo, &checkout));
+        assert!(!local_branch_exists(&repo, &branch));
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside\n");
+        assert_eq!(
+            std::fs::read_to_string(outside_dir.join("inner.txt")).unwrap(),
+            "inner\n"
+        );
+        assert_eq!(
+            [
+                mode(&outside_dir),
+                mode(&outside_dir.join("inner.txt")),
+                mode(&outside_file),
+            ],
+            before,
+            "symlink targets keep their modes"
+        );
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        assert_eq!(
+            quorum_core::branch_sync::get(&conn, id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            "done",
+            "reclaim never changes the row"
+        );
+        let errors: i64 = conn
+            .query_row("SELECT count(*) FROM errors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 0);
+        drop(conn);
+        std::fs::set_permissions(&outside_dir, PermissionsExt::from_mode(0o755)).unwrap();
+        drop(tmp);
+    }
+
     #[test]
     fn branch_sync_id_parse_accepts_only_canonical_positive_ids() {
         assert_eq!(parse_branch_sync_id("12"), Some(12));
