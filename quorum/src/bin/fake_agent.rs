@@ -23,6 +23,11 @@
 //!   then succeeds on subsequent turns. Used to test the daemon's error-refeed logic.
 //! - `FAKE_AGENT_REACT=<state>`: on turn 1, calls `quorum react --state <state>`
 //!   as a real subprocess before ending the turn (no submit).
+//! - `FAKE_AGENT_COMMIT_AND_EXIT=1`: on turn 1, appends a line to
+//!   `fake-agent.txt` in its working directory, commits it with `git` (the
+//!   repository's own identity, or `GIT_AUTHOR_*`/`GIT_COMMITTER_*`), emits the
+//!   result, and exits: 0 when the commit succeeded, 1 otherwise. Clone mode's
+//!   export step bundles that commit.
 
 use std::io::{self, BufRead, Write};
 use std::process::{Command, Stdio};
@@ -253,6 +258,38 @@ fn run_quorum_react(state: &str) {
     }
 }
 
+/// Commit-and-exit mode: append a unique line to `fake-agent.txt` in the
+/// working directory and commit it. Returns whether both git commands passed.
+fn commit_work(turn: u32) -> bool {
+    let path = std::path::Path::new("fake-agent.txt");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let line = format!(
+        "fake-agent turn {turn} pid {} at {nanos}\n",
+        std::process::id()
+    );
+    let appended = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+    if let Err(error) = appended {
+        eprintln!("fake-agent: write {}: {error}", path.display());
+        return false;
+    }
+    let run = |args: &[&str]| {
+        quorum_core::git::git_command("git")
+            .args(args)
+            .stdin(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+    run(&["add", "--", "fake-agent.txt"]) && run(&["commit", "-q", "-m", "fake-agent: commit"])
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let bare = args.iter().any(|a| a == "--bare");
@@ -260,6 +297,9 @@ fn main() {
         .map(|v| v == "1")
         .unwrap_or(false);
     let side_effects = std::env::var("FAKE_AGENT_SIDE_EFFECTS")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let commit_and_exit = std::env::var("FAKE_AGENT_COMMIT_AND_EXIT")
         .map(|v| v == "1")
         .unwrap_or(false);
     let delay: Option<Duration> = std::env::var("FAKE_AGENT_DELAY_SECS")
@@ -373,6 +413,11 @@ fn main() {
             if let Ok(state) = std::env::var("FAKE_AGENT_REACT") {
                 run_quorum_react(&state);
             }
+        }
+        if turn == 1 && commit_and_exit {
+            let committed = commit_work(turn);
+            emit_result(turn, cumulative_cost, is_error);
+            std::process::exit(if committed { 0 } else { 1 });
         }
         emit_result(turn, cumulative_cost, is_error);
     }
