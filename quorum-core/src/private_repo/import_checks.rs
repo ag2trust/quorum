@@ -93,16 +93,26 @@ impl PrivateRepo {
         quarantine: &Quarantine,
         inputs: &CheckInputs<'_>,
     ) -> Result<Checked> {
-        let guard = self.guard();
-        if let Err(rejection) = provenance(&guard, quarantine, inputs)? {
+        self.check_import_locked(&self.guard(), quarantine, inputs)
+    }
+
+    /// [`PrivateRepo::check_import`] under a held manager mutex, for an
+    /// import that keeps the mutex from indexing through promotion.
+    pub(super) fn check_import_locked(
+        &self,
+        guard: &Guard<'_>,
+        quarantine: &Quarantine,
+        inputs: &CheckInputs<'_>,
+    ) -> Result<Checked> {
+        if let Err(rejection) = provenance(guard, quarantine, inputs)? {
             return Ok(Err(rejection));
         }
         let format = self.object_format();
-        let received = received(&guard, quarantine, format, inputs)?;
-        if let Err(rejection) = membership(&guard, quarantine, format, inputs, &received)? {
+        let received = received(guard, quarantine, format, inputs)?;
+        if let Err(rejection) = membership(guard, quarantine, format, inputs, &received)? {
             return Ok(Err(rejection));
         }
-        history(&guard, quarantine, inputs, &received)
+        history(guard, quarantine, inputs, &received)
     }
 
     /// Rules 10–11 (`bad-prerequisite`).
