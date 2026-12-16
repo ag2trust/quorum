@@ -6609,36 +6609,21 @@ async fn fold_late_reviewer_verdict(
     let reviewed_sha = if verdict == tasks::LateReviewerVerdict::Approved {
         let p = config.db_path.clone();
         let agent = row.agent.clone();
-        let reviewed_sha = tokio::task::spawn_blocking(move || -> Option<String> {
-            let conn = quorum_core::db::open(&p).ok()?;
-            let worktree: String = conn
-                .query_row(
-                    "SELECT worktree FROM journal
-                     WHERE agent=?1 AND role='reviewer' AND task_id=?2 AND pr=?3",
-                    (&agent, task_id, pr),
-                    |r| r.get(0),
-                )
-                .ok()?;
-            let worktree = Path::new(&worktree);
-            let output = worktree::git_non_checkout_command(
-                "git",
-                worktree::repository_object_format(Some(worktree)),
-            )
-            .args(["rev-parse", "HEAD"])
-            .current_dir(worktree)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()?;
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        // The reviewed head is the durable SHA the daemon seeded into the
+        // reviewer workspace; recovery never runs git in that agent-writable
+        // workspace. A legacy or cleared row has none: no recovered approval,
+        // and the task gets a fresh review.
+        let reviewed_sha = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let conn = quorum_core::db::open(&p)?;
+            journal::seeded_head_sha(&conn, &agent, task_id, pr)
         })
         .await
-        .ok()
-        .flatten();
-        let Some(reviewed_sha) = reviewed_sha.filter(|sha| !sha.is_empty()) else {
+        .map_err(|error| QuorumError::Io(format!("late reviewer seed lookup join: {error}")))??;
+        let Some(reviewed_sha) = reviewed_sha else {
+            log(&format!(
+                "startup verdict recovery: {} journal row for PR #{pr} has no seeded head; retaining approval for fresh review",
+                row.agent
+            ));
             return Ok(None);
         };
         let repo = config.repo_dir.clone();
@@ -13238,6 +13223,21 @@ async fn resume_reviewer_after_ci(
             pre_review_checks.remove(&task_id);
             return Ok(true);
         }
+    }
+    // The re-review head is fed, not seeded into the workspace, so the
+    // journal's seeded head no longer names what this turn reviews. Clear it
+    // before feeding: a verdict recovered across a restart then falls back to
+    // a fresh review instead of stamping the spawn-time head.
+    if reviewers[reviewer_index].reviewed_head_sha.as_deref() != Some(gated_head_sha.as_str()) {
+        let p = config.db_path.clone();
+        let agent = reviewers[reviewer_index].agent_name.clone();
+        let session = reviewers[reviewer_index].session_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let mut conn = quorum_core::db::open(&p)?;
+            journal::clear_seeded_head_sha(&mut conn, &agent, &session)
+        })
+        .await
+        .map_err(|error| QuorumError::Io(format!("reviewer seed clear join: {error}")))??;
     }
     install_reviewer_rereview_pending_turn(&mut reviewers[reviewer_index], &rereview_turn);
     reviewers[reviewer_index]
@@ -27438,9 +27438,13 @@ async fn provision_reviewer_reserved(
         continuation_id: reviewer_continuation_id.clone(),
         local_branch: Some(branch.clone()),
     };
+    // Provisioning above verified the workspace HEAD equals the gated head, so
+    // that is the head the daemon seeded. Verdict recovery reads this durable
+    // value instead of running git in the agent-writable workspace.
+    let seeded_head_sha = head_sha.to_string();
     let journal_result = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut conn = quorum_core::db::open(&p)?;
-        journal::upsert(&mut conn, &entry)
+        journal::upsert_seeded(&mut conn, &entry, &seeded_head_sha)
     })
     .await
     .map_err(|e| QuorumError::Io(format!("spawn_blocking join: {e}")));
@@ -69036,6 +69040,22 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(task.rework_round, 1);
     }
 
+    const SEEDED_REVIEW_HEAD: &str = "5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed";
+
+    /// Record the head the daemon seeded for the fixture reviewer, as the
+    /// reviewer spawn does through `journal::upsert_seeded`.
+    #[cfg(unix)]
+    fn seed_reviewer_journal_head(db_path: &Path, head_sha: &str) {
+        let conn = quorum_core::db::open(db_path).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE journal SET seeded_head_sha=?1 WHERE agent=?2 AND role='reviewer'",
+                rusqlite::params![head_sha, DRAIN_REVIEWER],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
     #[cfg(unix)]
     fn init_reviewer_git_worktree(worktree: &Path) -> String {
         let run = |args: &[&str]| {
@@ -69065,7 +69085,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let db_path = dir.path().join("drain-approved.db");
         let worktree = dir.path().join("reviewer-wt");
         std::fs::create_dir_all(&worktree).unwrap();
-        let head_sha = init_reviewer_git_worktree(&worktree);
+        let head_sha = SEEDED_REVIEW_HEAD.to_string();
         let fx = seed_drain_verdict_fixture(
             &db_path,
             &worktree,
@@ -69073,6 +69093,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             Some(r#"{"blocking":0}"#),
             None,
         );
+        seed_reviewer_journal_head(&db_path, &head_sha);
         let mut config = pre_review_ci_test_config(db_path.clone(), dir.path().to_path_buf());
         config.merge_executor = Arc::new(FallbackHeadExecutor(head_sha.clone()));
         let wt_mgr = WorktreeManager::new();
@@ -69131,6 +69152,138 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 .len(),
             1
         );
+    }
+
+    /// Startup recovery of one pending approval row. Returns the recorded R1
+    /// approval head (if any) and whether the mailbox row was consumed.
+    #[cfg(unix)]
+    async fn recover_fixture_approval(
+        dir: &Path,
+        worktree: &Path,
+        seeded_head: Option<&str>,
+        live_head: &str,
+    ) -> (Option<String>, bool, String) {
+        let db_path = dir.join("late-approval.db");
+        let fx = seed_drain_verdict_fixture(
+            &db_path,
+            worktree,
+            Some("approved"),
+            Some(r#"{"blocking":0}"#),
+            None,
+        );
+        if let Some(head) = seeded_head {
+            seed_reviewer_journal_head(&db_path, head);
+        }
+        let mut config = pre_review_ci_test_config(db_path.clone(), dir.to_path_buf());
+        config.merge_executor = Arc::new(FallbackHeadExecutor(live_head.to_string()));
+        assert_eq!(
+            recover_late_reviewer_verdicts(&config).await.unwrap(),
+            LateReviewerRecovery::Settled
+        );
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let approval = quorum_core::approvals::get(&conn, DRAIN_PR, "r1")
+            .unwrap()
+            .map(|approval| approval.approved_head_sha);
+        let (consumed, _) = mailbox_consumption(&conn, fx.mailbox_id);
+        let status = tasks::get(&conn, fx.task_id).unwrap().unwrap().status;
+        (approval, consumed == 1, status)
+    }
+
+    /// R17 replacement: a reviewer that creates a `.git` directory in its
+    /// workspace naming another commit cannot change the recovered head. The
+    /// approval is stamped with the daemon-seeded head.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_ignores_planted_git_dir_in_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("reviewer-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let planted = init_reviewer_git_worktree(&worktree);
+        assert_ne!(planted, SEEDED_REVIEW_HEAD);
+        let (approval, consumed, status) = recover_fixture_approval(
+            dir.path(),
+            &worktree,
+            Some(SEEDED_REVIEW_HEAD),
+            SEEDED_REVIEW_HEAD,
+        )
+        .await;
+        assert_eq!(approval.as_deref(), Some(SEEDED_REVIEW_HEAD));
+        assert!(consumed);
+        assert_eq!(status, "in-review");
+    }
+
+    /// A `.git` symlink naming another repository whose HEAD equals the live
+    /// PR head must not let recovery stamp that head: the seeded head differs,
+    /// so no approval is recovered and the row stays for a fresh review.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_ignores_planted_git_symlink_matching_live_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other-repo");
+        std::fs::create_dir_all(&other).unwrap();
+        let planted = init_reviewer_git_worktree(&other);
+        let worktree = dir.path().join("reviewer-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::os::unix::fs::symlink(other.join(".git"), worktree.join(".git")).unwrap();
+        let (approval, consumed, status) =
+            recover_fixture_approval(dir.path(), &worktree, Some(SEEDED_REVIEW_HEAD), &planted)
+                .await;
+        assert_eq!(approval, None, "a planted head must never be approved");
+        assert!(!consumed, "the verdict row is retained for a fresh review");
+        assert_eq!(status, "in-review");
+    }
+
+    /// Recovery needs nothing from the workspace: with the directory gone
+    /// (so no git could resolve a head there) the seeded head still recovers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_reads_seeded_head_without_a_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("missing-reviewer-wt");
+        let (approval, consumed, _) = recover_fixture_approval(
+            dir.path(),
+            &worktree,
+            Some(SEEDED_REVIEW_HEAD),
+            SEEDED_REVIEW_HEAD,
+        )
+        .await;
+        assert_eq!(approval.as_deref(), Some(SEEDED_REVIEW_HEAD));
+        assert!(consumed);
+    }
+
+    /// Fail-safe for legacy journal rows: without a seeded head, recovery
+    /// yields no verdict even when the workspace HEAD equals the live PR head,
+    /// and the task stays in review for a fresh review.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_legacy_row_without_seed_yields_fresh_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("reviewer-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let workspace_head = init_reviewer_git_worktree(&worktree);
+        let (approval, consumed, status) =
+            recover_fixture_approval(dir.path(), &worktree, None, &workspace_head).await;
+        assert_eq!(approval, None);
+        assert!(!consumed);
+        assert_eq!(status, "in-review");
+    }
+
+    /// A stale seed never authorizes a moved PR: seeded head != live head
+    /// yields no approval.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_rejects_seed_that_differs_from_live_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("reviewer-wt");
+        let (approval, consumed, _) = recover_fixture_approval(
+            dir.path(),
+            &worktree,
+            Some(SEEDED_REVIEW_HEAD),
+            "1111111111111111111111111111111111111111",
+        )
+        .await;
+        assert_eq!(approval, None);
+        assert!(!consumed);
     }
 
     /// Workers are torn down before reviewers. A sticky worker whose task is
@@ -69209,7 +69362,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let db_path = dir.path().join("drain-recorded-approval.db");
         let worktree = dir.path().join("reviewer-wt");
         std::fs::create_dir_all(&worktree).unwrap();
-        let head_sha = init_reviewer_git_worktree(&worktree);
+        let head_sha = SEEDED_REVIEW_HEAD.to_string();
         let fx = seed_drain_verdict_fixture(
             &db_path,
             &worktree,
@@ -69217,6 +69370,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             Some(r#"{"blocking":0}"#),
             None,
         );
+        seed_reviewer_journal_head(&db_path, &head_sha);
         {
             let mut conn = quorum_core::db::open(&db_path).unwrap();
             quorum_core::approvals::record(
@@ -84367,10 +84521,41 @@ exec /bin/cat '{stdout}'
             let mut reviewers = vec![reviewer];
             let mut workers = vec![worker];
             let mut gate = ready_gate(HEAD_B);
+            // The spawn seeded HEAD_A into this reviewer's journal row.
+            let seeded = || journal::seeded_head_sha(&fixture.conn(), AGENT, TASK, PR).unwrap();
+            journal::upsert_seeded(
+                &mut fixture.conn(),
+                &JournalEntry {
+                    agent: AGENT.into(),
+                    role: "reviewer".into(),
+                    task_id: Some(TASK),
+                    session_id: session.clone(),
+                    worktree: None,
+                    branch: None,
+                    phase: "reviewing".into(),
+                    cost_tokens: 0,
+                    agent_state: None,
+                    cost_usd: 0.0,
+                    log_dir: None,
+                    pid: None,
+                    pr: Some(PR),
+                    rework_count: 0,
+                    provider: None,
+                    continuation_id: None,
+                    local_branch: None,
+                },
+                HEAD_A,
+            )
+            .unwrap();
 
             assert!(
                 !resume(&config, &mut workers, &mut reviewers, &mut gate).await,
                 "a barrier wait keeps the resume pending"
+            );
+            assert_eq!(
+                seeded().as_deref(),
+                Some(HEAD_A),
+                "an unfed wait keeps the seed"
             );
             assert!(waiting.calls().is_empty());
             assert!(!reviewers[0].draining, "the reviewer was not fed");
@@ -84396,6 +84581,11 @@ exec /bin/cat '{stdout}'
             assert_eq!(reviewers[0].session_id, session);
             assert!(reviewers[0].draining, "the re-review turn was fed");
             assert_eq!(reviewers[0].reviewed_head_sha.as_deref(), Some(HEAD_B));
+            assert_eq!(
+                seeded(),
+                None,
+                "a fed, unseeded re-review head clears the seed so recovery re-reviews"
+            );
             assert!(!gate.contains_key(&TASK));
             for slot in reviewers.drain(..).chain(workers.drain(..)) {
                 slot.kill_and_reap().await;
