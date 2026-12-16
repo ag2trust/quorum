@@ -1,6 +1,7 @@
 //! `quorum serve` workspace keys and the hidden `--incomplete-clone-mode`
 //! gate (sandboxed-workspace plan §7): the gate refuses clone mode without
-//! the flag (exit 2), a rejected `remote_url` is exit 2, and a tampered
+//! the flag (exit 2), a rejected `remote_url` is exit 2, a `worktree_base`
+//! enclosed by a git repository refuses startup with exit 2, and a tampered
 //! private repository refuses startup with exit 3.
 
 use std::io::{BufRead, BufReader};
@@ -175,6 +176,11 @@ fn workspace_keys_reject_bad_values_with_exit_2() {
         ),
         (
             "",
+            "[workspace_limits]\nmax_export_bytes = 0",
+            "max_export_bytes must be greater than 0",
+        ),
+        (
+            "",
             "[workspace_limits]\ngit_fsck_ignore = [\"bad id\"]",
             "git_fsck_ignore",
         ),
@@ -224,6 +230,108 @@ fn rejected_remote_urls_exit_2_under_the_gate() {
     assert!(
         stderr(&output).contains("set remote_url explicitly"),
         "{output:?}"
+    );
+}
+
+#[test]
+fn enclosing_repository_refuses_startup_with_exit_2() {
+    let fixture = Fixture::new();
+    // A scratch repository, with a decoy `remote.origin.url`, encloses the
+    // configured worktree_base: startup must refuse before running any git
+    // command against it or touching the private repository.
+    let scratch = tempfile::tempdir().unwrap();
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(scratch.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let remote = Command::new("git")
+        .arg("-C")
+        .arg(scratch.path())
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://example.test/decoy/decoy.git",
+        ])
+        .output()
+        .unwrap();
+    assert!(remote.status.success(), "{remote:?}");
+    let scratch_canon = scratch.path().canonicalize().unwrap();
+    let worktree_base = scratch_canon.join("worktrees");
+    std::fs::create_dir_all(&worktree_base).unwrap();
+
+    let config = fixture.home.path().join("serve.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "repo = \"test/repo\"\nworkspace_mode = \"clone\"\nprivate_repo = \"{}\"\n\
+             remote_url = \"https://example.test/o/r.git\"\nrepo_dir = \"{}\"\n\
+             worktree_base = \"{}\"\n\
+             [commit_identity]\nname = \"Quorum Test\"\nemail = \"quorum@example.test\"\n\
+             {ROUTING_POLICY}\n",
+            fixture.private_repo().display(),
+            fixture.repo_dir.path().display(),
+            worktree_base.display(),
+        ),
+    )
+    .unwrap();
+
+    let output = fixture.run(&config, &["--incomplete-clone-mode"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let expected_git = scratch_canon.join(".git");
+    assert!(
+        stderr(&output).contains(&expected_git.display().to_string()),
+        "{:?}",
+        stderr(&output)
+    );
+    assert!(
+        !fixture.private_repo().exists(),
+        "the enclosing-repository check must refuse before any private repository is created"
+    );
+
+    // The test-only seam bypasses the refusal; startup proceeds past it and
+    // on to creating and verifying the private repository, so the daemon
+    // keeps running instead of exiting. Poll stderr with a deadline, as
+    // `absent_private_repo_is_created_and_verified` does, rather than
+    // waiting for the long-running process to exit on its own.
+    std::fs::create_dir_all(fixture.private_repo().parent().unwrap()).unwrap();
+    let mut child = fixture
+        .command(
+            &config,
+            &["--incomplete-clone-mode", "--skip-enclosing-repo-check"],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut lines = Vec::new();
+    let mut verified = false;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                assert!(
+                    !line.contains("is inside a git repository"),
+                    "the seam must bypass the enclosing-repository refusal: {line}"
+                );
+                verified = line.contains("verified private repository");
+                lines.push(line);
+                if verified {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        verified,
+        "the seam must let startup proceed past the enclosing-repository check: {lines:?}"
     );
 }
 
