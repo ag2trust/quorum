@@ -63154,7 +63154,12 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             (
                 "closed marker path",
                 vec![],
-                vec![("pr is closed (unmerged)/.gitattributes", b"* filter=lfs\n")],
+                // `*.bin`, not `*`: a host-installed LFS clean filter would
+                // otherwise rewrite this `.gitattributes` itself into a pointer.
+                vec![(
+                    "pr is closed (unmerged)/.gitattributes",
+                    b"*.bin filter=lfs\n",
+                )],
                 None,
                 "lfs-unsupported: filter=lfs in \"pr is closed (unmerged)/.gitattributes\"",
             ),
