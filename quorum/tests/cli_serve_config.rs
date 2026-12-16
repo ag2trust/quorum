@@ -154,7 +154,7 @@ self_update_branch = "main"
     let sentinel_path = sentinel.path().to_string_lossy().to_string();
 
     // Launch serve with --config, overriding cap=2 via flag
-    let mut child = common::test_daemon_command(cargo_bin())
+    let mut child = common::test_daemon_command(cargo_bin(), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([
@@ -310,7 +310,7 @@ fn serve_resolves_configured_commit_identity_without_host_identity() {
     ] {
         let sentinel = tempfile::tempdir().unwrap();
         let sentinel_path = sentinel.path().to_string_lossy().to_string();
-        let mut child = common::test_daemon_command(cargo_bin())
+        let mut child = common::test_daemon_command(cargo_bin(), home.path())
             .env("QUORUM_HOME", home.path())
             .env("QUORUM_REPO", "test/repo")
             .env("GIT_CONFIG_GLOBAL", &empty_global)
@@ -538,7 +538,7 @@ worktree_base = "{wt_base}"
     let sentinel = tempfile::tempdir().unwrap();
     let sentinel_path = sentinel.path().to_string_lossy().to_string();
 
-    let mut child = common::test_daemon_command(cargo_bin())
+    let mut child = common::test_daemon_command(cargo_bin(), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([
@@ -915,7 +915,7 @@ base_branch = "develop"
     let sentinel_path = sentinel.path().to_string_lossy().to_string();
 
     // Launch with --repo only — config should be auto-discovered
-    let mut child = common::test_daemon_command(cargo_bin())
+    let mut child = common::test_daemon_command(cargo_bin(), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([

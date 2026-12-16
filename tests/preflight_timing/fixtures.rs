@@ -73,6 +73,9 @@ struct Fixture {
     _temp: TempDir,
     repo: PathBuf,
     bin: PathBuf,
+    /// TMPDIR for the collector under test, so the `quorum-preflight-*` root
+    /// an abruptly killed collector cannot remove stays inside `_temp`.
+    tmp: PathBuf,
 }
 
 impl Fixture {
@@ -89,8 +92,10 @@ impl Fixture {
         let root = temp.path();
         let repo = root.join("repo");
         let bin = root.join("bin");
+        let tmp = root.join("tmp");
         fs::create_dir(&repo).expect("create fixture repository directory");
         fs::create_dir(&bin).expect("create fake binary directory");
+        fs::create_dir(&tmp).expect("create fixture temp directory");
 
         if with_repository {
             git(&repo, ["init", "-q", "-b", "main"]);
@@ -128,6 +133,7 @@ impl Fixture {
             _temp: temp,
             repo,
             bin,
+            tmp,
         }
     }
 
@@ -141,6 +147,7 @@ impl Fixture {
         command
             .current_dir(&self.repo)
             .env("PATH", path)
+            .env("TMPDIR", &self.tmp)
             .env("QUORUM_HOME", self.repo.join("production-quorum-home"))
             .env("QUORUM_REPO", "production/repo")
             .env(
@@ -198,6 +205,7 @@ impl Fixture {
                 &term_grace_secs,
             ])
             .env("PATH", path)
+            .env("TMPDIR", &self.tmp)
             .env("QUORUM_HOME", self.repo.join("production-quorum-home"))
             .env("QUORUM_REPO", "production/repo")
             .env(

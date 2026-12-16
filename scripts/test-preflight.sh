@@ -19,6 +19,12 @@ cat >"$BIN/cargo" <<'EOF'
 if [ -n "${PREFLIGHT_CARGO_LOG:-}" ]; then
   printf '%s\n' "$*" >> "$PREFLIGHT_CARGO_LOG"
 fi
+# Record the inherited TMPDIR, then hang until the caller signals the collector.
+if [ -n "${PREFLIGHT_CARGO_HANG_FILE:-}" ]; then
+  printf '%s\n' "$TMPDIR" > "$PREFLIGHT_CARGO_HANG_FILE.tmp"
+  mv "$PREFLIGHT_CARGO_HANG_FILE.tmp" "$PREFLIGHT_CARGO_HANG_FILE"
+  exec sleep 30
+fi
 # Modes: 0 = pass, 1 = fail every cargo invocation (fmt path),
 # compile = pass fmt/clippy but fail `cargo test` compile/no-run with the same
 # exit status Cargo returns for a real compile error.
@@ -969,6 +975,122 @@ grep -Fq \
   'rerun: cargo test --manifest-path /fixture/Cargo.toml --all-features --features quorum-core/test-support --test first_binary -- --test-threads 4 --nocapture' \
   "$FAIL_FAST_OUT/summary.txt"
 grep -q 'preflight timing: FIRST FAILURE: test binary' "$TMP/fail-fast.out"
+
+# Test binaries run with a collector-owned TMPDIR. A passing run that leaves
+# Quorum temp entries there (endpoint locator, run-private config dirs) fails
+# the leak gate, caches no results, and the whole collector root is removed
+# from the system temp dir.
+cat >"$TMP/leak-first-test-binary" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$TMPDIR" >> "$PREFLIGHT_TEST_LAUNCH_LOG"
+mkdir "$TMPDIR/quorum-agent-0123456789abcdef" "$TMPDIR/quorum-run-gh-config-leak"
+EOF
+cat >"$TMP/leak-second-test-binary" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$TMPDIR" >> "$PREFLIGHT_TEST_LAUNCH_LOG"
+mkdir "$TMPDIR/.tmp-unrelated"
+EOF
+chmod +x "$TMP/leak-first-test-binary" "$TMP/leak-second-test-binary"
+LEAK_OUT="$TMP/leak-timing"
+LEAK_SYSTEM_TMP="$TMP/leak-system-tmp"
+mkdir "$LEAK_SYSTEM_TMP"
+if PREFLIGHT_CARGO_TEST_BINARIES=1 \
+  PREFLIGHT_FIRST_TEST_BINARY="$TMP/leak-first-test-binary" \
+  PREFLIGHT_SECOND_TEST_BINARY="$TMP/leak-second-test-binary" \
+  PREFLIGHT_TEST_LAUNCH_LOG="$TMP/leak-launches.log" \
+  TMPDIR="$LEAK_SYSTEM_TMP" \
+  PATH="$BIN:$PATH" scripts/preflight/timing.sh \
+    --skip-fmt --skip-clippy --test-jobs 1 --out "$LEAK_OUT" \
+    >"$TMP/leak.out" 2>&1; then
+  echo 'expected leaked Quorum temp entries to reject timing run' >&2
+  exit 1
+fi
+grep -Fq 'leaked 2 Quorum temp entries into TMPDIR: quorum-agent-0123456789abcdef, quorum-run-gh-config-leak' \
+  "$TMP/leak.out"
+if grep -q 'tmp-unrelated' "$TMP/leak.out"; then
+  echo 'leak gate reported a non-Quorum temp entry' >&2
+  exit 1
+fi
+LEAK_TEST_TMP=$(sed -n 1p "$TMP/leak-launches.log")
+[ "$(sed -n 2p "$TMP/leak-launches.log")" = "$LEAK_TEST_TMP" ]
+[ "$(basename "$LEAK_TEST_TMP")" = tmp ]
+case $(basename "$(dirname "$LEAK_TEST_TMP")") in
+  quorum-preflight-*) ;;
+  *) echo "unexpected collector TMPDIR: $LEAK_TEST_TMP" >&2; exit 1 ;;
+esac
+[ ! -e "$(dirname "$LEAK_TEST_TMP")" ]
+[ -z "$(ls -A "$LEAK_SYSTEM_TMP")" ]
+[ ! -e "$LEAK_OUT/test-results.json" ]
+python3 - "$LEAK_OUT/timing.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1]))
+names = [gate["name"] for gate in data["gates"]]
+assert names[-2:] == ["test_execute", "test_temp_leak"], names
+assert data["gates"][-2]["exit_code"] == 0
+assert data["gates"][-1]["exit_code"] == 1
+assert data["first_failure"]["phase"] == "test_temp_leak", data["first_failure"]
+PY
+
+# A failing run reports the test failure, not the leak, but a leftover entry
+# still keeps the passing (possibly leaking) binary out of the result cache.
+cat >"$TMP/leak-then-fail-test-binary" <<'EOF'
+#!/bin/sh
+exit 23
+EOF
+chmod +x "$TMP/leak-then-fail-test-binary"
+LEAK_FAIL_OUT="$TMP/leak-fail-timing"
+if PREFLIGHT_CARGO_TEST_BINARIES=1 \
+  PREFLIGHT_FIRST_TEST_BINARY="$TMP/leak-first-test-binary" \
+  PREFLIGHT_SECOND_TEST_BINARY="$TMP/leak-then-fail-test-binary" \
+  PREFLIGHT_TEST_LAUNCH_LOG="$TMP/leak-fail-launches.log" \
+  PATH="$BIN:$PATH" scripts/preflight/timing.sh \
+    --skip-fmt --skip-clippy --test-jobs 1 --out "$LEAK_FAIL_OUT" \
+    >"$TMP/leak-fail.out" 2>&1; then
+  echo 'expected failing test binary to reject timing run' >&2
+  exit 1
+fi
+if grep -q 'leaked' "$TMP/leak-fail.out"; then
+  echo 'a failed run must not report the leak gate' >&2
+  exit 1
+fi
+[ ! -e "$LEAK_FAIL_OUT/test-results.json" ]
+python3 - "$LEAK_FAIL_OUT/timing.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1]))
+assert data["gates"][-1]["name"] == "test_execute", data["gates"]
+assert data["first_failure"]["phase"] == "test_execute", data["first_failure"]
+PY
+
+# A terminal signal outside test execution (e.g. a caller's timeout during
+# Cargo) still removes the collector root from the system temp dir.
+SIGNAL_SYSTEM_TMP="$TMP/signal-system-tmp"
+mkdir "$SIGNAL_SYSTEM_TMP"
+PREFLIGHT_CARGO_HANG_FILE="$TMP/signal-cargo-tmpdir" \
+  TMPDIR="$SIGNAL_SYSTEM_TMP" \
+  PATH="$BIN:$PATH" scripts/preflight/timing.sh \
+    --skip-clippy --out "$TMP/signal-timing" >"$TMP/signal.out" 2>&1 &
+SIGNAL_PID=$!
+SIGNAL_WAITS=0
+while [ ! -s "$TMP/signal-cargo-tmpdir" ]; do
+  SIGNAL_WAITS=$((SIGNAL_WAITS + 1))
+  [ "$SIGNAL_WAITS" -le 1000 ] || { echo 'fake cargo never started' >&2; exit 1; }
+  sleep 0.01
+done
+SIGNAL_TEST_TMP=$(cat "$TMP/signal-cargo-tmpdir")
+[ -d "$SIGNAL_TEST_TMP" ]
+kill -TERM "$SIGNAL_PID"
+SIGNAL_STATUS=0
+wait "$SIGNAL_PID" || SIGNAL_STATUS=$?
+[ "$SIGNAL_STATUS" -eq 143 ] || {
+  echo "expected TERM exit 143, got $SIGNAL_STATUS" >&2
+  exit 1
+}
+[ ! -e "$(dirname "$SIGNAL_TEST_TMP")" ]
+[ -z "$(ls -A "$SIGNAL_SYSTEM_TMP")" ]
 
 # With two jobs, both initial binaries must run concurrently. The first waits
 # for the second to start before failing; fail-fast then cancels and reaps the
