@@ -50,6 +50,11 @@
 //! tree is chmodded, and nothing is chmodded through a path.
 //! [`Workspace::list`] is the reconciliation enumeration: the direct children
 //! of `worktree_base`, without `.retired` and `.staging`.
+//!
+//! [`Workspace::export_tree`] ([`export`]) builds a read-only role's
+//! workspace instead: the exported tree of one frozen commit, with no `.git`,
+//! extracted by a Rust no-follow tar extractor in staging and handed over
+//! with the same no-replace rename.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{ErrorKind, Write};
@@ -58,6 +63,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
+
+pub mod export;
 
 use super::{PrivateRepo, LOCAL_TIMEOUT, OUTPUT_LIMIT};
 use crate::error::{QuorumError, Result};
