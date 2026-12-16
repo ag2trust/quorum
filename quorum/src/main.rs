@@ -2723,9 +2723,23 @@ fn clone_mode_startup(
 /// "No discovery outside the workspace"). This is a filesystem walk only; it
 /// runs no git.
 fn refuse_enclosing_repository(worktree_base: &std::path::Path) -> Result<()> {
-    let mut current = worktree_base
-        .canonicalize()
-        .unwrap_or_else(|_| worktree_base.to_path_buf());
+    let mut current = match worktree_base.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::path::absolute(worktree_base).map_err(|error| {
+                QuorumError::Io(format!(
+                    "resolve absolute path for {}: {error}",
+                    worktree_base.display()
+                ))
+            })?
+        }
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "canonicalize {}: {error}",
+                worktree_base.display()
+            )))
+        }
+    };
     loop {
         let git_entry = current.join(".git");
         match std::fs::symlink_metadata(&git_entry) {

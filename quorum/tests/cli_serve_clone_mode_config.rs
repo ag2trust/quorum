@@ -336,6 +336,72 @@ fn enclosing_repository_refuses_startup_with_exit_2() {
 }
 
 #[test]
+fn enclosing_repository_refuses_startup_with_relative_nonexistent_worktree_base() {
+    // Reproduces the pre-first-run state: `worktree_base` is relative and
+    // does not exist yet, several levels below the process's cwd, which
+    // itself sits inside a scratch repository several levels further up.
+    // A `canonicalize()`-then-fallback-to-the-raw-path implementation walks
+    // only the short relative component chain and never reaches the real
+    // (cwd-relative) `.git` several hops above; resolving to an absolute
+    // path first is required to find it.
+    let fixture = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(scratch.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let remote = Command::new("git")
+        .arg("-C")
+        .arg(scratch.path())
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://example.test/decoy/decoy.git",
+        ])
+        .output()
+        .unwrap();
+    assert!(remote.status.success(), "{remote:?}");
+    let scratch_canon = scratch.path().canonicalize().unwrap();
+    let cwd = scratch_canon.join("run");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let config = fixture.home.path().join("serve.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "repo = \"test/repo\"\nworkspace_mode = \"clone\"\nprivate_repo = \"{}\"\n\
+             remote_url = \"https://example.test/o/r.git\"\nrepo_dir = \"{}\"\n\
+             worktree_base = \"deep/within/clone\"\n\
+             [commit_identity]\nname = \"Quorum Test\"\nemail = \"quorum@example.test\"\n\
+             {ROUTING_POLICY}\n",
+            fixture.private_repo().display(),
+            fixture.repo_dir.path().display(),
+        ),
+    )
+    .unwrap();
+
+    let output = fixture
+        .command(&config, &["--incomplete-clone-mode"])
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let expected_git = scratch_canon.join(".git");
+    assert!(
+        stderr(&output).contains(&expected_git.display().to_string()),
+        "{:?}",
+        stderr(&output)
+    );
+    assert!(
+        !fixture.private_repo().exists(),
+        "the enclosing-repository check must refuse before any private repository is created"
+    );
+}
+
+#[test]
 fn tampered_private_repo_states_exit_3_at_startup() {
     type Plant = fn(&std::path::Path);
     let plants: [(&str, Plant); 5] = [
