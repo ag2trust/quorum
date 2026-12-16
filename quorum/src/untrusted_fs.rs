@@ -236,7 +236,6 @@ fn create_private_temp(dest: &Path) -> io::Result<(&Path, std::path::PathBuf, Fi
 /// nothing a link points at is ever changed. The tree is then removed with
 /// `std::fs::remove_dir_all`, which unlinks symbolic links rather than
 /// following them.
-#[allow(dead_code)] // adopted by workspace retirement in a later slice
 pub(crate) fn remove_tree(root: &Path) -> io::Result<()> {
     let c_root = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
         refusal(
