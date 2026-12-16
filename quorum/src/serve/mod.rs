@@ -11255,7 +11255,10 @@ fn classify_tick_error(e: &QuorumError) -> TickErrorAction {
         | QuorumError::FallbackInstallConflict
         | QuorumError::TerminalIdentityRejected(_)
         | QuorumError::Db(_)
-        | QuorumError::Io(_) => TickErrorAction::Continue,
+        | QuorumError::Io(_)
+        // Export failures are per-task parks or retries, decided where the
+        // export runs; one never ends the daemon's tick loop.
+        | QuorumError::Export { .. } => TickErrorAction::Continue,
     }
 }
 
