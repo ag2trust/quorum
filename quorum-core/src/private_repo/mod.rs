@@ -10,7 +10,8 @@
 //! provenance, membership, and history checks over a quarantine
 //! ([`import_checks`]), and the verified import that sequences them through
 //! ordered promotion and the task head ref update ([`import`]), and clone-mode
-//! workspace seeding in staging with a no-replace handover ([`workspace`]).
+//! workspace seeding in staging with a no-replace handover ([`workspace`]),
+//! and the review materials for read-only roles ([`review_materials`]).
 //!
 //! Every local git process on the private repository runs through the
 //! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
@@ -22,6 +23,7 @@ pub mod fetch;
 pub mod import;
 pub mod import_checks;
 pub mod quarantine;
+pub mod review_materials;
 pub mod url;
 pub mod verify;
 pub mod workspace;
@@ -40,6 +42,7 @@ pub use fetch::FetchSource;
 pub use import::{task_head_ref, Expectation, ImportLimits, ImportOutcome};
 pub use import_checks::{CheckInputs, Checked, Received};
 pub use quarantine::{IndexOutcome, IndexedPack, Quarantine};
+pub use review_materials::{ReviewLimits, ReviewMaterials};
 pub use url::{derive_remote_url, validate_remote_url, RemoteScheme, RemoteUrl};
 pub use verify::VerifyPaths;
 
