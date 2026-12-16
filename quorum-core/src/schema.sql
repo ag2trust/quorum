@@ -396,7 +396,18 @@ CREATE TABLE IF NOT EXISTS task_branches (
     allocated_at INTEGER NOT NULL,
     -- Immutable base/provenance commit captured before provisioning. It is
     -- not necessarily the later deletion SHA after a worker commits.
-    provenance_sha TEXT
+    provenance_sha TEXT,
+    -- v85: durable clone-workspace state (sandboxed-workspace plan slice 9). Additive
+    -- and written only by quorum-core/src/workspace_state.rs. seeded_base_sha is the
+    -- first seed. seeded_upstream_sha is the upstream base tip given to the current
+    -- workspace. imported_head_sha is the last verified imported commit.
+    -- consecutive_rejections and last_rule_code track a bundle-rejection streak for
+    -- park-on-repeat routing.
+    seeded_base_sha         TEXT,
+    seeded_upstream_sha     TEXT,
+    imported_head_sha       TEXT,
+    consecutive_rejections  INTEGER NOT NULL DEFAULT 0,
+    last_rule_code          TEXT
 );
 CREATE INDEX IF NOT EXISTS task_branches_task ON task_branches(task_id);
 
