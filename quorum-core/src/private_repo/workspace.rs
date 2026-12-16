@@ -26,10 +26,13 @@
 //!
 //! Every git process runs through the hardened local profile: no hooks,
 //! filters, drivers, fsmonitor, or signature programs, and no global or
-//! system configuration. The local profile's attribute source is the empty
-//! tree, so the checkout applies none of the tree's own attributes: every
-//! file is written byte for byte as committed. The daemon never chmods a
-//! seeded tree; it may hold symlinks from hostile content.
+//! system configuration. Every command but the file-writing `read-tree -u`
+//! runs with the empty tree as its attribute source. That checkout runs
+//! without `GIT_ATTR_SOURCE` ([`LocalGit::checkout_command`]), so the tree's
+//! own `eol` and `working-tree-encoding` attributes apply, as a work-tree
+//! checkout would apply them. No configuration it reads defines a filter or
+//! driver, so an attribute can select only built-in behavior. The daemon never
+//! chmods a seeded tree; it may hold symlinks from hostile content.
 //!
 //! A failed seed deletes its staging entry (`remove_dir_all` removes symlinks
 //! without following them). [`Workspace`] records the seeded SHAs and the
@@ -362,7 +365,7 @@ fn build(
     write_config(&git_dir, format, Some(stage), None)?;
     run_checked(
         "read-tree",
-        git.command("read-tree")
+        git.checkout_command("read-tree")
             .args(["--reset", "-u"])
             .sha(checkout)?,
         SEED_TIMEOUT,

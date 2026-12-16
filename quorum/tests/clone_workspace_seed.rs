@@ -349,6 +349,79 @@ fn first_run_seed_is_self_contained_and_checks_hostile_content_out_verbatim() {
     }
 }
 
+/// The seeding checkout honors the tree's own `eol` and
+/// `working-tree-encoding` attributes (technical spec: `GIT_ATTR_SOURCE` is
+/// not applied to the seeding checkout), while the hostile
+/// `* filter=t diff=t merge=t` attributes still run nothing under
+/// `plant_operator`'s global filter drivers and hooks.
+#[test]
+fn the_seeding_checkout_applies_eol_and_encoding_attributes_and_runs_nothing() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let scene = Scene::new(format, true);
+        let src = &scene.src;
+        git(src, &["checkout", "-q", "-b", "eol", &scene.base]);
+        std::fs::write(
+            src.join(".gitattributes"),
+            format!(
+                "{HOSTILE_ATTRIBUTES}crlf.txt text eol=crlf\n\
+                 utf16.txt text working-tree-encoding=UTF-16LE-BOM\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(src.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "héllo\n".encode_utf16() {
+            utf16.extend(unit.to_le_bytes());
+        }
+        std::fs::write(src.join("utf16.txt"), &utf16).unwrap();
+        let eol = commit_all(src, "eol and encoding attributes");
+        git(src, &["checkout", "-q", "main"]);
+        // The blobs are normalized: LF line endings, UTF-8 content.
+        assert_eq!(
+            git(src, &["cat-file", "blob", &format!("{eol}:crlf.txt")]),
+            "one\ntwo"
+        );
+        assert_eq!(
+            git(src, &["cat-file", "blob", &format!("{eol}:utf16.txt")]),
+            "héllo"
+        );
+        git(
+            src,
+            &[
+                "push",
+                "-q",
+                scene.repo.path().to_str().unwrap(),
+                "eol:refs/quorum/continuation/eol",
+            ],
+        );
+
+        let workspace = scene
+            .seed(
+                "task-eol",
+                &SeedVariant::ContinuationMerge {
+                    merge_ref: "refs/quorum/continuation/eol".into(),
+                },
+            )
+            .unwrap();
+        let ws = &workspace.path;
+        assert_eq!(workspace.head, eol);
+        scene.tripwire.assert_empty();
+        assert_self_contained(&scene, ws);
+
+        assert_eq!(
+            std::fs::read(ws.join("crlf.txt")).unwrap(),
+            b"one\r\ntwo\r\n"
+        );
+        assert_eq!(std::fs::read(ws.join("utf16.txt")).unwrap(), utf16);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
+            "base notes\n"
+        );
+        assert_eq!(git(ws, &["status", "--porcelain"]), "");
+        scene.tripwire.assert_empty();
+    }
+}
+
 #[test]
 fn recorded_exclude_sets_match_the_seed_variant_table() {
     let scene = Scene::new(ObjectFormat::Sha1, false);
