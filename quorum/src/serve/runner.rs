@@ -1655,6 +1655,22 @@ impl RunnerProc {
         }
     }
 
+    /// Clone mode's local launcher end of a writing run: kill and reap the
+    /// agent's process tree (a no-op kill after a natural exit), then run the
+    /// fixed export step into the run outbox. The export therefore runs after
+    /// every exit path, including a timeout or kill, and never while an agent
+    /// process can still write the workspace.
+    #[cfg(unix)]
+    #[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 12
+    pub async fn finish_with_export(
+        self,
+        export: &crate::serve::export::RunExport,
+    ) -> (Vec<CapturedOutput>, crate::serve::export::ExportReport) {
+        let evidence = self.kill_and_reap().await;
+        let report = export.run().await;
+        (evidence, report)
+    }
+
     pub async fn kill_and_reap(self) -> Vec<CapturedOutput> {
         match self {
             Self::Claude(proc) => proc.kill_and_reap().await,

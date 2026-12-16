@@ -1971,7 +1971,7 @@ mod tests {
     const WORKING_DIRECTORY_ALLOWLIST: &[&str] = &[
         // The private-repository module (clone mode).
         "quorum-core/src/private_repo/",
-        // The local launcher's export step (plan slice 11; not yet written).
+        // The local launcher's export step (plan slice 11).
         "quorum/src/serve/export.rs",
         // Existing linked-worktree git/gh call sites, audited on this base.
         "quorum/src/serve/agent_endpoint.rs",
