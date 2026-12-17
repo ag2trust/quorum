@@ -5,11 +5,11 @@
 //! so the full serve flows do not lengthen `cli_serve_drain`.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -133,7 +133,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -213,9 +213,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -510,15 +508,13 @@ const ISSUER_FLAG: &str = "--issuer-flag";
 #[cfg(unix)]
 fn write_issuer(dir: &std::path::Path, name: &str, tail: &str) -> std::path::PathBuf {
     let path = dir.join(name);
-    std::fs::write(
+    crate::write_executable::write_executable(
         &path,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{tail}\n",
             dir.join("issuer-calls").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
@@ -608,16 +604,14 @@ fn credential_command_serves_startup_lookup_publication_and_merge() {
     configure_credential_command(home.path(), &issuer);
     let agent_env = tools.path().join("agent-env");
     let wrapper = tools.path().join("agent-wrapper");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\nenv >> '{}'\nexec '{}' \"$@\"\n",
             agent_env.display(),
             cargo_bin("fake-agent").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     seed_task_with_refs(
         home.path(),
         "Credential command task",

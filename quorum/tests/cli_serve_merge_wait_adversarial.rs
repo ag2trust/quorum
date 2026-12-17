@@ -16,11 +16,11 @@
 //! - agent_runs end reasons are truthful
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -101,7 +101,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -150,9 +150,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -1651,20 +1649,14 @@ fn replacement_instant_death_stops_at_budget() {
 
     // die-agent: exits immediately (triggers instant death detection).
     let die_agent = home.path().join("die-agent.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &die_agent,
         "#!/bin/sh\n\
          read -r _line 2>/dev/null || true\n\
          printf '{\"type\":\"assistant\",\"message\":{\"content\":\"working\"}}\\n'\n\
          printf '{\"type\":\"result\",\"result\":\"crash\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50},\"total_cost_usd\":0.001,\"num_turns\":1,\"duration_ms\":100,\"is_error\":false}\\n'\n\
          exit 0\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&die_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     // Start daemon with the die-agent.
     let sentinel = tempfile::tempdir().unwrap();

@@ -10,11 +10,11 @@
 //! Asserts DB state (attempts rows, task status/refs), not just console lines.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -137,7 +137,7 @@ impl ServeHandle {
         let sentinel_path = sentinel.path().to_string_lossy().to_string();
         let gh_shim = tempfile::tempdir().unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -167,9 +167,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -882,7 +880,7 @@ fn no_verdict_reviewer_exit_stops_after_provision_budget() {
     // completed result, and exits 0 without submitting a verdict — the exact
     // shape of the incident (`fake_agent` always submits or stays resident).
     let silent_reviewer = home.path().join("silent-reviewer.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &silent_reviewer,
         r#"#!/bin/sh
 IFS= read -r _line
@@ -890,10 +888,7 @@ printf '{"type":"assistant","message":{"content":"No new review is due until the
 printf '{"type":"result","result":"no new review due","usage":{"input_tokens":10,"output_tokens":5},"total_cost_usd":0.001,"is_error":false}\n'
 exit 0
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&silent_reviewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut handle = ServeHandle::start_with_agent_bin_env(
         home.path(),
@@ -991,13 +986,10 @@ fn provider_blocked_reviewer_strikes_backs_off_and_parks_after_budget() {
     // which classifies as ProviderUnavailable; the default single-profile pool
     // has no eligible alternate, so the fallback settles as provider_blocked.
     let blocked_reviewer = home.path().join("blocked-reviewer.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &blocked_reviewer,
         "#!/bin/sh\nIFS= read -r _line\nprintf '{\"type\":\"result\",\"result\":\"overloaded\",\"is_error\":true,\"api_error_status\":529}\\n'\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&blocked_reviewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let base = Duration::from_millis(1_000);
     let mut handle = ServeHandle::start_with_agent_bin_env(
@@ -1151,15 +1143,12 @@ fn provider_failure_budget_park_names_durable_error_and_is_retryable() {
 
     let provider_error = "simulated reviewer provider outage";
     let failing_reviewer = home.path().join("failing-reviewer.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &failing_reviewer,
         format!(
             "#!/bin/sh\nIFS= read -r _line\nprintf '{{\"type\":\"result\",\"result\":\"{provider_error}\",\"is_error\":true}}\\n'\nexit 1\n"
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&failing_reviewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut handle = ServeHandle::start_with_agent_bin_env(
         home.path(),

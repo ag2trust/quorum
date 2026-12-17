@@ -1558,20 +1558,16 @@ mod tests {
     /// marker proving whether any process ran at all.
     #[cfg(unix)]
     fn recording_claude(dir: &std::path::Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let args_path = dir.join("claude-args");
         let fake = dir.join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\n\
                  while IFS= read -r _line; do :; done\n",
                 args_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (fake, args_path)
     }
 
@@ -1772,7 +1768,6 @@ mod tests {
     #[tokio::test]
     async fn managed_mcp_claude_child_scrubs_ambient_authority() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -1813,7 +1808,7 @@ mod tests {
         // With HTTP MCP there is no stdio child: the managed provider process
         // itself is what must hold no ambient authority.
         let fake_claude = root.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_claude,
             format!(
                 "#!/bin/sh\n\\
@@ -1833,9 +1828,7 @@ mod tests {
                  while IFS= read -r _line; do :; done\n",
                 capture = capture.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut spec = classifier_spec(root.path(), true);
         spec.env_vars = managed_mcp_env();
@@ -2559,12 +2552,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_planner_run_envelope_survives_only_with_mcp() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let capture = tmp.path().join("env");
         let fake = tmp.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             format!(
                 r#"#!/bin/sh
@@ -2576,9 +2567,7 @@ while IFS= read -r _line; do :; done
 "#,
                 capture.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let envelope = vec![
             ("QUORUM_REPO".to_string(), "owner/repo".to_string()),
@@ -2663,20 +2652,16 @@ while IFS= read -r _line; do :; done
     #[cfg(unix)]
     #[tokio::test]
     async fn real_cli_invalid_flag_first_turn_exit_is_non_failover() {
-        use std::os::unix::fs::PermissionsExt;
-
         if !claude_available() {
             eprintln!("skipped: no claude binary on PATH");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
         let wrapper = tmp.path().join("claude-invalid-flag");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &wrapper,
             "#!/bin/sh\nexec claude --quorum-invalid-first-turn-flag \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         for attempt in 0..20 {
             let mut spec = classifier_spec(tmp.path(), true);

@@ -774,8 +774,8 @@ mod tests {
         let shim = root.join("shim");
         let dump = root.join("export-env");
         write_executable(
-            &shim.join("git"),
-            &format!(
+            shim.join("git"),
+            format!(
                 "#!/bin/sh\nenv > '{}'\nexec '{}' \"$@\"\n",
                 dump.display(),
                 real_git().display()
@@ -885,7 +885,7 @@ mod tests {
         let hook = root.join("planted-fsmonitor");
         write_executable(
             &hook,
-            &format!(
+            format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}/run-fsmonitor'\n\
                  sleep 600 </dev/null >/dev/null 2>&1 &\necho $! >> '{}'\nexit 0\n",
                 tripwire.dir.display(),
@@ -907,8 +907,8 @@ mod tests {
     fn fsmonitor_shim(scene: &Scene, tail: &str) -> PathBuf {
         let shim = scene.root.path().join("shim");
         write_executable(
-            &shim.join("git"),
-            &format!(
+            shim.join("git"),
+            format!(
                 "#!/bin/sh\n'{git}' -c core.hooksPath=/dev/null -C '{ws}' status --porcelain \
                  >/dev/null 2>&1\n{tail}\n",
                 git = real_git().display(),

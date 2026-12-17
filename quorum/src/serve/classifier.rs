@@ -505,12 +505,9 @@ mod tests {
         script: &str,
         model: &str,
     ) -> (tempfile::TempDir, ClassifierSlot, i32) {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let runner = temp.path().join("classifier-runner");
-        std::fs::write(&runner, script).unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&runner, script);
         let tasks = vec![TaskForClassification {
             id: 7,
             revision: 1,
@@ -712,12 +709,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn configured_codex_classifier_invokes_exact_model_and_effort() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let args_log = temp.path().join("args.log");
         let runner = temp.path().join("codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n\
@@ -725,9 +720,7 @@ mod tests {
                  printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}'\n",
                 args_log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tasks = vec![TaskForClassification {
             id: 7,
@@ -764,20 +757,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn restricted_classifier_stdin_feed_timeout_kills_and_reaps_no_read_provider() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let pid_path = temp.path().join("pid");
         let runner = temp.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
                 pid_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let tasks = (1..=classify::CLASSIFICATION_BATCH_LIMIT)
             .map(|id| TaskForClassification {
                 id: id as i64,
@@ -856,22 +845,18 @@ mod tests {
     async fn spawn_external_classifier(
         scenario: &str,
     ) -> (tempfile::TempDir, ClassifierSlot, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let observe = temp.path().join("observe");
         std::fs::create_dir(&observe).unwrap();
         let cli = temp.path().join("external-cli");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &cli,
             format!(
                 "#!/bin/sh
 FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' \"$@\"\n",
                 observe.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let spec = external_classifier_spec();
         let slot = spawn_classifier_configured(
             &[prompt_task(None)],
@@ -1032,17 +1017,13 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
     #[cfg(unix)]
     #[tokio::test]
     async fn external_profile_classifier_without_a_declaration_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let ran = dir.path().join("ran");
         let runner = dir.path().join("runner");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let tasks = vec![TaskForClassification {
             id: 1,
             revision: 1,
@@ -1084,8 +1065,6 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
     #[cfg(unix)]
     #[tokio::test]
     async fn configured_claude_classifier_is_closed_book_and_preserves_auth_mode() {
-        use std::os::unix::fs::PermissionsExt;
-
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(
             repo.path().join("CLAUDE.md"),
@@ -1095,7 +1074,7 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
         let args_log = repo.path().join("args.log");
         let pwd_log = repo.path().join("pwd.log");
         let runner = repo.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\n\
@@ -1106,9 +1085,7 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
                 pwd_log.display(),
                 args_log.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tasks = vec![TaskForClassification {
             id: 7,
@@ -1177,19 +1154,15 @@ FAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_EXTERNAL_CLI}' 
     #[cfg(unix)]
     #[tokio::test]
     async fn terminal_result_kills_and_reaps_persistent_classifier_child() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let runner = temp.path().join("persistent-classifier");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             "#!/bin/sh\n\
              while IFS= read -r _turn; do\n\
                printf '%s\\n' '{\"type\":\"result\",\"result\":\"{\\\"tasks\\\":[{\\\"task_id\\\":7,\\\"complexity\\\":2,\\\"size\\\":\\\"S\\\",\\\"size_reason\\\":\\\"one focused test seam\\\",\\\"ready\\\":true,\\\"not_ready_reason\\\":null}]}\",\"is_error\":false}'\n\
              done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tasks = vec![TaskForClassification {
             id: 7,

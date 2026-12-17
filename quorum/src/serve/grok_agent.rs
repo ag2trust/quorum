@@ -3171,7 +3171,6 @@ exec sleep 300"#
     #[tokio::test]
     async fn managed_mcp_grok_child_scrubs_ambient_authority_on_fresh_and_resume() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -3209,7 +3208,7 @@ exec sleep 300"#
         let worktree = tempfile::tempdir().unwrap();
         let capture = root.path().join("mcp-child-environment.log");
         let fake_quorum = root.path().join("quorum");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_quorum,
             format!(
                 "#!/bin/sh\n\
@@ -3229,16 +3228,12 @@ exec sleep 300"#
                  }} >> '{}'\n",
                 capture.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_quorum, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let fake_grok = root.path().join("grok");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_grok,
             "#!/bin/sh\nquorum agent-mcp\nprintf '%s\\n' '{\"type\":\"end\",\"sessionId\":\"provider-issued-session\"}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let original_home = root.path().join("original-home");
         let original_grok_home = root.path().join("original-grok-home");

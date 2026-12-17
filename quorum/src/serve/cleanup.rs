@@ -1235,7 +1235,6 @@ mod tests {
     #[tokio::test]
     async fn cleanup_pr_close_is_hardened_and_ignores_decoy_remotes() {
         use crate::serve::gh_port_support::{assert_hardened_call, decoy_repo, probing_recorder};
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let tripwire = crate::serve::hostile_git::Tripwire::new(&root);
@@ -1243,8 +1242,7 @@ mod tests {
         let recorder = probing_recorder("exit 0");
         let program = recorder.script().to_path_buf();
         let body = std::fs::read_to_string(&program).unwrap();
-        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&program, format!("#!/bin/sh\n{body}"));
         let credentials: Arc<dyn GithubCredentialSource> = Arc::new(
             crate::github_credentials::FakeCredentialSource::token("cleanup-e8"),
         );

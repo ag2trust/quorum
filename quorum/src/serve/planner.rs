@@ -2215,11 +2215,8 @@ mod tests {
 
     #[cfg(unix)]
     fn executable_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let runner = dir.join(name);
-        std::fs::write(&runner, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&runner, format!("#!/bin/sh\n{body}\n"));
         runner
     }
 
@@ -3292,20 +3289,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn planner_stdin_feed_timeout_kills_and_reaps_no_read_provider() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
         let runner = dir.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
                 pid_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let prompt = "x".repeat(MAX_PROMPT_BYTES - 1024);
 
         for (attempt, timeout) in TEST_STDIN_FEED_TIMEOUTS.into_iter().enumerate() {
@@ -3347,17 +3340,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn no_newline_stdout_is_rejected_at_the_read_boundary() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let runner = dir.path().join("claude");
         let chunk = "x".repeat(8192);
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!("#!/bin/sh\nIFS= read -r _turn\nwhile :; do printf '%s' '{chunk}'; done\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut slot = spawn_planner(
             AgentKind::Claude,

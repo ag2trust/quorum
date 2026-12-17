@@ -27,6 +27,12 @@ mod serve_config;
 mod untrusted_fs;
 mod verdict;
 mod web;
+// Race-free executable fixtures for unit tests (see the file for the ETXTBSY
+// race); the integration suites include the same file.
+#[cfg(all(test, unix))]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/write_executable.rs"]
+mod test_exec;
 
 use clap::Parser;
 use quorum_core::error::{QuorumError, Result};
@@ -2762,19 +2768,16 @@ mod tests {
     #[test]
     fn serve_github_credentials_shares_one_command_source() {
         use crate::github_credentials::GithubOperation;
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls");
         let issuer = dir.path().join("issuer");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &issuer,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho issued-secret\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&issuer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let (merge, publication) = super::serve_github_credentials(
             Some(crate::serve_config::GithubCredentialCommandConfig {
                 // Through `sh` so a concurrent fork holding the fresh

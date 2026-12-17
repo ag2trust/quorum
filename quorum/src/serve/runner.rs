@@ -2845,15 +2845,12 @@ mod tests {
     /// A provider stand-in that proves whether it ever executed.
     #[cfg(unix)]
     fn marker_runner(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let marker = dir.join("provider-ran");
         let runner = dir.join("provider");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (runner, marker)
     }
 
@@ -3151,8 +3148,6 @@ mod tests {
 
     #[cfg(unix)]
     fn recording_runner(dir: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let runner = dir.join("recording-runner");
         let args = dir.join("args.log");
         let turn = dir.join("turn.log");
@@ -3160,7 +3155,7 @@ mod tests {
         let grok_config = dir.join("grok-config.log");
         let grok_sandbox = dir.join("grok-sandbox.log");
         let grok_overlay = dir.join("grok-overlay.log");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\n\
@@ -3194,9 +3189,7 @@ mod tests {
                 grok_overlay.display(),
                 turn.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         runner
     }
 
@@ -3205,21 +3198,11 @@ mod tests {
         request: &LaunchRequest<'_>,
         config: &AdapterConfig<'_>,
     ) -> RunnerProc {
-        const EXECUTABLE_BUSY_RETRIES: u8 = 3;
-
-        for attempt in 0..=EXECUTABLE_BUSY_RETRIES {
-            match RunnerProc::launch(request, config).await {
-                Ok(proc) => return proc,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                        && attempt < EXECUTABLE_BUSY_RETRIES =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-                Err(error) => panic!("recording runner launch failed: {error}"),
-            }
-        }
-        unreachable!("bounded retry either launches the runner or returns its error")
+        // `recording_runner` writes through `write_executable`, so no ETXTBSY
+        // retry is needed here.
+        RunnerProc::launch(request, config)
+            .await
+            .unwrap_or_else(|error| panic!("recording runner launch failed: {error}"))
     }
 
     #[cfg(unix)]
@@ -3409,8 +3392,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn releasing_gated_launch_executes_each_provider_exactly_once() {
-        use std::os::unix::fs::PermissionsExt;
-
         for model in [
             "claude-sonnet-5",
             "gpt-5.6-terra",
@@ -3419,15 +3400,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("provider-started");
             let runner = dir.path().join("marker-runner");
-            std::fs::write(
+            crate::test_exec::write_executable(
                 &runner,
                 format!(
                     "#!/bin/sh\nprintf started >> '{}'\nif [ \"$1\" = '-p' ]; then IFS= read -r _ || true; fi\n",
                     marker.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let environment = Vec::new();
             let request = LaunchRequest {
                 runner: AgentKind::for_model(model).unwrap(),
@@ -3466,8 +3445,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn crossed_same_provider_gate_pair_rejects_release_and_kills_both_wrappers() {
-        use std::os::unix::fs::PermissionsExt;
-
         for model in [
             "claude-sonnet-5",
             "gpt-5.6-terra",
@@ -3476,15 +3453,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("provider-started");
             let runner = dir.path().join("marker-runner");
-            std::fs::write(
+            crate::test_exec::write_executable(
                 &runner,
                 format!(
                     "#!/bin/sh\nprintf started >> '{}'\nif [ \"$1\" = '-p' ]; then IFS= read -r _ || true; fi\n",
                     marker.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let environment = Vec::new();
             let cfg = gate_config(runner.to_str().unwrap());
             let make_request = || LaunchRequest {
