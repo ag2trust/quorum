@@ -4,6 +4,8 @@
 //! Streamable HTTP transport, bearer-derived run authority, and the signalling
 //! tools it advertises, driven against a real `quorum serve` endpoint.
 
+#[path = "support/write_executable.rs"]
+mod write_executable;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
@@ -1601,9 +1603,7 @@ exit 1
         head = "c".repeat(40),
     );
     let path = dir.join("gh");
-    std::fs::write(&path, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable::write_executable(&path, script);
 }
 
 #[test]
@@ -1824,9 +1824,7 @@ exit 1
         dir = dir.display()
     );
     let path = dir.join("gh");
-    std::fs::write(&path, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable::write_executable(&path, script);
 }
 
 #[test]
@@ -1981,9 +1979,7 @@ exit 1
         dir = dir.display()
     );
     let path = dir.join("gh");
-    std::fs::write(&path, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable::write_executable(&path, script);
 }
 
 /// Commit `src/lib.rs` on a `feature` branch (left checked out on `main`)

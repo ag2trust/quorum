@@ -3830,14 +3830,12 @@ mod tests {
         lines: &[serde_json::Value],
         read_turn: bool,
     ) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let transcript = dir.join(format!("{name}.jsonl"));
         let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
         std::fs::write(&transcript, body).unwrap();
         let runs = dir.join(format!("{name}-runs"));
         let path = dir.join(name);
-        std::fs::write(
+        crate::test_exec::write_executable(
             &path,
             format!(
                 "#!/bin/sh\nprintf x >> '{}'\n{}/bin/cat '{}'\nexit 1\n",
@@ -3849,9 +3847,7 @@ mod tests {
                 },
                 transcript.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (path, runs)
     }
 
@@ -4663,13 +4659,7 @@ esac
 "#,
             log = log_path.display()
         );
-        std::fs::write(&shim_path, shim_script).unwrap();
-        let out = std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&shim_path)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "chmod +x failed");
+        crate::test_exec::write_executable(&shim_path, shim_script);
 
         // Isolated QUORUM_HOME so parallel tests don't collide on ~/.quorum.
         let home = tempfile::tempdir().unwrap();
@@ -4769,12 +4759,7 @@ esac
 "#,
             checks = checks_behavior
         );
-        std::fs::write(&shim_path, script).unwrap();
-        std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&shim_path)
-            .output()
-            .unwrap();
+        crate::test_exec::write_executable(&shim_path, script);
         shim_path
     }
 
@@ -4885,9 +4870,7 @@ esac
     use quorum_core::journal;
 
     fn write_executable(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(path, body);
     }
 
     /// Fake Claude binary that never answers: it leaves a descendant in its
@@ -5423,22 +5406,18 @@ esac
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tracked_failure_evidence_never_reaps_a_live_owned_leader() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = setup_git_dir();
         let db = dir.path().join("q.db");
         let _ = db::open(&db).unwrap();
         let (codex, _) = codex_over_usage_limit(dir.path());
         let transcript = dir.path().join("codex.jsonl");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &codex,
             format!(
                 "#!/bin/sh\n(sleep 0.2; /bin/cat '{}'; exec sleep 300) &\nexit 1\n",
                 transcript.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tracker = CollectorTracker::default();
         let mut request = routed_collector_request(dir.path(), &db, 516, &codex, None);

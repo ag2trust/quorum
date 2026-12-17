@@ -75,7 +75,7 @@ fn validate_target_branch_ignores_a_planted_cwd_repository_and_parent_environmen
     let wrapper = root.join("wrapper/git");
     write_executable(
         &wrapper,
-        &format!(
+        format!(
             "#!/bin/sh\nd='{}'/$$\nmkdir \"$d\"\npwd -P > \"$d/cwd\"\n\
              printf '%s\\n' \"$@\" > \"$d/argv\"\n/usr/bin/env > \"$d/env\"\n\
              exec '{}' \"$@\"\n",

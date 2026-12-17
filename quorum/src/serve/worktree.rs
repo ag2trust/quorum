@@ -3316,9 +3316,7 @@ mod tests {
     #[cfg(unix)]
     fn create_hanging_shim(dir: &Path) -> PathBuf {
         let shim = dir.join("git-hang");
-        std::fs::write(&shim, "#!/bin/sh\nexec sleep 3600\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&shim, "#!/bin/sh\nexec sleep 3600\n");
         shim
     }
 
@@ -4537,16 +4535,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn fetch_without_credentials_fails_fast_with_noninteractive_git() {
-        use std::os::unix::fs::PermissionsExt;
-
         let shim_dir = tempfile::tempdir().unwrap();
         let shim = shim_dir.path().join("git-credential-prompt");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &shim,
             "#!/bin/sh\nif [ \"$GIT_TERMINAL_PROMPT\" != 0 ] || [ \"$GIT_OPTIONAL_LOCKS\" != 0 ]; then exec sleep 3600; fi\nprintf 'authentication required\\n' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         // This fixture still requires a prompt failure in under two seconds,
         // but the parallel timing suite can take longer than 300ms to start
@@ -4811,9 +4805,7 @@ mod tests {
             "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *'{fail_on}'*) echo 'probe-boom' >&2; exit 128;; esac\nexec git \"$@\"\n",
             log.display()
         );
-        std::fs::write(&shim, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&shim, script);
         (shim, log)
     }
 
@@ -5104,8 +5096,8 @@ mod tests {
         );
         let hooks = base.join("planted-hooks");
         std::fs::create_dir(&hooks).unwrap();
-        crate::serve::hostile_git::write_executable(&hooks.join("pre-push"), &script);
-        crate::serve::hostile_git::write_executable(&repo.join(".git/hooks/pre-push"), &script);
+        crate::serve::hostile_git::write_executable(hooks.join("pre-push"), &script);
+        crate::serve::hostile_git::write_executable(repo.join(".git/hooks/pre-push"), &script);
         assert!(git_output(
             repo,
             &["config", "core.hooksPath", &hooks.to_string_lossy()]
@@ -5118,7 +5110,7 @@ mod tests {
     /// Remote-side hooks are the remote's own policy and still run.
     #[cfg(unix)]
     fn install_rejecting_pre_receive(bare: &Path, script: &str) {
-        crate::serve::hostile_git::write_executable(&bare.join("hooks/pre-receive"), script);
+        crate::serve::hostile_git::write_executable(bare.join("hooks/pre-receive"), script);
     }
 
     #[cfg(unix)]
@@ -5835,8 +5827,6 @@ mod tests {
 
     #[tokio::test]
     async fn force_with_lease_rejects_writer_racing_between_fetch_and_push() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let pr_head = "fix/raced-pr";
@@ -5879,15 +5869,13 @@ mod tests {
         .trim()
         .to_string();
         let shim = tmp.path().join("git-race");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &shim,
             format!(
                 "#!/bin/sh\ncase \" $* \" in *\" push \"*) \"{real_git}\" -C \"{}\" push origin HEAD:refs/heads/{pr_head} >/dev/null 2>&1 ;; esac\nexec \"{real_git}\" \"$@\"\n",
                 rival.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mgr =
             WorktreeManager::with_config(shim, Duration::from_secs(10), Duration::from_secs(10))
@@ -5906,8 +5894,6 @@ mod tests {
 
     #[tokio::test]
     async fn zero_lease_rejects_writer_racing_to_create_initial_branch() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let (repo, bare) = init_repo_with_bare_remote(tmp.path());
         let branch = "daemon/new-t12";
@@ -5947,15 +5933,13 @@ mod tests {
         .trim()
         .to_string();
         let shim = tmp.path().join("git-zero-race");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &shim,
             format!(
                 "#!/bin/sh\ncase \" $* \" in *\" push \"*) \"{real_git}\" -C \"{}\" push origin HEAD:refs/heads/{branch} >/dev/null 2>&1 ;; esac\nexec \"{real_git}\" \"$@\"\n",
                 rival.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mgr =
             WorktreeManager::with_config(shim, Duration::from_secs(10), Duration::from_secs(10))
                 .with_push_url(file_url(&bare));
@@ -6723,8 +6707,6 @@ mod tests {
     /// commands go through it; the fixture setup keeps using real `git`.
     #[cfg(unix)]
     fn identityless_git(base: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = base.join("empty-home");
         std::fs::create_dir(&home).unwrap();
         let global = base.join("empty-gitconfig");
@@ -6736,16 +6718,14 @@ mod tests {
         let real_git = String::from_utf8_lossy(&real_git.stdout).trim().to_string();
         assert!(!real_git.is_empty(), "locate real git");
         let shim = base.join("identityless-git");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &shim,
             format!(
                 "#!/bin/sh\nunset EMAIL\nHOME='{}' GIT_CONFIG_GLOBAL='{}' GIT_CONFIG_NOSYSTEM=1 exec '{real_git}' -c user.useConfigOnly=true \"$@\"\n",
                 home.display(),
                 global.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         shim
     }
 

@@ -3243,10 +3243,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(path, body);
     }
 
     #[cfg(unix)]
@@ -4392,8 +4389,6 @@ exec sleep 30
     #[cfg(unix)]
     #[tokio::test]
     async fn dormant_git_inspection_bounds_silent_and_continuous_processes() {
-        use std::os::unix::fs::PermissionsExt;
-
         for (name, body, expected, timeout) in [
             (
                 "silent-git",
@@ -4413,12 +4408,10 @@ exec sleep 30
             let fixture = dormant_fixture();
             let shim = fixture._dir.path().join(name);
             let pid_file = fixture._dir.path().join(format!("{name}.pid"));
-            std::fs::write(
+            crate::test_exec::write_executable(
                 &shim,
                 format!("#!/bin/sh\necho $$ > '{}'\n{body}\n", pid_file.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let wt_mgr =
                 WorktreeManager::with_config(shim, std::time::Duration::from_secs(60), timeout);
             let mut names = super::super::names::Pool::new_generated();

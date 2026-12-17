@@ -1315,19 +1315,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn branch_sync_gh_sets_gh_token_and_fails_before_spawn_without_one() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("fake-gh");
         let seen = dir.path().join("token");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &gh,
             format!(
                 "#!/bin/sh\nprintf '%s' \"$GH_TOKEN\" > '{}'\n",
                 seen.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut config = sync_test_config(
             dir.path().join("q.db"),
             dir.path().to_path_buf(),
@@ -2408,19 +2405,16 @@ mod tests {
     /// publication's `--state all --head` adoption lookup always sees none.
     #[cfg(unix)]
     fn write_gh(program: &Path, head: &str, state: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let log = program.with_extension("log");
         let closed = program.with_extension("closed");
-        std::fs::write(
+        crate::test_exec::write_executable(
             program,
             format!(
                 "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$1 $2\" in\n  'pr list') case \" $* \" in\n      *' open '*) if [ -f '{closed}' ]; then echo '[]'; else echo '[{{\"number\":42,\"title\":\"Branch sync\",\"headRefName\":\"sync/1\"}}]'; fi ;;\n      *) echo '[]' ;;\n    esac ;;\n  'pr create') echo 'https://github.test/owner/repo/pull/42' ;;\n  'pr view') echo '{{\"headRefName\":\"sync/1\",\"headRefOid\":\"{head}\",\"isCrossRepository\":false,\"baseRefName\":\"main\",\"state\":\"{state}\"}}' ;;\n  'pr close') touch '{closed}' ;;\n  *) exit 2 ;;\nesac\n",
                 log = log.display(),
                 closed = closed.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     #[cfg(unix)]

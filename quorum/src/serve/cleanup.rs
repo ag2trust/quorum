@@ -1196,22 +1196,17 @@ mod tests {
 
     #[tokio::test]
     async fn exact_open_pr_close_uses_bounded_cli_boundary() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("fake-gh");
         let log = dir.path().join("args");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$GH_TOKEN\" > '{}'\n",
                 log.display(),
                 dir.path().join("token").display()
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        );
         let source = Arc::new(crate::github_credentials::FakeCredentialSource::token(
             "cleanup-secret",
         ));
@@ -1236,7 +1231,6 @@ mod tests {
     #[tokio::test]
     async fn cleanup_pr_close_is_hardened_and_ignores_decoy_remotes() {
         use crate::serve::gh_port_support::{assert_hardened_call, decoy_repo, probing_recorder};
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let tripwire = crate::serve::hostile_git::Tripwire::new(&root);
@@ -1244,8 +1238,7 @@ mod tests {
         let recorder = probing_recorder("exit 0");
         let program = recorder.script().to_path_buf();
         let body = std::fs::read_to_string(&program).unwrap();
-        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&program, format!("#!/bin/sh\n{body}"));
         let credentials: Arc<dyn GithubCredentialSource> = Arc::new(
             crate::github_credentials::FakeCredentialSource::token("cleanup-e8"),
         );
@@ -1264,18 +1257,13 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_pr_close_credential_failure_spawns_no_gh() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("fake-gh");
         let marker = dir.path().join("invoked");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        );
         let credentials: Arc<dyn GithubCredentialSource> =
             Arc::new(crate::github_credentials::FakeCredentialSource::failing(
                 crate::github_credentials::GithubCredentialError::LookupFailed {

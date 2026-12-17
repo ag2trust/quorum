@@ -42,7 +42,7 @@ impl Fixture {
         let wrapper = root.path().join("bin/git");
         write_executable(
             &wrapper,
-            &format!(
+            format!(
                 "#!/bin/sh\n\
                  for arg in \"$@\"; do\n\
                  \x20 if [ \"$arg\" = index-pack ]; then\n\

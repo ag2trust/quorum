@@ -14,10 +14,11 @@
 //! `serve/agent.rs`.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -319,15 +320,13 @@ fn serve_launches_claude_worker_with_http_mcp_and_no_capability_in_argv() {
     seed_task(home.path(), "record the managed Claude argv");
     common::classify_open_tasks(home.path());
     let stub = scratch.path().join("agent-bin");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\n{}while IFS= read -r _line; do :; done\n",
             recording_prelude(&captures)
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let serve = Serve::spawn(serve_command(
         home.path(),
@@ -554,7 +553,7 @@ fn real_claude_worker_submits_work_over_http_agent_mcp() {
     // Tool-search deferral is disabled so the scripted model sees the quorum
     // tools directly instead of behind `ToolSearch`.
     let wrapper = scratch.path().join("agent-bin");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n{prelude}exec env CLAUDE_CONFIG_DIR='{config}' \
@@ -564,9 +563,7 @@ fn real_claude_worker_submits_work_over_http_agent_mcp() {
             config = claude_config.display(),
             base = api.base_url,
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let serve = Serve::spawn(serve_command(
         home.path(),
@@ -653,8 +650,7 @@ exit 1
         head = "c".repeat(40)
     );
     let path = dir.join("gh");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable::write_executable(&path, script);
 }
 
 /// One live initial-worker run: task 200 `working` without a PR, assigned to

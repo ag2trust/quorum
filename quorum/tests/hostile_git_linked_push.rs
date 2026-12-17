@@ -114,7 +114,7 @@ fn committing_agent(root: &Path, worktrees: &Path) -> PathBuf {
     let fake_agent = assert_cmd::cargo::cargo_bin("fake-agent");
     write_executable(
         &path,
-        &format!(
+        format!(
             "#!/bin/sh\n\
              case \"$PWD\" in '{worktrees}'/*) ;; *) exec '{fake_agent}' \"$@\" ;; esac\n\
              if [ ! -e '{marker}' ]; then\n\

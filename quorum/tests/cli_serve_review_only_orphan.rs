@@ -18,11 +18,11 @@
 //! - ReworkPushed is never rejected
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -129,7 +129,7 @@ impl ServeHandle {
         let sentinel_path = sentinel.path().to_string_lossy().to_string();
         let gh_shim = tempfile::tempdir().unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -158,9 +158,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -602,9 +600,7 @@ fn terminal_orphan_pr_reconciliation_ignores_incomplete_classification() {
 
         let unavailable_dir = tempfile::tempdir().unwrap();
         let unavailable_agent = unavailable_dir.path().join("unavailable-agent");
-        std::fs::write(&unavailable_agent, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&unavailable_agent, std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::write_executable::write_executable(&unavailable_agent, "#!/bin/sh\nexit 1\n");
         let names = write_named_pool(home.path(), &["Reviewer".into()]);
         let mergeability_cmd = format!("echo {pr_state}");
         let extra_args = ["--merge-mergeability-cmd", mergeability_cmd.as_str()];
