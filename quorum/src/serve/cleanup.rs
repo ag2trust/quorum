@@ -1195,22 +1195,17 @@ mod tests {
 
     #[tokio::test]
     async fn exact_open_pr_close_uses_bounded_cli_boundary() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("fake-gh");
         let log = dir.path().join("args");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$GH_TOKEN\" > '{}'\n",
                 log.display(),
                 dir.path().join("token").display()
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        );
         let source = Arc::new(crate::github_credentials::FakeCredentialSource::token(
             "cleanup-secret",
         ));
@@ -1261,18 +1256,13 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_pr_close_credential_failure_spawns_no_gh() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("fake-gh");
         let marker = dir.path().join("invoked");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        );
         let credentials: Arc<dyn GithubCredentialSource> =
             Arc::new(crate::github_credentials::FakeCredentialSource::failing(
                 crate::github_credentials::GithubCredentialError::LookupFailed {

@@ -4658,13 +4658,7 @@ esac
 "#,
             log = log_path.display()
         );
-        std::fs::write(&shim_path, shim_script).unwrap();
-        let out = std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&shim_path)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "chmod +x failed");
+        crate::test_exec::write_executable(&shim_path, shim_script);
 
         // Isolated QUORUM_HOME so parallel tests don't collide on ~/.quorum.
         let home = tempfile::tempdir().unwrap();
