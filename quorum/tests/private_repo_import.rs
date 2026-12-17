@@ -76,7 +76,7 @@ impl Fixture {
         let wrapper = root.path().join("bin/git");
         write_executable(
             &wrapper,
-            &format!(
+            format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> '{log}/calls'\n\
                  if [ \"$(/bin/cat '{ctrl}' 2>/dev/null)\" = enospc ]; then\n\

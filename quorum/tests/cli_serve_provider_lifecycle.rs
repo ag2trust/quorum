@@ -1,13 +1,13 @@
 //! Deterministic production-path coverage for mixed provider lifecycle routing.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use common::{wait_until, WaitState};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,12 +46,10 @@ fn install_tripwire_pre_push_hook(
 ) -> std::path::PathBuf {
     let tripwire = hook_dir.join("pre-push-ran");
     let installed = hook_dir.join("pre-push");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &installed,
         format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", tripwire.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     assert!(Command::new("git")
         .args([
             "-C",
@@ -151,7 +149,7 @@ fn rerouted_worker_config() -> String {
 
 fn write_dual_protocol_runner(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("dual-runner.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &path,
         r#"#!/bin/sh
 printf '%s|%s\n' "${QUORUM_AGENT:-none}" "$*" >> "$RUNNER_LOG"
@@ -169,13 +167,7 @@ else
   done
 fi
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     path
 }
 
@@ -861,7 +853,7 @@ impl Case {
             .unwrap();
         }
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -947,9 +939,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let codex_path = gh_shim.path().join("codex");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&runner, &codex_path).unwrap();
@@ -2617,7 +2607,7 @@ fn remediation_runtime_death_resumes_review_only_rework_without_reviewer_loop() 
     // Fail one remediation worker after accepting its turn, then keep the
     // exact replacement alive. This proves the recovery intent provisions
     // exactly one replacement instead of merely leaving the task in rework.
-    std::fs::write(
+    crate::write_executable::write_executable(
         case.home.path().join("dual-runner.sh"),
         r#"#!/bin/sh
 printf '%s|%s\n' "${QUORUM_AGENT:-none}" "$*" >> "$RUNNER_LOG"
@@ -2629,17 +2619,7 @@ fi
 IFS= read -r line
 while IFS= read -r line; do :; done
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            case.home.path().join("dual-runner.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    );
 
     case.done(
         &reviewer,
@@ -2731,7 +2711,7 @@ fn remediation_death_after_push_retains_rework_context() {
 
     // The first remediation worker exits without output; its exact replacement
     // remains alive while the PR head moves.
-    std::fs::write(
+    crate::write_executable::write_executable(
         case.home.path().join("dual-runner.sh"),
         r#"#!/bin/sh
 printf '%s|%s\n' "${QUORUM_AGENT:-none}" "$*" >> "$RUNNER_LOG"
@@ -2743,17 +2723,7 @@ fi
 IFS= read -r line
 while IFS= read -r line; do :; done
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            case.home.path().join("dual-runner.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    );
 
     case.done(
         &reviewer,

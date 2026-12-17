@@ -363,9 +363,7 @@ mod tests {
     use quorum_core::journal;
 
     fn write_executable(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(path, body);
     }
 
     /// Fake Claude binary: leaves a descendant in its process group, then

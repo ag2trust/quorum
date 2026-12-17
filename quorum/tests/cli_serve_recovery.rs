@@ -6,10 +6,10 @@
 //! workers are reconstructed separately. Other in-review tasks are left as-is
 //! so Phase 5b can provision a reviewer without re-executing the worker.
 
+#[path = "support/write_executable.rs"]
+mod write_executable;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -90,7 +90,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -139,9 +139,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -1385,16 +1383,10 @@ fn recovery_respawned_agent_dies_detected_by_tick_loop() {
     // Consume the initial stream-json turn before exiting. Exiting before the
     // daemon finishes that write races provisioning on fast Linux runners and
     // tests the spawn-failure poison budget instead of post-spawn death.
-    std::fs::write(
+    crate::write_executable::write_executable(
         &bad_agent,
         "#!/bin/sh\nIFS= read -r _turn\nsleep 1\nexit 0\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bad_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let mut handle = env.start_serve_with_agent_bin(&bad_agent.to_string_lossy());
 

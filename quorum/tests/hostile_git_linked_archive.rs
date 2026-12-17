@@ -49,7 +49,7 @@ fn capturing_agent(root: &Path, capture: &Path) -> std::path::PathBuf {
     let fake_agent = assert_cmd::cargo::cargo_bin("fake-agent");
     write_executable(
         &path,
-        &format!(
+        format!(
             "#!/bin/sh\n\
              if [ ! -e '{capture}' ]; then\n\
              \tcp -R \"$PWD\" '{capture}.tmp' && mv '{capture}.tmp' '{capture}'\n\

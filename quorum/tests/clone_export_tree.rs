@@ -415,7 +415,7 @@ fn export_timeout_is_retryable_and_leaves_no_staging_entry() {
     let slow_git = scene.root.path().join("slow-git");
     write_executable(
         &slow_git,
-        &format!(
+        format!(
             "#!/bin/sh\n\
              for arg in \"$@\"; do\n\
              \t[ \"$arg\" = archive ] && exec /bin/sleep 60\n\

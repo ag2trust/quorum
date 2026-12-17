@@ -46,7 +46,7 @@ fn local_profile_ignores_planted_operator_config_and_parent_environment() {
     let wrapper = root.join("wrapper/git");
     write_executable(
         &wrapper,
-        &format!(
+        format!(
             "#!/bin/sh\n/usr/bin/env > '{}'/\"$$\"\nexec '{}' \"$@\"\n",
             dumps.display(),
             real.display()

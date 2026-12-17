@@ -3822,7 +3822,7 @@ mod tests {
         let wrapper = root.join("bin/gh");
         write_executable(
             &wrapper,
-            &format!(
+            format!(
                 "#!/bin/sh\nexec /bin/sh '{}' \"$@\"\n",
                 recorder.script().display()
             ),
@@ -4185,7 +4185,6 @@ mod tests {
     #[cfg(unix)]
     impl FakeGh {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().display().to_string();
             let script = format!(
@@ -4225,8 +4224,7 @@ exit "$code"
 "#
             );
             let program = dir.path().join("fake-gh");
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_executable(&program, script);
             Self { dir, program }
         }
 

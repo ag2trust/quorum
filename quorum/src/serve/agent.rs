@@ -255,7 +255,7 @@ impl AgentProc {
             worktree: request.worktree.to_path_buf(),
             bare: config.claude_bare,
             allowed_tools: config.claude_allowed_tools.to_string(),
-            env_vars: request.environment.to_vec(),
+            env_vars: request.run_environment()?,
         };
         let (proc, gate) = match request.mode {
             LaunchMode::Normal => Self::spawn_configured_gated(
@@ -308,7 +308,7 @@ impl AgentProc {
             worktree: request.worktree.to_path_buf(),
             bare: config.claude_bare,
             allowed_tools: config.claude_allowed_tools.to_string(),
-            env_vars: request.environment.to_vec(),
+            env_vars: request.run_environment()?,
         };
         let mut proc = match request.mode {
             LaunchMode::Normal => Self::spawn_configured(
@@ -612,7 +612,32 @@ impl AgentProc {
         agent_bin: Option<&str>,
         agent_mcp: Option<AgentMcpServer>,
     ) -> std::io::Result<Self> {
-        Self::spawn_configured(spec, agent_bin, RestrictedMode::Planner, agent_mcp)
+        Self::spawn_planner_in(
+            spec,
+            agent_bin,
+            agent_mcp,
+            &crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+        )
+    }
+
+    /// [`Self::spawn_planner`] for a run in `workspace`. Its environment
+    /// ([`crate::serve::runner::RunWorkspace::environment`]) is applied after
+    /// the tool-less planner's coordination strip, so a clone-mode planner
+    /// keeps `QUORUM_REPO` (not a credential) and its discovery boundary.
+    pub fn spawn_planner_in(
+        spec: &AgentSpec,
+        agent_bin: Option<&str>,
+        agent_mcp: Option<AgentMcpServer>,
+        workspace: &crate::serve::runner::RunWorkspace<'_>,
+    ) -> std::io::Result<Self> {
+        let workspace_env = workspace.environment(&spec.worktree)?;
+        Self::spawn_configured_in(
+            spec,
+            agent_bin,
+            RestrictedMode::Planner,
+            agent_mcp,
+            &workspace_env,
+        )
     }
 
     fn spawn_configured(
@@ -620,6 +645,18 @@ impl AgentProc {
         agent_bin: Option<&str>,
         restricted: RestrictedMode,
         agent_mcp: Option<AgentMcpServer>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_configured_in(spec, agent_bin, restricted, agent_mcp, &[])
+    }
+
+    /// `workspace_env` is applied after every strip and before the shared
+    /// run policy, so no strip removes it and it cannot replace the policy.
+    fn spawn_configured_in(
+        spec: &AgentSpec,
+        agent_bin: Option<&str>,
+        restricted: RestrictedMode,
+        agent_mcp: Option<AgentMcpServer>,
+        workspace_env: &[(String, String)],
     ) -> std::io::Result<Self> {
         // Rendered before anything is built so a broken envelope or a
         // refused instruction file spawns nothing.
@@ -721,6 +758,9 @@ impl AgentProc {
         // daemon-home authority is stripped by the shared run policy below.
         if restricted == RestrictedMode::Planner && agent_mcp.is_none() {
             strip_coordination_env(&mut cmd);
+        }
+        for (k, v) in workspace_env {
+            cmd.env(k, v);
         }
         let run_env = crate::serve::runner::ManagedRunEnv::create()?;
         run_env.apply(&mut cmd);
@@ -1558,20 +1598,16 @@ mod tests {
     /// marker proving whether any process ran at all.
     #[cfg(unix)]
     fn recording_claude(dir: &std::path::Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let args_path = dir.join("claude-args");
         let fake = dir.join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\n\
                  while IFS= read -r _line; do :; done\n",
                 args_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (fake, args_path)
     }
 
@@ -1683,6 +1719,7 @@ mod tests {
         mode: LaunchMode,
     ) -> LaunchRequest<'a> {
         LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner: AgentKind::Claude,
             model: "claude-opus-4-6",
             effort: "high",
@@ -1772,7 +1809,6 @@ mod tests {
     #[tokio::test]
     async fn managed_mcp_claude_child_scrubs_ambient_authority() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -1813,7 +1849,7 @@ mod tests {
         // With HTTP MCP there is no stdio child: the managed provider process
         // itself is what must hold no ambient authority.
         let fake_claude = root.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_claude,
             format!(
                 "#!/bin/sh\n\\
@@ -1833,9 +1869,7 @@ mod tests {
                  while IFS= read -r _line; do :; done\n",
                 capture = capture.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut spec = classifier_spec(root.path(), true);
         spec.env_vars = managed_mcp_env();
@@ -2559,12 +2593,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_planner_run_envelope_survives_only_with_mcp() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let capture = tmp.path().join("env");
         let fake = tmp.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             format!(
                 r#"#!/bin/sh
@@ -2576,9 +2608,7 @@ while IFS= read -r _line; do :; done
 "#,
                 capture.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let envelope = vec![
             ("QUORUM_REPO".to_string(), "owner/repo".to_string()),
@@ -2663,20 +2693,16 @@ while IFS= read -r _line; do :; done
     #[cfg(unix)]
     #[tokio::test]
     async fn real_cli_invalid_flag_first_turn_exit_is_non_failover() {
-        use std::os::unix::fs::PermissionsExt;
-
         if !claude_available() {
             eprintln!("skipped: no claude binary on PATH");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
         let wrapper = tmp.path().join("claude-invalid-flag");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &wrapper,
             "#!/bin/sh\nexec claude --quorum-invalid-first-turn-flag \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         for attempt in 0..20 {
             let mut spec = classifier_spec(tmp.path(), true);

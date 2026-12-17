@@ -574,7 +574,7 @@ mod tests {
         let script = dir.join("git-logger");
         let argv = dir.join("argv.log");
         let stdin = dir.join("stdin.log");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{argv}'\n\
@@ -583,10 +583,7 @@ mod tests {
                 argv = argv.display(),
                 stdin = stdin.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (script, argv, stdin)
     }
 

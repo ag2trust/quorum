@@ -10,10 +10,10 @@
 //!
 //! Asserts task/event/error/agent-run state in the DB, not only console lines.
 
+#[path = "support/write_executable.rs"]
+mod write_executable;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -113,7 +113,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -158,9 +158,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut path_parts = Vec::new();
         if let Some(git_shim) = git_shim {
             path_parts.push(git_shim.display().to_string());
@@ -289,7 +287,7 @@ impl TestEnv {
         // Produces some stdout so it doesn't trigger the instant-death (poison)
         // path — we want it to go through the normal AgentFailed recovery path.
         let die_agent = home.path().join("die-agent.sh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &die_agent,
             "#!/bin/sh\n\
              # Read one line from stdin (the prompt) so the daemon sees a turn start\n\
@@ -299,13 +297,7 @@ impl TestEnv {
              printf '{\"type\":\"result\",\"result\":\"crash\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50},\"total_cost_usd\":0.001,\"num_turns\":1,\"duration_ms\":100,\"is_error\":false}\\n'\n\
              # Now exit — daemon will see EOF on stdin and detect death on next tick\n\
              exit 0\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&die_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         TestEnv {
             home,
@@ -725,15 +717,13 @@ fn explicit_retry_of_parked_rework_spawns_replacement_worker() {
 #[cfg(unix)]
 #[test]
 fn task_retry_reopens_live_zero_output_poison_budget_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new();
     seed_task(env.home.path(), "Live poison retry");
     let task_id = 1;
     let retry_ready = env.home.path().join("retry-ready");
     let agent = env.home.path().join("switchable-zero-output-agent.sh");
     let fake_agent = cargo_bin("fake-agent");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &agent,
         format!(
             "#!/bin/sh\n\
@@ -745,9 +735,7 @@ fn task_retry_reopens_live_zero_output_poison_budget_once() {
             retry_ready.display(),
             fake_agent.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut handle = env.start_serve_with_bin(&agent.to_string_lossy());
     assert!(
@@ -831,8 +819,6 @@ fn task_retry_reopens_live_zero_output_poison_budget_once() {
 #[cfg(unix)]
 #[test]
 fn task_retry_reopens_live_provisioning_poison_budget_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new();
     seed_task(env.home.path(), "Live provisioning poison retry");
     let task_id = 1;
@@ -843,7 +829,7 @@ fn task_retry_reopens_live_provisioning_poison_budget_once() {
         .unwrap()
         .trim()
         .to_string();
-    std::fs::write(
+    crate::write_executable::write_executable(
         &git_shim,
         format!(
             "#!/bin/sh\n\
@@ -856,9 +842,7 @@ fn task_retry_reopens_live_provisioning_poison_budget_once() {
             retry_ready.display(),
             real_git,
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let fake_agent = cargo_bin("fake-agent");
     let mut handle =

@@ -5,6 +5,8 @@
 //! `quorum_core::tasks::claim` function through a shared helper.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
@@ -2453,20 +2455,14 @@ fn depends_on_gates_claim_end_to_end() {
 #[cfg(unix)]
 fn write_gh_pr_state_shim(dir: &std::path::Path, response: &str) {
     let shim = dir.join("gh");
-    std::fs::write(
+    write_executable::write_executable(
         &shim,
         format!(
             // `auth token` is the local-default credential lookup; `pr view`
             // must then receive that token through GH_TOKEN.
             "#!/bin/sh\nif [ \"$*\" = \"auth token\" ]; then\n  echo shim-token\n  exit 0\nfi\nif [ -n \"$QUORUM_GH_ARGS_FILE\" ]; then\n  printf '%s\\n' \"$*\" > \"$QUORUM_GH_ARGS_FILE\"\nfi\n[ \"$GH_TOKEN\" = shim-token ] || exit 1\ncase \"$*\" in\n  *\"pr view\"*) echo '{response}' ;;\n  *) exit 1 ;;\nesac\n"
         ),
-    )
-    .unwrap();
-    let status = std::process::Command::new("chmod")
-        .args(["+x", shim.to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    );
 }
 
 #[cfg(unix)]
