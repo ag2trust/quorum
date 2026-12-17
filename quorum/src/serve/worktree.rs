@@ -1,6 +1,10 @@
 //! Serialized git worktree operations for agent isolation.
 
-use quorum_core::git::{git_command, set_empty_attr_source, ObjectFormat};
+#[cfg(test)]
+use quorum_core::git::PUSH_REJECTION_MAX_BYTES;
+use quorum_core::git::{
+    git_command, git_diagnostic, push_rejection, set_empty_attr_source, ObjectFormat,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,9 +16,6 @@ use tokio::sync::Mutex;
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_PIPE_LIMIT: usize = 1024 * 1024;
-// Push rejection text is persisted as a task park reason and event body. Keep
-// the complete error within the serving layer's provisioning-cause bound.
-const PUSH_REJECTION_MAX_BYTES: usize = 2048;
 /// Directory, beside the worktrees it holds, that teardown and startup GC
 /// move retired worktree directories into. Never a GC candidate itself.
 pub(crate) const RETIRED_DIR: &str = ".retired";
@@ -243,67 +244,6 @@ pub struct PublicationRefReconcileResult {
 struct GitPipeOutput {
     bytes: Vec<u8>,
     exceeded_limit: bool,
-}
-
-/// Render captured git output only when it is safe to carry into a durable
-/// diagnostic. Git output is untrusted process output: replacement-decoding
-/// malformed bytes would make an operator believe the captured text was exact,
-/// and SQLite text must never receive an embedded NUL.
-fn git_diagnostic(output: &[u8]) -> String {
-    match std::str::from_utf8(output) {
-        Ok(value) if !value.contains('\0') => value.trim().to_string(),
-        Ok(_) => "git output rejected: contains embedded NUL".into(),
-        Err(_) => "git output rejected: invalid UTF-8".into(),
-    }
-}
-
-fn truncate_utf8_prefix(value: &str, limit: usize) -> &str {
-    let mut end = limit.min(value.len());
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
-}
-
-fn truncate_utf8_suffix(value: &str, limit: usize) -> &str {
-    let mut start = value.len().saturating_sub(limit);
-    while !value.is_char_boundary(start) {
-        start += 1;
-    }
-    &value[start..]
-}
-
-/// Bound a durable diagnostic without discarding either the remote's headline
-/// or Git's final rejection summary.
-fn middle_truncate_git_output(value: &str, limit: usize) -> String {
-    const MARKER: &str = "\n…<middle truncated>…\n";
-    if value.len() <= limit {
-        return value.to_string();
-    }
-    if limit <= MARKER.len() {
-        return truncate_utf8_prefix(value, limit).to_string();
-    }
-    let head_limit = (limit - MARKER.len()) / 2;
-    let tail_limit = limit - MARKER.len() - head_limit;
-    format!(
-        "{}{}{}",
-        truncate_utf8_prefix(value, head_limit),
-        MARKER,
-        truncate_utf8_suffix(value, tail_limit)
-    )
-}
-
-/// Durable diagnostic for a rejected daemon push: git's and the remote's own
-/// rejection text (stderr). Daemon pushes run no repository hook, so stdout
-/// carries nothing worth recording.
-fn push_rejection(remote_ref: &str, new_branch: bool, stderr: &[u8]) -> String {
-    let target = if new_branch {
-        format!("daemon push to new branch {remote_ref} rejected:")
-    } else {
-        format!("daemon push to {remote_ref} rejected:")
-    };
-    let diagnostic = format!("{target}\nstderr:\n{}", git_diagnostic(stderr));
-    middle_truncate_git_output(&diagnostic, PUSH_REJECTION_MAX_BYTES)
 }
 
 async fn drain_git_pipe<R>(
