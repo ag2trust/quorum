@@ -463,7 +463,7 @@ fn remote_pre_receive_rejection_text_is_returned_without_a_hook_section() {
         fixture.seed(&repo, &head, &task_head_ref(TASK));
         let remote = fixture.handle(&hardened, &repo, config);
         write_executable(
-            &fixture.remote.join("hooks/pre-receive"),
+            fixture.remote.join("hooks/pre-receive"),
             "#!/bin/sh\necho 'REMOTE: FAIL known remote marker' >&2\nexit 1\n",
         );
         let errors = [
@@ -485,7 +485,7 @@ fn remote_pre_receive_rejection_text_is_returned_without_a_hook_section() {
         assert_eq!(fixture.remote_branch(PR_HEAD), Some(fixture.base.clone()));
 
         write_executable(
-            &fixture.remote.join("hooks/pre-receive"),
+            fixture.remote.join("hooks/pre-receive"),
             "#!/bin/sh\necho 'REMOTE: FAIL remote headline' >&2\ni=0\n\
              while [ \"$i\" -lt 4096 ]; do printf x >&2; i=$((i + 1)); done\n\
              echo >&2\necho 'REMOTE: FAIL remote tail' >&2\nexit 1\n",
@@ -716,7 +716,7 @@ fn racing_git(fixture: &Fixture, branch: &str, rival_sha: &str) -> PathBuf {
     let wrapper = fixture.path().join("bin/git");
     write_executable(
         &wrapper,
-        &format!(
+        format!(
             "#!/bin/sh\n\
              case \" $* \" in *\" push \"*)\n\
              \x20 if [ ! -e '{marker}' ]; then\n\
