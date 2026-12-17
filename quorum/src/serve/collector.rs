@@ -1719,6 +1719,7 @@ async fn spawn_and_run_classifier(
     };
     let launched = RunnerProc::launch(
         &LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner,
             model: &request.collector_model,
             effort: &request.collector_effort,

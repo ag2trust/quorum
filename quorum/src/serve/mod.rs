@@ -22349,6 +22349,7 @@ async fn feed_worker_turn(
 
         let launch = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: slot.process_kind(),
                 model,
                 effort,
@@ -27979,6 +27980,7 @@ async fn provision_reviewer_reserved(
     } else {
         runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: reviewer_runner,
                 model: &reviewer_model,
                 effort: &reviewer_effort,
@@ -30447,6 +30449,7 @@ async fn spawn_admitted_worker(
         }
     };
     let launch = runner::LaunchRequest {
+        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
         runner: resolved_runner,
         model: &resolved_model,
         effort: &resolved_effort,
@@ -32107,6 +32110,7 @@ async fn activate_reviewer_fallback(
         .as_ref()
         .map(|log| log.dir().to_string_lossy().into_owned());
     let launch = runner::LaunchRequest {
+        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
         runner: alternate_kind,
         model: &intent.pending_turn.model,
         effort: &intent.pending_turn.effort,
@@ -32838,6 +32842,7 @@ async fn activate_worker_fallback_with(
         Some(intent.capability_run_id.as_str()),
     );
     let launch = runner::LaunchRequest {
+        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
         runner: alternate_kind,
         model: &intent.pending_turn.model,
         effort: &intent.pending_turn.effort,
@@ -33161,6 +33166,7 @@ async fn resume_pending_fallbacks(
             Some(intent.capability_run_id.as_str()),
         );
         let launch = runner::LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner: kind,
             model: &intent.pending_turn.model,
             effort: &intent.pending_turn.effort,
@@ -36059,6 +36065,7 @@ async fn spawn_remediation_worker(
     let fresh_grok_handoff =
         remediation_kind == runner::AgentKind::Grok && launch_continuation_id.is_none();
     let launch = runner::LaunchRequest {
+        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
         runner: remediation_runner,
         model: &remediation_model,
         effort: &remediation_effort,
@@ -42413,6 +42420,7 @@ mod tests {
                 &config,
                 runner::AgentKind::Codex,
                 &runner::LaunchRequest {
+                    workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                     runner: runner::AgentKind::Codex,
                     model: "gpt-5.6-terra",
                     effort: "high",
@@ -42573,6 +42581,7 @@ mod tests {
                 &config,
                 runner::AgentKind::Codex,
                 &runner::LaunchRequest {
+                    workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                     runner: runner::AgentKind::Codex,
                     model: "gpt-5.6-terra",
                     effort: "high",
@@ -42748,6 +42757,7 @@ mod tests {
             &config,
             runner::AgentKind::Codex,
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
@@ -42810,6 +42820,7 @@ mod tests {
             &config,
             runner::AgentKind::Codex,
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
@@ -43393,6 +43404,7 @@ mod tests {
             proc: SlotProcess::running(
                 runner::RunnerProc::launch(
                     &runner::LaunchRequest {
+                        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                         runner: resolve_profile_runner(&assignment.runner).unwrap(),
                         model: &assignment.model,
                         effort: &assignment.effort,
@@ -47325,6 +47337,7 @@ mod tests {
         std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: resolve_profile_runner(&assignment.runner).unwrap(),
                 model: &assignment.model,
                 effort: &assignment.effort,
@@ -49553,6 +49566,7 @@ mod tests {
     ) -> runner::RunnerProc {
         runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "medium",
@@ -49654,6 +49668,7 @@ mod tests {
         let proc = runner::RunnerProc::launch_internal_worker(
             &runner::RunnerRequest {
                 launch: runner::LaunchRequest {
+                    workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                     runner: runner::AgentKind::Grok,
                     model: "grok-4.5",
                     effort: "high",
@@ -49931,6 +49946,7 @@ mod tests {
         };
         let resumed_proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",
@@ -50493,6 +50509,7 @@ mod tests {
         );
         let mut resumed = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",
@@ -51470,6 +51487,7 @@ printf '%s\n' '{"type":"end","stopReason":"EndTurn","sessionId":"grok-session-te
         )];
         let initial_request = runner::RunnerRequest {
             launch: runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",
@@ -51512,6 +51530,7 @@ printf '%s\n' '{"type":"end","stopReason":"EndTurn","sessionId":"grok-session-te
         )];
         let resumed = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",
@@ -51556,6 +51575,7 @@ printf '%s\n' '{"type":"end","stopReason":"EndTurn","sessionId":"grok-session-te
         );
         let resumed = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",
@@ -54034,6 +54054,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "medium",
@@ -55986,6 +56007,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
@@ -57200,6 +57222,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
@@ -71884,6 +71907,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             &config,
             runner::AgentKind::Grok,
             &runner::LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: runner::AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",

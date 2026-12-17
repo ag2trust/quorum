@@ -1203,6 +1203,159 @@ pub struct LaunchRequest<'a> {
     /// launch carrying a run capability without it is refused, so no managed
     /// run can bypass the agent MCP wiring check.
     pub managed: Option<ManagedLaunch<'a>>,
+    /// The local launcher's run spec for this run's workspace.
+    /// [`RunWorkspace::LINKED_WORKTREE`] is today's launch.
+    pub workspace: RunWorkspace<'a>,
+}
+
+impl LaunchRequest<'_> {
+    /// The launch environment followed by the workspace's environment
+    /// ([`RunWorkspace::environment`]), which therefore wins. Adapters pass
+    /// this, never `environment` alone, to their provider command.
+    pub fn run_environment(&self) -> std::io::Result<Vec<(String, String)>> {
+        let mut environment = self.environment.to_vec();
+        environment.extend(self.workspace.environment(self.worktree)?);
+        Ok(environment)
+    }
+}
+
+/// How the launcher mounts a run's workspace (sandboxed-workspace technical
+/// spec, "Workspace lifecycle" §3). The local launcher passes the mode across
+/// the seam and does not enforce it; an isolated launcher does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountMode {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// Clone mode's repository identity and discovery boundary for one run
+/// (spec, "No discovery outside the workspace" and §3's repository identity).
+#[derive(Debug, Clone, Copy)]
+pub struct CloneRunIdentity<'a> {
+    /// The configured `owner/name`, given as `QUORUM_REPO` and `GH_REPO`:
+    /// a clone-mode workspace has no remote to derive it from. Neither is a
+    /// credential.
+    pub repo: &'a str,
+    /// The daemon's empty directory: a read-only run's `GIT_DIR` is its
+    /// `.none`, a path that never exists.
+    pub empty: &'a quorum_core::git::EmptyDir,
+}
+
+/// The local launcher's run spec: the workspace's mount mode, the inputs
+/// directory of a read-only run, the export declaration of a writing run, and,
+/// for a clone-mode run, its repository identity. The constructors keep the
+/// combinations consistent: only a writing clone-mode run declares an export,
+/// so a read-only run never reaches the export command.
+#[derive(Debug, Clone, Copy)]
+pub struct RunWorkspace<'a> {
+    mount: MountMode,
+    inputs_dir: Option<&'a Path>,
+    #[cfg(unix)]
+    export: Option<&'a crate::serve::export::RunExport>,
+    clone: Option<CloneRunIdentity<'a>>,
+}
+
+impl<'a> RunWorkspace<'a> {
+    /// A linked-worktree run, today's launch for every role: writable, no
+    /// inputs directory, no export, and no added environment.
+    pub const LINKED_WORKTREE: RunWorkspace<'static> = RunWorkspace {
+        mount: MountMode::ReadWrite,
+        inputs_dir: None,
+        #[cfg(unix)]
+        export: None,
+        clone: None,
+    };
+
+    /// A writing role's clone-mode run, exported by `export` after its
+    /// process tree ends.
+    #[cfg(unix)]
+    #[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 12
+    pub fn clone_writer(
+        identity: CloneRunIdentity<'a>,
+        export: &'a crate::serve::export::RunExport,
+    ) -> Self {
+        Self {
+            mount: MountMode::ReadWrite,
+            inputs_dir: None,
+            export: Some(export),
+            clone: Some(identity),
+        }
+    }
+
+    /// A read-only role's clone-mode run over an exported tree, with the
+    /// daemon-written materials in `inputs_dir`. It has no export declaration.
+    #[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 13
+    pub fn clone_read_only(identity: CloneRunIdentity<'a>, inputs_dir: Option<&'a Path>) -> Self {
+        Self {
+            mount: MountMode::ReadOnly,
+            inputs_dir,
+            #[cfg(unix)]
+            export: None,
+            clone: Some(identity),
+        }
+    }
+
+    #[allow(dead_code)] // read by the isolated launcher's mounts
+    pub fn mount(&self) -> MountMode {
+        self.mount
+    }
+
+    #[allow(dead_code)] // read by the isolated launcher's mounts
+    pub fn inputs_dir(&self) -> Option<&'a Path> {
+        self.inputs_dir
+    }
+
+    #[cfg(unix)]
+    pub fn export(&self) -> Option<&'a crate::serve::export::RunExport> {
+        self.export
+    }
+
+    /// Variables a run in `workspace` receives on top of its launch
+    /// environment. None for a linked-worktree run. A clone-mode run gets
+    /// `GIT_CEILING_DIRECTORIES=<workspace parent>`, so git and the CLI's
+    /// own fallbacks (`paths::resolve_repo`, `paths::git_toplevel`) never
+    /// discover a repository enclosing `worktree_base`, plus `QUORUM_REPO`
+    /// and `GH_REPO`. A read-only run also gets `GIT_DIR=<state
+    /// dir>/empty/.none`, so no repository is found even in its workspace.
+    pub fn environment(&self, workspace: &Path) -> std::io::Result<Vec<(String, String)>> {
+        let Some(identity) = self.clone else {
+            return Ok(Vec::new());
+        };
+        let invalid =
+            |detail: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, detail);
+        if identity.repo.is_empty() {
+            return Err(invalid(
+                "clone-mode run has no configured repository".into(),
+            ));
+        }
+        let parent = workspace
+            .parent()
+            .filter(|_| workspace.is_absolute())
+            .and_then(Path::to_str)
+            .filter(|parent| !parent.is_empty())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "clone-mode workspace {} needs an absolute UTF-8 parent directory",
+                    workspace.display()
+                ))
+            })?;
+        let mut environment = vec![
+            ("GIT_CEILING_DIRECTORIES".to_string(), parent.to_string()),
+            ("QUORUM_REPO".to_string(), identity.repo.to_string()),
+            ("GH_REPO".to_string(), identity.repo.to_string()),
+        ];
+        if self.mount == MountMode::ReadOnly {
+            let git_dir = identity.empty.git_dir();
+            let git_dir = git_dir.to_str().ok_or_else(|| {
+                invalid(format!(
+                    "empty directory {} is not UTF-8",
+                    identity.empty.path().display()
+                ))
+            })?;
+            environment.push(("GIT_DIR".to_string(), git_dir.to_string()));
+        }
+        Ok(environment)
+    }
 }
 
 /// The managed role a capability-bearing launch is for, and where its launch
@@ -1655,19 +1808,27 @@ impl RunnerProc {
         }
     }
 
-    /// Clone mode's local launcher end of a writing run: kill and reap the
-    /// agent's process tree (a no-op kill after a natural exit), then run the
-    /// fixed export step into the run outbox. The export therefore runs after
-    /// every exit path, including a timeout or kill, and never while an agent
-    /// process can still write the workspace.
+    /// The local launcher's end of a run: kill and reap the agent's process
+    /// tree (a no-op kill after a natural exit), then, only when `workspace`
+    /// declares an export (a writing clone-mode run), run the fixed export
+    /// step into the run outbox. The export therefore runs after every exit
+    /// path, including a timeout or kill, and never while an agent process
+    /// can still write the workspace. A run with no declaration, such as
+    /// every read-only run, spawns no export command and reports `None`.
     #[cfg(unix)]
     #[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 12
-    pub async fn finish_with_export(
+    pub async fn finish(
         self,
-        export: &crate::serve::export::RunExport,
-    ) -> (Vec<CapturedOutput>, crate::serve::export::ExportReport) {
+        workspace: &RunWorkspace<'_>,
+    ) -> (
+        Vec<CapturedOutput>,
+        Option<crate::serve::export::ExportReport>,
+    ) {
         let evidence = self.kill_and_reap().await;
-        let report = export.run().await;
+        let report = match workspace.export() {
+            Some(export) => Some(export.run().await),
+            None => None,
+        };
         (evidence, report)
     }
 
@@ -2407,6 +2568,174 @@ pub(crate) fn assert_run_private_gh_config(captured: &str, ambient: &str) {
     );
 }
 
+/// Runtime fixture for the clone-mode discovery boundary (sandboxed-workspace
+/// implementation plan §13, "Enclosing repository" and "Restricted spawn"):
+/// `worktree_base` sits inside a decoy repository whose `origin` names a decoy
+/// slug, as the startup check would refuse. A provider stand-in records the
+/// run's environment, `git rev-parse --show-toplevel`, and `quorum init`,
+/// which resolves the repository (`paths::resolve_repo`) and writes the repo
+/// skill only where `paths::git_toplevel` finds a checkout.
+#[cfg(test)]
+pub(crate) mod discovery_probe {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) const REPO: &str = "owner/name";
+    pub(crate) const DECOY_REPO: &str = "decoy/decoy";
+
+    pub(crate) struct Scene {
+        root: tempfile::TempDir,
+        pub(crate) decoy: PathBuf,
+        pub(crate) worktree_base: PathBuf,
+        pub(crate) empty: quorum_core::git::EmptyDir,
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        crate::serve::hostile_git::git(dir, args);
+    }
+
+    impl Scene {
+        pub(crate) fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let root_path = root.path().canonicalize().unwrap();
+            let decoy = root_path.join("decoy");
+            std::fs::create_dir(&decoy).unwrap();
+            git(&decoy, &["init", "-q"]);
+            git(
+                &decoy,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("git@github.com:{DECOY_REPO}.git"),
+                ],
+            );
+            let worktree_base = decoy.join("worktrees");
+            std::fs::create_dir(&worktree_base).unwrap();
+            let state = root_path.join("state");
+            std::fs::create_dir(&state).unwrap();
+            let empty = quorum_core::git::EmptyDir::ensure(&state).unwrap();
+            Self {
+                root,
+                decoy,
+                worktree_base,
+                empty,
+            }
+        }
+
+        pub(crate) fn identity(&self) -> super::CloneRunIdentity<'_> {
+            super::CloneRunIdentity {
+                repo: REPO,
+                empty: &self.empty,
+            }
+        }
+
+        /// An exported tree: files, no `.git`.
+        pub(crate) fn exported_tree(&self, name: &str) -> PathBuf {
+            let tree = self.worktree_base.join(name);
+            std::fs::create_dir(&tree).unwrap();
+            std::fs::write(tree.join("README.md"), "exported\n").unwrap();
+            tree
+        }
+
+        /// A writing role's self-contained clone.
+        pub(crate) fn clone_workspace(&self, name: &str) -> PathBuf {
+            let tree = self.exported_tree(name);
+            git(&tree, &["init", "-q"]);
+            tree
+        }
+
+        /// A provider stand-in for case `name`. It ignores its argv, reads at
+        /// most the one initial turn line from stdin (Claude feeds one; Codex
+        /// has none), and exits after recording; the `env` file appears last.
+        pub(crate) fn probe(&self, name: &str) -> Probe {
+            let dir = self.root.path().join(format!("probe-{name}"));
+            std::fs::create_dir(&dir).unwrap();
+            let quorum = crate::serve::collector::package_bin("quorum");
+            let script = dir.join("provider");
+            // Written by a child process, never through a descriptor this
+            // process holds while other test threads fork (ETXTBSY).
+            crate::serve::hostile_git::write_executable(
+                &script,
+                &format!(
+                    "#!/bin/sh\n\
+                     out='{out}'\n\
+                     IFS= read -r _turn || :\n\
+                     git rev-parse --show-toplevel > \"$out/toplevel\" 2>/dev/null\n\
+                     echo $? > \"$out/toplevel.code\"\n\
+                     QUORUM_HOME=\"$out/home\" '{quorum}' init > \"$out/init.json\" 2> \"$out/init.err\"\n\
+                     echo $? > \"$out/init.code\"\n\
+                     env > \"$out/env.tmp\"\n\
+                     mv \"$out/env.tmp\" \"$out/env\"\n",
+                    out = dir.display(),
+                    quorum = quorum.display(),
+                ),
+            );
+            Probe { dir, script }
+        }
+
+        pub(crate) fn decoy_skill_written(&self) -> bool {
+            self.decoy.join(".claude").exists()
+        }
+    }
+
+    pub(crate) struct Probe {
+        dir: PathBuf,
+        pub(crate) script: PathBuf,
+    }
+
+    pub(crate) struct Report {
+        pub(crate) env: BTreeMap<String, String>,
+        /// `None` when `git rev-parse --show-toplevel` failed.
+        pub(crate) toplevel: Option<PathBuf>,
+        pub(crate) init_code: String,
+        pub(crate) init: serde_json::Value,
+        dir: PathBuf,
+    }
+
+    impl Report {
+        /// The database path `quorum init` resolved for `repo`.
+        pub(crate) fn db_for(&self, repo: &str) -> String {
+            self.dir
+                .join("home/repos")
+                .join(repo.replace('/', "__"))
+                .join("quorum.db")
+                .display()
+                .to_string()
+        }
+    }
+
+    impl Probe {
+        pub(crate) async fn report(&self) -> Report {
+            let env_file = self.dir.join("env");
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while !env_file.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the provider probe did not finish");
+            let read = |name: &str| std::fs::read_to_string(self.dir.join(name)).unwrap();
+            let env = read("env")
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            let toplevel = (read("toplevel.code").trim() == "0")
+                .then(|| PathBuf::from(read("toplevel").trim()));
+            let init = serde_json::from_str(&read("init.json"))
+                .unwrap_or_else(|_| serde_json::json!({ "stderr": read("init.err") }));
+            Report {
+                env,
+                toplevel,
+                init_code: read("init.code").trim().to_string(),
+                init,
+                dir: self.dir.clone(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2778,6 +3107,7 @@ mod tests {
 
     fn mcp_request<'a>(mode: LaunchMode, environment: &'a [(String, String)]) -> LaunchRequest<'a> {
         LaunchRequest {
+            workspace: RunWorkspace::LINKED_WORKTREE,
             runner: AgentKind::Codex,
             model: "gpt-5.6-terra",
             effort: "high",
@@ -2937,6 +3267,7 @@ mod tests {
         ];
         for (index, (model, role, environment, missing)) in cases.iter().enumerate() {
             let request = LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
@@ -3269,6 +3600,7 @@ mod tests {
         let runner = recording_runner(dir.path());
         let environment = vec![("QUORUM_ADAPTER_TEST".into(), "gated-claude-env".into())];
         let request = LaunchRequest {
+            workspace: RunWorkspace::LINKED_WORKTREE,
             runner: AgentKind::Claude,
             model: "claude-sonnet-5",
             effort: "high",
@@ -3368,6 +3700,7 @@ mod tests {
             let runner = recording_runner(dir.path());
             let environment = vec![("QUORUM_ADAPTER_TEST".into(), "must-not-run".into())];
             let request = LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
@@ -3430,6 +3763,7 @@ mod tests {
             std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
             let environment = Vec::new();
             let request = LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
@@ -3488,6 +3822,7 @@ mod tests {
             let environment = Vec::new();
             let cfg = gate_config(runner.to_str().unwrap());
             let make_request = || LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::for_model(model).unwrap(),
                 model,
                 effort: "high",
@@ -3570,6 +3905,7 @@ mod tests {
         let claude_environment = vec![("QUORUM_ADAPTER_TEST".into(), "claude-env".into())];
         let mut claude = launch_recording_runner(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Claude,
                 model: "claude-sonnet-5",
                 effort: "high",
@@ -3625,6 +3961,7 @@ mod tests {
         let codex_environment = vec![("QUORUM_ADAPTER_TEST".into(), "codex-env".into())];
         let mut codex = launch_recording_runner(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "medium",
@@ -3668,6 +4005,7 @@ mod tests {
             let grok_environment = vec![("QUORUM_ADAPTER_TEST".into(), "grok-env".into())];
             let mut grok = launch_recording_runner(
                 &LaunchRequest {
+                    workspace: RunWorkspace::LINKED_WORKTREE,
                     runner: AgentKind::for_model(model).unwrap(),
                     model,
                     effort: "high",
@@ -3720,6 +4058,7 @@ mod tests {
         let claude_session = "00000000-0000-4000-8000-000000000042";
         let mut claude = launch_recording_runner(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Claude,
                 model: "claude-sonnet-5",
                 effort: "high",
@@ -3789,6 +4128,7 @@ mod tests {
         codex_environment.push(("QUORUM_ADAPTER_TEST".into(), "managed-codex".into()));
         let mut codex = launch_recording_runner(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
@@ -3853,6 +4193,7 @@ mod tests {
         grok_environment.push(("GROK_HOME".into(), original_grok_home.display().to_string()));
         let mut grok = launch_recording_runner(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Grok,
                 model: "grok-4.5",
                 effort: "high",
@@ -3982,6 +4323,7 @@ mod tests {
             let environment = vec![("GROK_HOME".into(), grok_home.display().to_string())];
             let mut proc = launch_recording_runner(
                 &LaunchRequest {
+                    workspace: RunWorkspace::LINKED_WORKTREE,
                     runner: expected_kind,
                     model,
                     effort: "low",
@@ -4051,6 +4393,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let error = match RunnerProc::launch(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Claude,
                 model: "unknown-runner-model",
                 effort: "low",
@@ -4087,6 +4430,7 @@ mod tests {
     ) -> Vec<(&'static str, RunnerFailure)> {
         let dir = tempfile::tempdir().unwrap();
         let request = |mode| LaunchRequest {
+            workspace: RunWorkspace::LINKED_WORKTREE,
             runner,
             model,
             effort: "custom_effort",
@@ -4215,6 +4559,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let error = match RunnerProc::launch(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "medium",
@@ -4291,6 +4636,7 @@ mod tests {
         let executable = recording_runner(dir.path());
         let mut proc = launch_recording_runner(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
@@ -4320,6 +4666,7 @@ mod tests {
 
         let error = match RunnerProc::launch(
             &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Codex,
                 model: "gpt-5.6-terra",
                 effort: "high",
@@ -4640,5 +4987,268 @@ mod tests {
             captured.last(),
             Some(CapturedOutput::Stderr(line)) if line.len() == DIAGNOSTIC_LINE_BYTES
         ));
+    }
+}
+
+/// The local launcher's run spec and the clone-mode run environment
+/// (sandboxed-workspace implementation plan §13).
+#[cfg(test)]
+mod run_workspace_tests {
+    use super::discovery_probe::{Scene, DECOY_REPO, REPO};
+    use super::*;
+    use crate::serve::export::{test_hook, ExportDeclaration, RunExport, RunOutbox};
+    use std::collections::BTreeMap;
+
+    fn env_of(pairs: Vec<(String, String)>) -> BTreeMap<String, String> {
+        let map: BTreeMap<String, String> = pairs.iter().cloned().collect();
+        assert_eq!(map.len(), pairs.len(), "duplicate names: {pairs:?}");
+        map
+    }
+
+    fn expected(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn writer_export(scene: &Scene, workspace: &Path, run_id: &str) -> RunExport {
+        RunExport {
+            workspace: workspace.to_path_buf(),
+            outbox: RunOutbox::create(scene.empty.state_dir(), run_id).unwrap(),
+            declaration: ExportDeclaration::new("quorum/task-7", vec!["a".repeat(40)]).unwrap(),
+            git: "git".into(),
+            parent_env: std::env::vars_os().collect(),
+            timeout: crate::serve::export::EXPORT_TIMEOUT,
+        }
+    }
+
+    /// The exact variables each kind of run adds, from the run spec alone.
+    #[test]
+    fn workspace_environment_is_exact_per_role() {
+        let scene = Scene::new();
+        let ws = scene.worktree_base.join("ws");
+        let base = scene.worktree_base.to_str().unwrap();
+        let none = scene.empty.git_dir();
+        let none = none.to_str().unwrap();
+
+        // Linked worktree, every role today: nothing added.
+        let linked = RunWorkspace::LINKED_WORKTREE;
+        assert_eq!(linked.mount(), MountMode::ReadWrite);
+        assert!(linked.inputs_dir().is_none() && linked.export().is_none());
+        assert!(linked.environment(&ws).unwrap().is_empty());
+
+        // Writing clone-mode run: ceiling and identity, its own `.git` stays
+        // discoverable (no GIT_DIR), and it declares an export.
+        let export = writer_export(&scene, &ws, "run-writer");
+        let writer = RunWorkspace::clone_writer(scene.identity(), &export);
+        assert_eq!(writer.mount(), MountMode::ReadWrite);
+        assert!(writer.inputs_dir().is_none());
+        assert!(writer.export().is_some());
+        assert_eq!(
+            env_of(writer.environment(&ws).unwrap()),
+            expected(&[
+                ("GIT_CEILING_DIRECTORIES", base),
+                ("QUORUM_REPO", REPO),
+                ("GH_REPO", REPO),
+            ])
+        );
+
+        // Read-only clone-mode run (reviewer, review-only, continuation
+        // reviewer, planner): also GIT_DIR at the nonexistent `.none`, the
+        // inputs directory, and no export declaration.
+        let inputs = scene.empty.state_dir().join("runs/r1/inputs");
+        for inputs_dir in [Some(inputs.as_path()), None] {
+            let read_only = RunWorkspace::clone_read_only(scene.identity(), inputs_dir);
+            assert_eq!(read_only.mount(), MountMode::ReadOnly);
+            assert_eq!(read_only.inputs_dir(), inputs_dir);
+            assert!(read_only.export().is_none());
+            assert_eq!(
+                env_of(read_only.environment(&ws).unwrap()),
+                expected(&[
+                    ("GIT_CEILING_DIRECTORIES", base),
+                    ("QUORUM_REPO", REPO),
+                    ("GH_REPO", REPO),
+                    ("GIT_DIR", none),
+                ])
+            );
+        }
+        assert!(!Path::new(none).exists());
+    }
+
+    #[test]
+    fn workspace_environment_refuses_an_unbounded_or_anonymous_run() {
+        let scene = Scene::new();
+        let read_only = RunWorkspace::clone_read_only(scene.identity(), None);
+        for workspace in ["relative/ws", "/"] {
+            let error = read_only.environment(Path::new(workspace)).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{workspace}"
+            );
+        }
+        let anonymous = RunWorkspace::clone_read_only(
+            CloneRunIdentity {
+                repo: "",
+                empty: &scene.empty,
+            },
+            None,
+        );
+        assert!(anonymous
+            .environment(&scene.worktree_base.join("ws"))
+            .is_err());
+    }
+
+    /// The workspace layer comes last, so a launch environment cannot
+    /// replace the discovery boundary or the repository identity.
+    #[test]
+    fn run_environment_appends_the_workspace_layer_last() {
+        let scene = Scene::new();
+        let ws = scene.exported_tree("review");
+        let launch_env = vec![
+            ("QUORUM_REPO".to_string(), DECOY_REPO.to_string()),
+            (
+                "GIT_DIR".to_string(),
+                scene.decoy.join(".git").display().to_string(),
+            ),
+            ("HARMLESS".to_string(), "kept".to_string()),
+        ];
+        let mut request = LaunchRequest {
+            workspace: RunWorkspace::LINKED_WORKTREE,
+            runner: AgentKind::Codex,
+            model: "gpt-5.6-terra",
+            effort: "high",
+            worktree: &ws,
+            prompt: "p",
+            environment: &launch_env,
+            mode: LaunchMode::Normal,
+            continuation_id: None,
+            managed: None,
+        };
+        assert_eq!(request.run_environment().unwrap(), launch_env);
+        request.workspace = RunWorkspace::clone_read_only(scene.identity(), None);
+        let got = request.run_environment().unwrap();
+        assert_eq!(&got[..launch_env.len()], &launch_env[..]);
+        let effective: BTreeMap<_, _> = got.into_iter().collect();
+        assert_eq!(effective["QUORUM_REPO"], REPO);
+        assert_eq!(
+            effective["GIT_DIR"],
+            scene.empty.git_dir().display().to_string()
+        );
+        assert_eq!(effective["HARMLESS"], "kept");
+    }
+
+    async fn probe_run(
+        scene: &Scene,
+        name: &str,
+        worktree: &Path,
+        workspace: RunWorkspace<'_>,
+    ) -> (super::discovery_probe::Report, RunnerProc) {
+        let probe = scene.probe(name);
+        let executable = probe.script.to_str().unwrap().to_string();
+        let request = LaunchRequest {
+            workspace,
+            runner: AgentKind::Codex,
+            model: "gpt-5.6-terra",
+            effort: "high",
+            worktree,
+            prompt: "probe the run environment",
+            environment: &[],
+            mode: LaunchMode::Normal,
+            continuation_id: None,
+            managed: None,
+        };
+        let config = AdapterConfig {
+            executable: Some(&executable),
+            claude_bare: true,
+            claude_allowed_tools: "Bash,Read",
+            codex_sandbox: "read-only",
+            grok: Default::default(),
+            external: None,
+        };
+        let proc = RunnerProc::launch(&request, &config).await.unwrap();
+        (probe.report().await, proc)
+    }
+
+    /// Plan §13 "Enclosing repository" with the startup check bypassed:
+    /// `worktree_base` is inside a decoy repository. A read-only run's
+    /// `git rev-parse --show-toplevel` and the CLI's `git_toplevel` find no
+    /// repository, and `resolve_repo` takes the configured slug from
+    /// `QUORUM_REPO`. A writing run finds only its own clone. The launcher
+    /// spawns the export command for the writer alone.
+    #[tokio::test]
+    async fn read_only_run_under_an_enclosing_repository_discovers_nothing() {
+        let scene = Scene::new();
+
+        let review = scene.exported_tree("review-pr-9");
+        let inputs = scene.empty.state_dir().join("inputs-r1");
+        let read_only = RunWorkspace::clone_read_only(scene.identity(), Some(&inputs));
+        let (report, proc) = probe_run(&scene, "read-only", &review, read_only).await;
+        assert_eq!(report.toplevel, None, "a read-only run found a repository");
+        assert_eq!(report.init_code, "0", "{}", report.init);
+        assert_eq!(report.init["db"], report.db_for(REPO), "{}", report.init);
+        assert!(!scene.decoy_skill_written(), "git_toplevel found the decoy");
+        assert_eq!(
+            report.env.get("GIT_DIR"),
+            Some(&scene.empty.git_dir().display().to_string())
+        );
+        assert_eq!(
+            report
+                .env
+                .get("GIT_CEILING_DIRECTORIES")
+                .map(String::as_str),
+            scene.worktree_base.to_str()
+        );
+        assert_eq!(
+            report.env.get("QUORUM_REPO").map(String::as_str),
+            Some(REPO)
+        );
+        assert_eq!(report.env.get("GH_REPO").map(String::as_str), Some(REPO));
+        for credential in MANAGED_RUN_REMOVED_ENV {
+            assert!(
+                !report.env.contains_key(*credential),
+                "{credential} reached the run"
+            );
+        }
+        let spawns = test_hook::export_spawns();
+        let (_evidence, export) = proc.finish(&read_only).await;
+        assert!(export.is_none(), "a read-only run reported an export");
+        assert_eq!(
+            test_hook::export_spawns(),
+            spawns,
+            "a read-only run spawned the export"
+        );
+        assert!(!scene.empty.git_dir().exists());
+
+        // A writing clone-mode run: its own clone is the repository, never
+        // the enclosing one, and no GIT_DIR redirects it.
+        let task = scene.clone_workspace("task-7");
+        let export = writer_export(&scene, &task, "run-writer");
+        let writer = RunWorkspace::clone_writer(scene.identity(), &export);
+        let (report, proc) = probe_run(&scene, "writer", &task, writer).await;
+        assert_eq!(report.toplevel.as_deref(), Some(task.as_path()));
+        assert_eq!(report.init["db"], report.db_for(REPO), "{}", report.init);
+        assert!(!report.env.contains_key("GIT_DIR"));
+        assert_eq!(report.env.get("GH_REPO").map(String::as_str), Some(REPO));
+        let (_evidence, export) = proc.finish(&writer).await;
+        assert!(export.is_some(), "a writing run declares an export");
+        assert_eq!(test_hook::export_spawns(), spawns + 1);
+
+        // Control: the same tree launched as today's linked-worktree run
+        // discovers the decoy, which is what the clone-mode boundary removes.
+        let control = scene.exported_tree("linked-control");
+        let (report, proc) =
+            probe_run(&scene, "linked", &control, RunWorkspace::LINKED_WORKTREE).await;
+        assert_eq!(report.toplevel.as_deref(), Some(scene.decoy.as_path()));
+        for name in ["GIT_DIR", "GIT_CEILING_DIRECTORIES", "GH_REPO"] {
+            assert!(
+                !report.env.contains_key(name),
+                "{name} added to a linked run"
+            );
+        }
+        let (_evidence, export) = proc.finish(&RunWorkspace::LINKED_WORKTREE).await;
+        assert!(export.is_none());
+        assert_eq!(test_hook::export_spawns(), spawns + 1);
     }
 }

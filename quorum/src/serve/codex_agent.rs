@@ -227,7 +227,7 @@ impl CodexProc {
                 config.codex_sandbox,
                 request.worktree,
                 request.prompt,
-                request.environment,
+                &request.run_environment()?,
                 request.agent_mcp_server(),
                 config.executable,
             );
@@ -238,7 +238,7 @@ impl CodexProc {
             sandbox: config.codex_sandbox.to_string(),
             worktree: request.worktree.to_path_buf(),
             prompt: request.prompt.to_string(),
-            env_vars: request.environment.to_vec(),
+            env_vars: request.run_environment()?,
         };
         match request.mode {
             LaunchMode::Normal => {
@@ -279,7 +279,7 @@ impl CodexProc {
                 sandbox: config.codex_sandbox.to_string(),
                 worktree: request.worktree.to_path_buf(),
                 prompt: request.prompt.to_string(),
-                env_vars: request.environment.to_vec(),
+                env_vars: request.run_environment()?,
             };
             let args = match request.mode {
                 LaunchMode::Normal => exec_args_configured(&spec, request.agent_mcp_server()),
@@ -290,7 +290,7 @@ impl CodexProc {
         Self::spawn_gated_command(
             config.executable.unwrap_or("codex"),
             args,
-            request.environment,
+            &request.run_environment()?,
             worktree,
         )
     }
@@ -409,6 +409,25 @@ impl CodexProc {
         codex_bin: Option<&str>,
         agent_mcp: Option<AgentMcpServer>,
     ) -> std::io::Result<Self> {
+        Self::spawn_planner_in(
+            spec,
+            codex_bin,
+            agent_mcp,
+            &crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+        )
+    }
+
+    /// [`Self::spawn_planner`] for a run in `workspace`. Its environment
+    /// ([`crate::serve::runner::RunWorkspace::environment`]) is applied after
+    /// the tool-less planner's coordination strip, so a clone-mode planner
+    /// keeps `QUORUM_REPO` (not a credential) and its discovery boundary.
+    pub fn spawn_planner_in(
+        spec: &CodexSpec,
+        codex_bin: Option<&str>,
+        agent_mcp: Option<AgentMcpServer>,
+        workspace: &crate::serve::runner::RunWorkspace<'_>,
+    ) -> std::io::Result<Self> {
+        let workspace_env = workspace.environment(&spec.worktree)?;
         let bin = codex_bin.unwrap_or("codex");
         let mut cmd = Command::new(bin);
         cmd.args(planner_exec_args_configured(spec, agent_mcp));
@@ -421,6 +440,9 @@ impl CodexProc {
         // process environment into the stdio MCP child.
         if agent_mcp.is_none() {
             strip_planner_coordination_env(&mut cmd);
+        }
+        for (k, v) in &workspace_env {
+            cmd.env(k, v);
         }
         let run_env = crate::serve::runner::ManagedRunEnv::create()?;
         run_env.apply(&mut cmd);

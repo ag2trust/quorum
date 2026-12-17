@@ -453,6 +453,7 @@ pub async fn spawn_arbiter(
             AgentKind::External => {
                 RunnerProc::launch_restricted_until(
                     &LaunchRequest {
+                        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                         runner: AgentKind::External,
                         model,
                         effort,

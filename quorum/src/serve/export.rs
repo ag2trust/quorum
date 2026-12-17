@@ -4,7 +4,8 @@
 //!
 //! Plumbing only: nothing consumes the bundle yet, and no lifecycle path
 //! creates an outbox or runs an export. The launcher boundary is
-//! [`crate::serve::runner::RunnerProc::finish_with_export`].
+//! [`crate::serve::runner::RunnerProc::finish`], which runs the export only
+//! for a run spec that declares one: a read-only run never spawns it.
 //!
 //! # Outbox
 //!
@@ -249,6 +250,8 @@ impl RunExport {
             .process_group(0);
         let mut command = tokio::process::Command::from(command);
         command.kill_on_drop(true);
+        #[cfg(test)]
+        test_hook::record_export_spawn();
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -337,6 +340,26 @@ pub(crate) struct ExportReport {
 impl ExportReport {
     pub(crate) fn succeeded(&self) -> bool {
         self.status == ExportStatus::Exited(0)
+    }
+}
+
+/// The local launcher's test hook: how many export commands this thread has
+/// spawned. Tokio tests run on one thread, so a test reads only its own
+/// launches.
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static EXPORT_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_export_spawn() {
+        EXPORT_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    }
+
+    pub(crate) fn export_spawns() -> usize {
+        EXPORT_SPAWNS.with(Cell::get)
     }
 }
 
@@ -447,7 +470,10 @@ mod tests {
     use crate::serve::hostile_git::{
         fixture_git, git, plant_hooks, plant_parent_env, real_git, write_executable, Tripwire,
     };
-    use crate::serve::runner::{AdapterConfig, AgentKind, LaunchMode, LaunchRequest, RunnerProc};
+    use crate::serve::runner::{
+        AdapterConfig, AgentKind, CloneRunIdentity, LaunchMode, LaunchRequest, MountMode,
+        RunWorkspace, RunnerProc,
+    };
     use quorum_core::bundle::{parse_header, BundleHeader, BundleVersion};
     use quorum_core::git::{HardenedGit, ObjectFormat, WorkspaceMode};
     use quorum_core::private_repo::workspace::{Identity, SeedTarget, SeedVariant};
@@ -592,6 +618,7 @@ mod tests {
         let fake = fake.to_str().unwrap().to_string();
         RunnerProc::launch(
             &LaunchRequest {
+                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
                 runner: AgentKind::Claude,
                 model: "claude-sonnet-5",
                 effort: "high",
@@ -631,8 +658,23 @@ mod tests {
         .await
         .expect("fake_agent did not exit after committing");
         assert!(status.success(), "fake_agent commit failed: {status}");
-        let (_evidence, report) = proc.finish_with_export(export).await;
-        report
+        finish_writer(proc, export).await
+    }
+
+    /// Finish a writing clone-mode run through the launcher boundary.
+    async fn finish_writer(proc: RunnerProc, export: &RunExport) -> ExportReport {
+        let state = tempfile::tempdir().unwrap();
+        let empty = quorum_core::git::EmptyDir::ensure(state.path()).unwrap();
+        let identity = CloneRunIdentity {
+            repo: "owner/repo",
+            empty: &empty,
+        };
+        let workspace = RunWorkspace::clone_writer(identity, export);
+        assert_eq!(workspace.mount(), MountMode::ReadWrite);
+        let spawns = test_hook::export_spawns();
+        let (_evidence, report) = proc.finish(&workspace).await;
+        assert_eq!(test_hook::export_spawns(), spawns + 1, "one export per run");
+        report.expect("a writing run declares an export")
     }
 
     #[tokio::test]
@@ -697,7 +739,7 @@ mod tests {
             "agent exited on its own"
         );
 
-        let (_evidence, report) = proc.finish_with_export(&export).await;
+        let report = finish_writer(proc, &export).await;
         let header = read_header(&report, &export);
         assert_eq!(header.tip, tip);
         assert_eq!(header.prerequisites, vec![scene.base.clone()]);
