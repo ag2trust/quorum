@@ -1249,6 +1249,10 @@ enum ReviewerProvisionOutcome {
     /// ambiguous draft, or bounded recovery exhausted). No reviewer may be
     /// provisioned; the caller parks the task through the durable path.
     PublicationSlotBlocked(String),
+    /// Clone mode's read-only export was refused for good
+    /// (`export-too-large` or `export-unsafe-path`): no retry, no strike;
+    /// `provision_reviewer` parks the task.
+    ExportParked(String),
 }
 
 /// The R1 terminal telemetry for an attempted mandatory-R2 handoff. These
@@ -1286,7 +1290,8 @@ fn r2_provision_disposition(
             | ReviewerProvisionOutcome::Deferred
             | ReviewerProvisionOutcome::ProfilesCoolingDown
             | ReviewerProvisionOutcome::PublicationSlotWait
-            | ReviewerProvisionOutcome::PublicationSlotBlocked(_),
+            | ReviewerProvisionOutcome::PublicationSlotBlocked(_)
+            | ReviewerProvisionOutcome::ExportParked(_),
         ) => R2ProvisionDisposition::Unavailable,
         Ok(ReviewerProvisionOutcome::Failed(_)) => R2ProvisionDisposition::Error,
         Err(_) => R2ProvisionDisposition::Error,
@@ -5341,6 +5346,10 @@ pub struct ServeConfig {
     /// `serve_config::resolve_push_url` (`remote_url`, or derived from
     /// `repo_dir`, then URL-rewrite checked). `None` refuses every daemon push.
     pub push_url: Option<String>,
+    /// Clone workspace mode's source of reviewer-family workspaces (plan
+    /// §13), set only under `--incomplete-clone-mode`. `None` is today's
+    /// linked-worktree reviewer provisioning, unchanged.
+    pub clone_read_only: Option<Arc<reviewer::CloneReadOnly>>,
 }
 
 /// Fixed identity for test `ServeConfig` fixtures.
@@ -20674,7 +20683,8 @@ async fn tick(
                         | ReviewerProvisionOutcome::Deferred
                         | ReviewerProvisionOutcome::ProfilesCoolingDown
                         | ReviewerProvisionOutcome::PublicationSlotWait
-                        | ReviewerProvisionOutcome::PublicationSlotBlocked(_) => {}
+                        | ReviewerProvisionOutcome::PublicationSlotBlocked(_)
+                        | ReviewerProvisionOutcome::ExportParked(_) => {}
                     }
                 }
                 Err(e) => {
@@ -21199,7 +21209,8 @@ async fn tick(
                         | ReviewerProvisionOutcome::Deferred
                         | ReviewerProvisionOutcome::ProfilesCoolingDown
                         | ReviewerProvisionOutcome::PublicationSlotWait
-                        | ReviewerProvisionOutcome::PublicationSlotBlocked(_) => {}
+                        | ReviewerProvisionOutcome::PublicationSlotBlocked(_)
+                        | ReviewerProvisionOutcome::ExportParked(_) => {}
                     }
                 }
                 Err(e) => {
@@ -26378,9 +26389,136 @@ async fn cleanup_failed_reviewer_provision(
     })
     .await
     .ok();
-    wt_mgr.remove(&config.repo_dir, worktree).await.ok();
-    wt_mgr.delete_branch(&config.repo_dir, branch).await;
+    remove_reviewer_workspace(config, wt_mgr, worktree, branch).await;
     name_pool.release(reviewer_name);
+}
+
+/// Remove a reviewer-family workspace. Clone mode retires the exported tree
+/// into `.retired/` and removes its run directory, running no git; linked
+/// mode removes the linked worktree and its local review branch.
+async fn remove_reviewer_workspace(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    worktree: &Path,
+    branch: &str,
+) {
+    let Some(source) = config.clone_read_only.as_ref() else {
+        wt_mgr.remove(&config.repo_dir, worktree).await.ok();
+        wt_mgr.delete_branch(&config.repo_dir, branch).await;
+        return;
+    };
+    let source = Arc::clone(source);
+    let worktree_base = config.worktree_base.clone();
+    let path = worktree.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || {
+        reviewer::remove_clone_review_workspace(&source, &worktree_base, &path)
+    })
+    .await;
+    let failure = match removed {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => format!("join: {error}"),
+    };
+    log(&format!(
+        "clone reviewer workspace {} not retired: {failure}",
+        worktree.display()
+    ));
+}
+
+/// The inputs directory of a clone-mode reviewer-family run in `worktree`;
+/// `None` in linked-worktree mode.
+fn reviewer_clone_inputs_dir(config: &ServeConfig, worktree: &Path) -> Option<PathBuf> {
+    config
+        .clone_read_only
+        .as_ref()
+        .and_then(|source| reviewer::clone_review_inputs_dir(&source.state_dir, worktree))
+}
+
+/// The launcher's run spec for a reviewer-family run: in clone mode the
+/// read-only mount mode, the inputs directory, and no export declaration;
+/// otherwise today's linked-worktree launch.
+fn reviewer_run_workspace<'a>(
+    config: &'a ServeConfig,
+    inputs_dir: Option<&'a Path>,
+) -> std::result::Result<runner::RunWorkspace<'a>, runner::RunnerFailure> {
+    if config.clone_read_only.is_none() {
+        return Ok(runner::RunWorkspace::LINKED_WORKTREE);
+    }
+    let empty = quorum_core::git::process_empty_dir().map_err(|error| {
+        runner::RunnerFailure::classified(
+            runner::FailureDisposition::NonFailover,
+            format!("clone-mode reviewer launch refused: empty directory unavailable: {error}"),
+            std::io::ErrorKind::Other,
+        )
+    })?;
+    Ok(runner::RunWorkspace::clone_read_only(
+        runner::CloneRunIdentity {
+            repo: &config.repo,
+            empty,
+        },
+        inputs_dir,
+    ))
+}
+
+/// The fetched PR head moved past the gated head: invalidate the stale
+/// reviewer target and report synchronization, charging no strike. The
+/// caller has already torn down the reviewer's resources.
+async fn reviewer_head_moved(
+    config: &ServeConfig,
+    task_id: i64,
+    pr: i64,
+    role: &ReviewRole,
+    head_sha: &str,
+    fetched_head_sha: String,
+) -> Result<ReviewerProvisionOutcome> {
+    let path = config.db_path.clone();
+    let stale_head = head_sha.to_string();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let conn = quorum_core::db::open(&path)?;
+        quorum_core::pr_targets::delete_if_head(&conn, task_id, pr, &stale_head)?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| {
+        QuorumError::Io(format!(
+            "stale reviewer target invalidation join for task #{task_id}: {error}"
+        ))
+    })??;
+    log(&format!(
+        "{}: PR #{pr} branch advanced while GitHub still reported the gated head \
+         (gated {head_sha}, fetched {fetched_head_sha}) — discarding the CI gate \
+         without charging a reviewer provision strike",
+        role.as_str().to_uppercase()
+    ));
+    Ok(ReviewerProvisionOutcome::HeadMoved {
+        gated: head_sha.to_string(),
+        fetched: fetched_head_sha,
+    })
+}
+
+/// Durable evidence of one failed read-only export attempt for a reviewer
+/// of `task_id`: one `reviewer_export_failed` event per attempt.
+async fn record_reviewer_export_failure(
+    db_path: &Path,
+    task_id: i64,
+    pr: i64,
+    reason: &str,
+) -> Result<()> {
+    let path = db_path.to_path_buf();
+    let body = format!("PR #{pr}: {reason}");
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let conn = quorum_core::db::open(&path)?;
+        quorum_core::events::emit(
+            &conn,
+            "reviewer_export_failed",
+            &tasks::lease_target(task_id),
+            &body,
+            now_unix(),
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| QuorumError::Io(format!("reviewer export event join: {error}")))?
 }
 
 fn cleanup_failed_reviewer_db(
@@ -26909,6 +27047,18 @@ async fn provision_reviewer(
     // A blocked publication slot never provisions a reviewer: the task waits
     // on the existing durable parking path. Cleanup itself never parks,
     // transitions, or charges anything.
+    if let Ok(ReviewerProvisionOutcome::ExportParked(reason)) = &result {
+        park_task_result(
+            &config.db_path,
+            task_id,
+            &format!(
+                "{} reviewer for PR #{pr} not provisioned: {reason}",
+                role.as_str().to_uppercase()
+            ),
+            "in-review",
+        )
+        .await?;
+    }
     if let Ok(ReviewerProvisionOutcome::PublicationSlotBlocked(reason)) = &result {
         park_publication_slot_blocked(
             &config.db_path,
@@ -27353,32 +27503,58 @@ async fn provision_reviewer_reserved(
     let branch = reviewer::reviewer_branch(pr, &reviewer_name);
     let wt_path = reviewer::reviewer_worktree_path(&config.worktree_base, pr, &reviewer_name);
 
-    // The authoritative target was resolved and matched to the gated SHA
-    // before reviewer identity acquisition above.
-    let task_repo_dir = &config.repo_dir;
-    let provision_result = if let Some(ref target) = pr_target {
-        if target.is_fork {
-            wt_mgr
-                .fetch_pr_and_provision(task_repo_dir, &branch, &wt_path, target.pr)
-                .await
-        } else {
-            wt_mgr
-                .fetch_and_provision(task_repo_dir, &branch, &wt_path, &target.head_ref)
-                .await
-        }
-    } else {
-        log(&format!(
-            "PR #{pr} target metadata unavailable — fetching managed branch '{}' \
-             and verifying gated SHA",
-            worker.branch
-        ));
-        wt_mgr
-            .fetch_and_provision(task_repo_dir, &branch, &wt_path, worker.branch)
+    // Clone mode (plan §13): the workspace is the exported tree of the
+    // verified PR head, with no `.git`, and the run's inputs directory holds
+    // the review materials. `None` in linked-worktree mode.
+    let mut clone_seeded_head: Option<String> = None;
+    let provision_failure = if let Some(source) = config.clone_read_only.as_ref() {
+        let base_branch = pr_target
+            .as_ref()
+            .and_then(|target| target.base_ref.clone())
+            .unwrap_or_else(|| config.base_branch.clone());
+        let provisioned = {
+            let source = Arc::clone(source);
+            let worktree_base = config.worktree_base.clone();
+            let workspace = wt_path.clone();
+            let gated = head_sha.to_string();
+            let scope = branch_sync_scope.clone();
+            tokio::task::spawn_blocking(move || {
+                let range = match &scope {
+                    Some(BranchSyncReviewScope::CiFix { merge_sha }) => {
+                        reviewer::CloneReviewRange::BranchSyncCiFix { merge_sha }
+                    }
+                    Some(BranchSyncReviewScope::Conflict { merge_sha }) => {
+                        reviewer::CloneReviewRange::BranchSyncConflict {
+                            base_branch: &base_branch,
+                            merge_sha,
+                        }
+                    }
+                    None => reviewer::CloneReviewRange::Pr {
+                        base_branch: &base_branch,
+                    },
+                };
+                reviewer::provision_clone_review_workspace(
+                    &source,
+                    &worktree_base,
+                    &workspace,
+                    pr,
+                    &gated,
+                    range,
+                )
+            })
             .await
-    };
-    let provision_failure = match provision_result {
-        Ok(_) => match wt_mgr.head_sha(&wt_path).await {
-            Ok(fetched_head_sha) if fetched_head_sha != head_sha => {
+            .unwrap_or_else(|error| {
+                reviewer::CloneReviewProvision::Failed(format!(
+                    "clone reviewer workspace join: {error}"
+                ))
+            })
+        };
+        match provisioned {
+            reviewer::CloneReviewProvision::Seeded { head_sha: exported } => {
+                clone_seeded_head = Some(exported);
+                None
+            }
+            reviewer::CloneReviewProvision::HeadMoved { fetched } => {
                 cleanup_failed_reviewer_provision(
                     config,
                     wt_mgr,
@@ -27391,51 +27567,145 @@ async fn provision_reviewer_reserved(
                     None,
                 )
                 .await;
-                let path = config.db_path.clone();
-                let stale_head = head_sha.to_string();
-                let task_id = worker.task_id;
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    let conn = quorum_core::db::open(&path)?;
-                    quorum_core::pr_targets::delete_if_head(&conn, task_id, pr, &stale_head)?;
-                    Ok(())
-                })
-                .await
-                .map_err(|error| {
-                    QuorumError::Io(format!(
-                        "stale reviewer target invalidation join for task #{task_id}: {error}"
-                    ))
-                })??;
-                log(&format!(
-                    "{}: PR #{pr} branch advanced while GitHub still reported the gated head \
-                     (gated {head_sha}, fetched {fetched_head_sha}) — discarding the CI gate \
-                     without charging a reviewer provision strike",
-                    role.as_str().to_uppercase()
-                ));
-                return Ok(ReviewerProvisionOutcome::HeadMoved {
-                    gated: head_sha.to_string(),
-                    fetched: fetched_head_sha,
-                });
+                return reviewer_head_moved(config, worker.task_id, pr, role, head_sha, fetched)
+                    .await;
             }
-            // Reviewers read code and post GitHub comments — they never push.
-            // Defense in depth, not an authority boundary (an explicit remote
-            // URL or `gh` still works); a failed lockout means a broken
-            // assumption about the worktree, so abort rather than proceed.
-            Ok(_) => match wt_mgr.disable_push(&wt_path).await {
-                Ok(()) => None,
-                Err(e) => {
-                    let reason = format!("reviewer push lockout failed for PR #{pr}: {e}");
-                    log(&format!("{reason} — tearing down worktree"));
-                    Some(reason)
+            // A tree that is too large or holds an unsafe path fails the same
+            // way on every attempt: park now, with no strike, retry, or
+            // backoff loop.
+            reviewer::CloneReviewProvision::Park(reason) => {
+                record_reviewer_export_failure(&config.db_path, worker.task_id, pr, &reason)
+                    .await?;
+                cleanup_failed_reviewer_provision(
+                    config,
+                    wt_mgr,
+                    name_pool,
+                    &reviewer_name,
+                    &wt_path,
+                    &branch,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                log(&format!(
+                    "{}: read-only export for PR #{pr} refused: {reason} — parking task #{}",
+                    role.as_str().to_uppercase(),
+                    worker.task_id
+                ));
+                return Ok(ReviewerProvisionOutcome::ExportParked(reason));
+            }
+            // An export timeout is an infrastructure failure: it burns one
+            // durable provision strike, so it is retried at most
+            // MAX_REVIEWER_PROVISION_STRIKES times in total and then parks
+            // through the exhausted-provision path with this diagnostic.
+            reviewer::CloneReviewProvision::Retry(reason) => {
+                record_reviewer_export_failure(&config.db_path, worker.task_id, pr, &reason)
+                    .await?;
+                let strike = record_reviewer_provider_failure_strike(
+                    config,
+                    unrecordable,
+                    worker.task_id,
+                    pr,
+                    role.as_str(),
+                    head_sha,
+                    &format!("export-too-large: read-only export did not finish ({reason})"),
+                )
+                .await;
+                cleanup_failed_reviewer_provision(
+                    config,
+                    wt_mgr,
+                    name_pool,
+                    &reviewer_name,
+                    &wt_path,
+                    &branch,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                strike?;
+                let reason = format!("reviewer read-only export for PR #{pr} failed: {reason}");
+                log(&reason);
+                return Ok(ReviewerProvisionOutcome::Failed(reason));
+            }
+            reviewer::CloneReviewProvision::Failed(reason) => {
+                let reason =
+                    format!("clone reviewer workspace provision failed for PR #{pr}: {reason}");
+                log(&reason);
+                Some(reason)
+            }
+        }
+    } else {
+        // The authoritative target was resolved and matched to the gated SHA
+        // before reviewer identity acquisition above.
+        let task_repo_dir = &config.repo_dir;
+        let provision_result = if let Some(ref target) = pr_target {
+            if target.is_fork {
+                wt_mgr
+                    .fetch_pr_and_provision(task_repo_dir, &branch, &wt_path, target.pr)
+                    .await
+            } else {
+                wt_mgr
+                    .fetch_and_provision(task_repo_dir, &branch, &wt_path, &target.head_ref)
+                    .await
+            }
+        } else {
+            log(&format!(
+                "PR #{pr} target metadata unavailable — fetching managed branch '{}' \
+             and verifying gated SHA",
+                worker.branch
+            ));
+            wt_mgr
+                .fetch_and_provision(task_repo_dir, &branch, &wt_path, worker.branch)
+                .await
+        };
+        match provision_result {
+            Ok(_) => match wt_mgr.head_sha(&wt_path).await {
+                Ok(fetched_head_sha) if fetched_head_sha != head_sha => {
+                    cleanup_failed_reviewer_provision(
+                        config,
+                        wt_mgr,
+                        name_pool,
+                        &reviewer_name,
+                        &wt_path,
+                        &branch,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                    return reviewer_head_moved(
+                        config,
+                        worker.task_id,
+                        pr,
+                        role,
+                        head_sha,
+                        fetched_head_sha,
+                    )
+                    .await;
                 }
+                // Reviewers read code and post GitHub comments — they never push.
+                // Defense in depth, not an authority boundary (an explicit remote
+                // URL or `gh` still works); a failed lockout means a broken
+                // assumption about the worktree, so abort rather than proceed.
+                Ok(_) => match wt_mgr.disable_push(&wt_path).await {
+                    Ok(()) => None,
+                    Err(e) => {
+                        let reason = format!("reviewer push lockout failed for PR #{pr}: {e}");
+                        log(&format!("{reason} — tearing down worktree"));
+                        Some(reason)
+                    }
+                },
+                Err(e) => Some(format!(
+                    "reviewer worktree HEAD unavailable for PR #{pr}: {e}"
+                )),
             },
-            Err(e) => Some(format!(
-                "reviewer worktree HEAD unavailable for PR #{pr}: {e}"
-            )),
-        },
-        Err(e) => {
-            let reason = format!("reviewer worktree provision failed for PR #{pr}: {e}");
-            log(&reason);
-            Some(reason)
+            Err(e) => {
+                let reason = format!("reviewer worktree provision failed for PR #{pr}: {e}");
+                log(&reason);
+                Some(reason)
+            }
         }
     };
     if let Some(provision_failure) = provision_failure {
@@ -27507,8 +27777,9 @@ async fn provision_reviewer_reserved(
     };
     // Provisioning above verified the workspace HEAD equals the gated head, so
     // that is the head the daemon seeded. Verdict recovery reads this durable
-    // value instead of running git in the agent-writable workspace.
-    let seeded_head_sha = head_sha.to_string();
+    // value instead of running git in the agent-writable workspace. In clone
+    // mode it is the exported commit itself.
+    let seeded_head_sha = clone_seeded_head.unwrap_or_else(|| head_sha.to_string());
     let journal_result = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut conn = quorum_core::db::open(&p)?;
         journal::upsert_seeded(&mut conn, &entry, &seeded_head_sha)
@@ -27978,22 +28249,28 @@ async fn provision_reviewer_reserved(
         // `activate_reviewer_fallback` for the alternate route.
         Err(cooling_profile_failure(&assignment.profile_id))
     } else {
-        runner::RunnerProc::launch(
-            &runner::LaunchRequest {
-                workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
-                runner: reviewer_runner,
-                model: &reviewer_model,
-                effort: &reviewer_effort,
-                worktree: &wt_path,
-                prompt: launch_prompt.as_deref().unwrap_or(&prompt),
-                environment: &reviewer_env,
-                mode: runner::LaunchMode::Normal,
-                continuation_id,
-                managed: managed_launch(config, runner::AgentMcpRole::Reviewer),
-            },
-            &runner_adapter_config(config, reviewer_agent_bin),
-        )
-        .await
+        let clone_inputs = reviewer_clone_inputs_dir(config, &wt_path);
+        match reviewer_run_workspace(config, clone_inputs.as_deref()) {
+            Err(failure) => Err(failure),
+            Ok(workspace) => {
+                runner::RunnerProc::launch(
+                    &runner::LaunchRequest {
+                        workspace,
+                        runner: reviewer_runner,
+                        model: &reviewer_model,
+                        effort: &reviewer_effort,
+                        worktree: &wt_path,
+                        prompt: launch_prompt.as_deref().unwrap_or(&prompt),
+                        environment: &reviewer_env,
+                        mode: runner::LaunchMode::Normal,
+                        continuation_id,
+                        managed: managed_launch(config, runner::AgentMcpRole::Reviewer),
+                    },
+                    &runner_adapter_config(config, reviewer_agent_bin),
+                )
+                .await
+            }
+        }
     };
     match spawn_result {
         Ok(proc) => {
@@ -32109,8 +32386,27 @@ async fn activate_reviewer_fallback(
     let log_dir = new_session_log
         .as_ref()
         .map(|log| log.dir().to_string_lossy().into_owned());
+    // The alternate runs in the same reviewer workspace under the same run
+    // spec: in clone mode, read-only with its inputs and no export.
+    let clone_inputs = reviewer_clone_inputs_dir(config, Path::new(&intent.worktree));
+    let workspace = match reviewer_run_workspace(config, clone_inputs.as_deref()) {
+        Ok(workspace) => workspace,
+        Err(failure) => {
+            let reason = format!("reviewer fallback launch failed: {}", failure.detail());
+            return settle_failed_reviewer_fallback(
+                config,
+                slot,
+                &intent.capability_run_id,
+                &session_id,
+                &intent.worktree,
+                &intent.pending_turn.provider,
+                &reason,
+            )
+            .await;
+        }
+    };
     let launch = runner::LaunchRequest {
-        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+        workspace,
         runner: alternate_kind,
         model: &intent.pending_turn.model,
         effort: &intent.pending_turn.effort,
@@ -34321,9 +34617,7 @@ async fn teardown_reviewer_with_terminal_action(
     .await
     .ok();
 
-    let repo_dir = &config.repo_dir;
-    wt_mgr.remove(repo_dir, &state.worktree_path).await.ok();
-    wt_mgr.delete_branch(repo_dir, &state.branch).await;
+    remove_reviewer_workspace(config, wt_mgr, &state.worktree_path, &state.branch).await;
 
     name_pool.release(&state.agent_name);
     log(&format!("reviewer {} torn down", state.agent_name));
@@ -37347,6 +37641,7 @@ mod tests {
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
+            clone_read_only: None,
         }
     }
 
@@ -42298,6 +42593,7 @@ mod tests {
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
+            clone_read_only: None,
         }
     }
 
@@ -54527,6 +54823,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
+            clone_read_only: None,
         }
     }
 

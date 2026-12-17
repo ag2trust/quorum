@@ -1890,8 +1890,8 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 push_url.url.as_str(),
                 push_url.source
             );
-            if workspace.mode == quorum_core::git::WorkspaceMode::Clone {
-                clone_mode_startup(
+            let clone_read_only = if workspace.mode == quorum_core::git::WorkspaceMode::Clone {
+                Some(std::sync::Arc::new(clone_mode_startup(
                     &push_url.url,
                     &workspace,
                     state_dir,
@@ -1899,8 +1899,10 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                     std::path::Path::new(&r_wt.value),
                     resolved_log_dir.as_deref().unwrap_or(state_dir),
                     skip_enclosing_repo_check,
-                )?;
-            }
+                )?))
+            } else {
+                None
+            };
             let resolved_self_repo = if r_self_update.value {
                 r_self_repo
                     .value
@@ -1968,6 +1970,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 external_runner,
                 commit_identity: commit_identity.identity,
                 push_url: Some(push_url.url.as_str().to_string()),
+                clone_read_only,
             };
             Ok(serve::run_serve(config, agent_mcp)?)
         }
@@ -2643,7 +2646,10 @@ fn main() {
 /// already resolved by `serve_config::resolve_push_url`, create the private
 /// repository when absent, and verify it, then run the retention sweep of
 /// `<worktree_base>/.retired/`. A tampered or misplaced private repository or
-/// a sweep failure is exit 3.
+/// a sweep failure is exit 3. Returns the source of reviewer-family
+/// workspaces: the verified private repository and its fetch source against
+/// `remote_url` (a rewritten URL or an invalid `git_fsck_ignore` entry is
+/// exit 2).
 fn clone_mode_startup(
     remote_url: &quorum_core::private_repo::RemoteUrl,
     workspace: &serve_config::WorkspaceSettings,
@@ -2652,9 +2658,9 @@ fn clone_mode_startup(
     worktree_base: &std::path::Path,
     log_dir: &std::path::Path,
     skip_enclosing_repo_check: bool,
-) -> Result<()> {
+) -> Result<serve::reviewer::CloneReadOnly> {
     use quorum_core::git::{HardenedGit, ObjectFormat, WorkspaceMode};
-    use quorum_core::private_repo::{PrivateRepo, VerifyPaths};
+    use quorum_core::private_repo::{FetchSource, PrivateRepo, VerifyPaths};
 
     if !skip_enclosing_repo_check {
         refuse_enclosing_repository(worktree_base)?;
@@ -2711,7 +2717,21 @@ fn clone_mode_startup(
             removed.display()
         );
     }
-    Ok(())
+    let fetch = FetchSource::new(
+        &hardened,
+        &repo,
+        remote_url,
+        workspace.transport_config,
+        &workspace.limits.git_fsck_ignore,
+    )?;
+    Ok(serve::reviewer::CloneReadOnly {
+        repo,
+        fetch,
+        state_dir: state_dir.to_path_buf(),
+        max_export_bytes: workspace.limits.max_export_bytes,
+        export_timeout: serve::reviewer::clone_export_timeout(),
+        export_fold_case: serve::reviewer::clone_export_fold_case(),
+    })
 }
 
 /// Refuse (exit 2) a `worktree_base` with a `.git` entry (directory or file,
