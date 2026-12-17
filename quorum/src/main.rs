@@ -1497,6 +1497,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             merge_checks_cmd,
             merge_mergeability_cmd,
             incomplete_clone_mode,
+            skip_enclosing_repo_check,
             merge_checks_timeout_secs,
             merge_checks_poll_secs,
             no_bare_agent,
@@ -1903,6 +1904,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                     std::path::Path::new(&r_repo_dir.value),
                     std::path::Path::new(&r_wt.value),
                     resolved_log_dir.as_deref().unwrap_or(state_dir),
+                    skip_enclosing_repo_check,
                 )?;
             }
             let resolved_self_repo = if r_self_update.value {
@@ -2642,7 +2644,8 @@ fn main() {
     }
 }
 
-/// Clone-mode startup (behind `--incomplete-clone-mode`): with the remote URL
+/// Clone-mode startup (behind `--incomplete-clone-mode`): refuse a
+/// `worktree_base` enclosed by a git repository, then, with the remote URL
 /// already resolved by `serve_config::resolve_push_url`, create the private
 /// repository when absent, and verify it, then run the retention sweep of
 /// `<worktree_base>/.retired/`. A tampered or misplaced private repository or
@@ -2654,9 +2657,14 @@ fn clone_mode_startup(
     repo_dir: &std::path::Path,
     worktree_base: &std::path::Path,
     log_dir: &std::path::Path,
+    skip_enclosing_repo_check: bool,
 ) -> Result<()> {
     use quorum_core::git::{HardenedGit, ObjectFormat, WorkspaceMode};
     use quorum_core::private_repo::{PrivateRepo, VerifyPaths};
+
+    if !skip_enclosing_repo_check {
+        refuse_enclosing_repository(worktree_base)?;
+    }
 
     eprintln!(
         "quorum serve: clone workspace mode (incomplete, test-only): remote_url {}",
@@ -2710,6 +2718,58 @@ fn clone_mode_startup(
         );
     }
     Ok(())
+}
+
+/// Refuse (exit 2) a `worktree_base` with a `.git` entry (directory or file,
+/// as a linked worktree has) in itself or in any ancestor directory. Git
+/// searches parent directories for a repository when the current one has
+/// none; an enclosed `worktree_base` would let an agent's `git` commands, or
+/// the CLI's own repo-discovery fallbacks, reach that enclosing repository
+/// instead of staying confined to the workspace (sandboxed-workspace spec,
+/// "No discovery outside the workspace"). This is a filesystem walk only; it
+/// runs no git.
+fn refuse_enclosing_repository(worktree_base: &std::path::Path) -> Result<()> {
+    let mut current = match worktree_base.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::path::absolute(worktree_base).map_err(|error| {
+                QuorumError::Io(format!(
+                    "resolve absolute path for {}: {error}",
+                    worktree_base.display()
+                ))
+            })?
+        }
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "canonicalize {}: {error}",
+                worktree_base.display()
+            )))
+        }
+    };
+    loop {
+        let git_entry = current.join(".git");
+        match std::fs::symlink_metadata(&git_entry) {
+            Ok(_) => {
+                return Err(QuorumError::Usage(format!(
+                    "worktree_base {} is inside a git repository ({} exists); clone mode \
+                     requires worktree_base outside any repository",
+                    worktree_base.display(),
+                    git_entry.display()
+                )))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(QuorumError::Io(format!(
+                    "inspect {}: {error}",
+                    git_entry.display()
+                )))
+            }
+        }
+        current = match current.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => return Ok(()),
+        };
+    }
 }
 
 /// Staging directory for clone-mode workspaces, inside `worktree_base` so the
