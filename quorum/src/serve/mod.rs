@@ -39657,12 +39657,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn remediation_pr_target_lookup_times_out_and_reaps() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("hung-gh.sh");
-        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&program, "#!/bin/sh\nexec sleep 60\n");
 
         let started = std::time::Instant::now();
         let credentials: Arc<dyn GithubCredentialSource> = Arc::new(
@@ -42303,14 +42300,11 @@ mod tests {
 
     #[cfg(unix)]
     fn live_fallback_runner(root: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let program = root.join("fallback-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"fallback-thread\"}'\nexec sleep 30\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         program
     }
 
@@ -42472,7 +42466,7 @@ mod tests {
         let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
         let bin = root.path().join("bin");
         for provider in ["claude", "codex", "grok"] {
-            write_executable(&bin.join(provider), "#!/bin/sh\nexit 0\n");
+            write_executable(bin.join(provider), "#!/bin/sh\nexit 0\n");
         }
 
         // The child resolves through the production entry point, reading
@@ -42629,7 +42623,6 @@ mod tests {
     #[test]
     fn routed_provider_executable_resolves_declared_external_runner() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         #[derive(serde::Deserialize)]
         struct Wrapper {
@@ -42653,8 +42646,7 @@ mod tests {
         );
         config.agent_bin = None;
         let make_exec = |path: &Path| {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_executable(path, "#!/bin/sh\nexit 0\n");
         };
         let path_var = OsString::from(&tools);
         let resolve = |config: &ServeConfig, kind| {
@@ -42729,22 +42721,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gated_fallback_commits_process_group_before_releasing_provider_once() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let worktree = root.path().join("worker-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let started = root.path().join("provider-started");
         let runner = root.path().join("marker-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\nprintf started >> '{}'\nexec sleep 30\n",
                 started.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let config = live_fallback_test_config(
             root.path().join("gated-success.db"),
             root.path(),
@@ -42791,14 +42779,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gated_fallback_promotion_failure_reaps_released_process_group() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let worktree = root.path().join("worker-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let runner = root.path().join("marker-codex");
-        std::fs::write(&runner, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&runner, "#!/bin/sh\nexec sleep 30\n");
         let config = live_fallback_test_config(
             root.path().join("gated-promotion.db"),
             root.path(),
@@ -43321,18 +43306,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn live_worker_fallback_swaps_run_capability_process_and_journal() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let worktree = root.path().join("worker-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let primary_runner = root.path().join("unavailable-primary-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &primary_runner,
             "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"The model gpt-5.6-sol does not exist or you do not have access to it.\"}}'\nexec sleep 30\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&primary_runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let runner_program = live_fallback_runner(root.path());
         let config = live_fallback_test_config(
             root.path().join("worker.db"),
@@ -44951,18 +44932,15 @@ mod tests {
     /// A fake Claude runner that records its argv, then stays alive.
     #[cfg(unix)]
     fn retry_test_claude_runner(root: &Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let program = root.join("fake-claude");
         let args = root.join("claude-args");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 30\n",
                 args.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (program, args)
     }
 
@@ -46442,21 +46420,17 @@ mod tests {
 
     #[cfg(unix)]
     fn cooling_reviewer_fallback_fixture(root: &Path) -> CoolingReviewerFixture {
-        use std::os::unix::fs::PermissionsExt;
-
         let worktree = root.join("reviewer-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let started = root.join("reviewer-provider-started");
         let runner_program = root.join("fallback-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner_program,
             format!(
                 "#!/bin/sh\nprintf started >> '{}'\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"fallback-thread\"}}'\nexec sleep 30\n",
                 started.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let head_sha = "a".repeat(40);
         let mut config = live_fallback_test_config(
             root.join("reviewer.db"),
@@ -46823,22 +46797,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn live_reviewer_fallback_gates_launch_and_settles_release_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let worktree = root.path().join("reviewer-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let started = root.path().join("reviewer-provider-started");
         let runner_program = root.path().join("fallback-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner_program,
             format!(
                 "#!/bin/sh\nprintf started >> '{}'\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"fallback-thread\"}}'\nexec sleep 30\n",
                 started.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let head_sha = "a".repeat(40);
         let mut config = live_fallback_test_config(
             root.path().join("reviewer.db"),
@@ -47190,8 +47160,6 @@ mod tests {
         root: &Path,
         message: &str,
     ) -> CodexReviewerFailureTick {
-        use std::os::unix::fs::PermissionsExt;
-
         let worktree = root.join("reviewer-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let unused_codex = live_fallback_runner(root);
@@ -47326,15 +47294,13 @@ mod tests {
         )
         .unwrap();
         let provider = root.join("failed-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &provider,
             format!(
                 "#!/bin/sh\necho 'Reading additional input from stdin...' >&2\ncat '{}'\nexit 1\n",
                 stream.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
                 workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
@@ -47513,21 +47479,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn codex_usage_limit_tick_installs_claude_reviewer_alternate() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let claude = bin.join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &claude,
             format!(
                 "#!/bin/sh\nprintf started >> '{}'\nexec sleep 30\n",
                 root.path().join("alternate-started").display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = std::env::join_paths(
             std::iter::once(bin.clone())
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -47814,8 +47776,6 @@ mod tests {
     /// from PATH, which a threaded test binary must not mutate.
     #[cfg(unix)]
     fn run_remediation_binding_child(child_test: &str, root: &Path, codex_script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for (name, script) in [
@@ -47830,8 +47790,7 @@ mod tests {
             ("gh", "#!/bin/sh\nexit 1\n".to_string()),
         ] {
             let program = bin.join(name);
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_executable(&program, script);
         }
         let path = std::env::join_paths(
             std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -48231,7 +48190,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn restart_reaps_pid_bearing_fallback_and_replays_exact_turn_once() {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
 
         fn git(repo: &Path, args: &[&str]) {
@@ -48277,16 +48235,14 @@ mod tests {
         let provider_started = root.path().join("provider-started");
         let replayed_args = root.path().join("replayed-args");
         let runner_program = root.path().join("fallback-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner_program,
             format!(
                 "#!/bin/sh\nprintf started >> '{}'\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"fallback-thread\"}}'\nexec sleep 30\n",
                 provider_started.display(),
                 replayed_args.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut config = live_fallback_test_config(
             root.path().join("recovery.db"),
             &repo,
@@ -49592,11 +49548,8 @@ mod tests {
 
     #[cfg(unix)]
     fn grok_worker_fixture_program(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let program = dir.join("grok-worker-fixture.sh");
-        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&program, format!("#!/bin/sh\n{body}\n"));
         program
     }
 
@@ -52348,13 +52301,11 @@ printf '%s\n' '{"type":"end","stopReason":"EndTurn","sessionId":"grok-session-te
 
     #[cfg(unix)]
     fn fake_codex_resume_program(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let program = dir.join("fake-codex-resume.sh");
         let args = dir.join("args.txt");
         let env = dir.join("env.txt");
         let cwd = dir.join("cwd.txt");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n%s\\n' \"$QUORUM_AGENT\" \"$QUORUM_RUN_ID\" > '{}'\npwd > '{}'\nexec sleep 30\n",
@@ -52362,25 +52313,19 @@ printf '%s\n' '{"type":"end","stopReason":"EndTurn","sessionId":"grok-session-te
                 env.display(),
                 cwd.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (program, args, env, cwd)
     }
 
     #[cfg(unix)]
     fn fake_codex_resume_with_usage_program(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let program = dir.join("fake-codex-resume-usage.sh");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             r#"#!/bin/sh
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input_tokens":20,"cache_write_input_tokens":3,"output_tokens":11,"reasoning_output_tokens":7}}'
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         program
     }
 
@@ -53361,8 +53306,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[cfg(unix)]
     async fn dormant_worker_usage_limit_tick_body(root: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
         let worktree = root.join("worker-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let stream = root.join("failed-turn.jsonl");
@@ -53379,15 +53322,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         )
         .unwrap();
         let provider = root.join("failed-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &provider,
             format!(
                 "#!/bin/sh\necho 'Reading additional input from stdin...' >&2\ncat '{}'\nexit 1\n",
                 stream.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let config =
             dormant_worker_fallback_config(root.join("dormant-worker.db"), root, &provider);
         let (mut slot, completed_run, completed_capability) = dormant_codex_rework_fixture(
@@ -53577,21 +53518,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[test]
     fn dormant_worker_usage_limit_tick_installs_claude_alternate() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let claude = bin.join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &claude,
             format!(
                 "#!/bin/sh\nprintf started >> '{}'\nexec sleep 30\n",
                 root.path().join("alternate-started").display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = std::env::join_paths(
             std::iter::once(bin.clone())
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -53624,22 +53561,18 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn dormant_worker_capability_bind_failure_rolls_back_run_and_reaps_provider() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let worktree = root.path().join("worker-wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let survived = root.path().join("provider-survived");
         let provider = root.path().join("slow-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &provider,
             format!(
                 "#!/bin/sh\nsleep 0.2\nprintf survived > '{}'\nexec sleep 30\n",
                 survived.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let config = dormant_worker_fallback_config(
             root.path().join("dormant-bind-failure.db"),
             root.path(),
@@ -54021,8 +53954,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn park_delivered_codex_slot_persists_terminal_usage_beyond_drain_bound() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("park-terminal-usage.db");
         let worktree = dir.path().join("worktree");
@@ -54044,14 +53975,12 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         };
 
         let runner = dir.path().join("codex-terminal-usage.sh");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt {MAX_STREAM_LINES_PER_TICK} ]; do\n  printf '%s\\n' '{{}}'\n  i=$((i+1))\ndone\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":100,\"cached_input_tokens\":40,\"cache_write_input_tokens\":6,\"output_tokens\":20,\"reasoning_output_tokens\":7}}}}'\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
                 workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
@@ -55996,15 +55925,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         reviewer_run_id: i64,
         agent: &str,
     ) -> SlotState {
-        use std::os::unix::fs::PermissionsExt;
-
         let fixture = dir.join(format!("{agent}-terminal.sh"));
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fixture,
             "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"cached_input_tokens\":80,\"cache_write_input_tokens\":10,\"output_tokens\":5,\"reasoning_output_tokens\":3}}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
                 workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
@@ -57134,8 +57059,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn mailbox_verdict_before_buffered_reviewer_terminal_emits_recorded_cleanup_diagnostic() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("reviewer-verdict-terminal.db");
         let repo_dir = dir.path().join("repo");
@@ -57214,12 +57137,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         };
 
         let fixture = dir.path().join("reviewer-terminal.sh");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fixture,
             "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"cached_input_tokens\":80,\"cache_write_input_tokens\":10,\"output_tokens\":5,\"reasoning_output_tokens\":3}}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let proc = runner::RunnerProc::launch(
             &runner::LaunchRequest {
                 workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
@@ -58189,14 +58110,12 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn self_update_url_lookup_takes_token_from_credential_command() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let repo_dir = root.path().join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
         let issuer = |name: &str, body: &str| -> Arc<dyn GithubCredentialSource> {
             let path = root.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
             Arc::new(
                 crate::github_credentials_command::CommandCredentialSource::new(
                     // Through `sh`: no ETXTBSY from a concurrent fork.
@@ -64971,10 +64890,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[cfg(unix)]
     fn write_fake_gh_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&path, body);
         path
     }
 
@@ -65428,7 +65345,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[test]
     fn drift_check_gh_is_hardened_and_ignores_decoy_remotes() {
         use super::gh_port_support::{assert_hardened_call, decoy_repo, probing_recorder};
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let tripwire = super::hostile_git::Tripwire::new(&root);
@@ -65438,8 +65354,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let recorder = probing_recorder("echo '[]'");
         let program = recorder.script().to_path_buf();
         let body = std::fs::read_to_string(&program).unwrap();
-        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&program, format!("#!/bin/sh\n{body}"));
         let source = crate::github_credentials::FakeCredentialSource::token("drift-e3");
         run_drift_check_with_program(&db, "configured/repo", &source, &program).unwrap();
         let calls = recorder.calls();
@@ -71590,7 +71505,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[cfg(unix)]
     async fn external_worker_blocked_tick_body() {
-        use std::os::unix::fs::PermissionsExt;
         const FAKE_CLI: &str = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/serve/testdata/external/fake_cli.sh"
@@ -71600,12 +71514,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         // The scenario is selected by a wrapper, so no process-wide
         // environment is mutated under the threaded test harness.
         let wrapper = dir.path().join("blocked-cli.sh");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &wrapper,
             format!("#!/bin/sh\nFAKE_CLI_SCENARIO=blocked exec '{FAKE_CLI}' \"$@\"\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let wrapper = wrapper.to_str().unwrap().to_string();
         let declaration = crate::external_runner_spec::tests::VALID.replacen(
             "executable = \"/usr/local/bin/fake-cli\"\n",
@@ -75822,14 +75734,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[cfg(unix)]
     fn write_provider_script(path: &Path, runs: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::write(
+        crate::test_exec::write_executable(
             path,
             format!("#!/bin/sh\nprintf x >> '{}'\n{body}", runs.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     #[cfg(unix)]
@@ -76451,8 +76359,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
 
     #[cfg(unix)]
     fn lifecycle_harness(name: &str) -> LifecycleHarness {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join(format!("{name}.db"));
         let repo_dir = dir.path().join("repo");
@@ -76495,7 +76401,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         )
         .unwrap();
         let runner = dir.path().join("codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\n\
@@ -76505,9 +76411,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 arbiter_output.display(),
                 classifier_output.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let (source, graph) = {
             let mut conn = quorum_core::db::open(&db_path).unwrap();
@@ -78089,8 +77993,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         /// Make the classifier fail on `model` with a Codex record that names
         /// that route unavailable, leaving every other provider turn intact.
         fn classifier_model_fails(&mut self, model: &str, message: &str) {
-            use std::os::unix::fs::PermissionsExt;
-
             let failure = self._dir.path().join("classifier-failure.jsonl");
             std::fs::write(
                 &failure,
@@ -78102,7 +78004,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             .unwrap();
             let wrapper = self._dir.path().join("codex-wrapper");
             let original = self.config.agent_bin.clone().unwrap();
-            std::fs::write(
+            crate::test_exec::write_executable(
                 &wrapper,
                 format!(
                     "#!/bin/sh\n\
@@ -78111,9 +78013,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                      exec '{original}' \"$@\"\n",
                     failure.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             self.config.agent_bin = Some(wrapper.to_string_lossy().into_owned());
         }
     }
@@ -78553,8 +78453,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn arbiter_verdict_without_a_classification_is_a_loud_error_not_a_rejection() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("unclassified-verdict.db");
         let proposal = arbiter_gate_proposal();
@@ -78564,12 +78462,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let output = dir.path().join("arbiter.jsonl");
         std::fs::write(&output, codex_transcript(r#"{"outcome":"approve"}"#)).unwrap();
         let runner = dir.path().join("arbiter-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!("#!/bin/sh\nexec /bin/cat '{}'\n", output.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let slot = arbiter::spawn_arbiter(
             runner::AgentKind::Codex,
             planner::CODEX_PLANNER_MODEL,
@@ -78701,8 +78597,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         dir: &Path,
         text: &str,
     ) -> (std::path::PathBuf, i64, String) {
-        use std::os::unix::fs::PermissionsExt;
-
         let db_path = dir.join("arbiter-parse.db");
         let proposal = arbiter_gate_proposal();
         let (source, graph) =
@@ -78722,12 +78616,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let output = dir.join("arbiter.jsonl");
         std::fs::write(&output, codex_transcript(text)).unwrap();
         let runner = dir.join("arbiter-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!("#!/bin/sh\nexec /bin/cat '{}'\n", output.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut slot = arbiter::spawn_arbiter(
             runner::AgentKind::Codex,
             planner::CODEX_PLANNER_MODEL,
@@ -78888,8 +78780,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     /// records its argv — which carries the prompt — in `prompt-<n>.txt`.
     #[cfg(unix)]
     fn install_sequenced_arbiter(harness: &LifecycleHarness, runs: &[Option<String>]) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = harness._dir.path().join("sequenced-arbiter");
         std::fs::create_dir_all(&dir).unwrap();
         for (index, run) in runs.iter().enumerate() {
@@ -78901,7 +78791,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             .unwrap();
         }
         let runner = PathBuf::from(harness.config.agent_bin.as_deref().unwrap());
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\n\
@@ -78914,9 +78804,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                  exec /bin/cat \"$d/arbiter-$n.jsonl\"\n",
                 dir = dir.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         dir
     }
 
@@ -79646,17 +79534,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn source_edits_settle_live_planner_and_classifier_journals() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("decomposition.db");
         let runner = dir.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             "#!/bin/sh\nwhile IFS= read -r _turn; do sleep 30; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut planner_slot = planner::spawn_planner(
             runner::AgentKind::Claude,
@@ -79769,13 +79653,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn decomposition_shutdown_persists_buffered_classifier_terminal_usage() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("decomposition-usage.db");
         let emitted = dir.path().join("emitted");
         let runner = dir.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\n\
@@ -79785,9 +79667,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                  sleep 30\n",
                 emitted.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let tasks = vec![quorum_core::classify::TaskForClassification {
             id: -1,
             revision: 1,
@@ -79840,8 +79720,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn decomposition_tick_records_planner_and_arbiter_usage_after_lifecycle() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("decomposition-role-usage.db");
         let repo_dir = dir.path().join("repo");
@@ -79914,26 +79792,21 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         // binary: the Arbiter inside the frozen repository view (where
         // `src/core.rs` exists) and the classifier in an empty isolation dir.
         let lifecycle_runner = dir.path().join("lifecycle-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &planner_runner,
             format!(
                 "#!/bin/sh\nexec /bin/cat '{}'\n",
                 planner_output_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::write(
+        );
+        crate::test_exec::write_executable(
             &lifecycle_runner,
             format!(
                 "#!/bin/sh\nif [ -f src/core.rs ]; then exec /bin/cat '{}'; fi\nexec /bin/cat '{}'\n",
                 arbiter_output_path.display(),
                 classifier_output_path.display()
             ),
-        )
-        .unwrap();
-        for runner in [&planner_runner, &lifecycle_runner] {
-            std::fs::set_permissions(runner, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let (source_task_id, graph_id) = {
             let mut conn = quorum_core::db::open(&db_path).unwrap();
@@ -80175,8 +80048,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     #[cfg(unix)]
     #[tokio::test]
     async fn planner_reports_its_plan_through_the_endpoint_under_one_run_identity() {
-        use std::os::unix::fs::PermissionsExt;
-
         if std::process::Command::new("python3")
             .arg("--version")
             .stdout(std::process::Stdio::null())
@@ -80232,7 +80103,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         // length-prefixed frame on the daemon-injected socket, authenticated by
         // the daemon-injected run id — and never prints it.
         let runner = dir.path().join("planner-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 r#"#!/bin/sh
@@ -80264,9 +80135,7 @@ exec /bin/cat '{stdout}'
                 log = submit_log.display(),
                 stdout = stdout_path.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let (source_task_id, graph_id) = {
             let mut conn = quorum_core::db::open(&db_path).unwrap();
@@ -80454,14 +80323,11 @@ exec /bin/cat '{stdout}'
     #[cfg(unix)]
     #[tokio::test]
     async fn a_submitted_blocker_holds_the_source_even_when_the_turn_fails() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("planner-blocker.db");
         // Exits immediately with no terminal event: a genuine provider failure.
         let runner = dir.path().join("planner-codex");
-        std::fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&runner, "#!/bin/sh\nexit 0\n");
 
         let (source_task_id, graph_id) = {
             let mut conn = quorum_core::db::open(&db_path).unwrap();
@@ -80683,8 +80549,6 @@ exec /bin/cat '{stdout}'
     #[cfg(unix)]
     #[tokio::test]
     async fn planner_view_ignores_repository_attributes_and_filter_drivers() {
-        use std::os::unix::fs::PermissionsExt;
-
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
@@ -80715,12 +80579,10 @@ exec /bin/cat '{stdout}'
         let tools = tempfile::tempdir().unwrap();
         let marker = tools.path().join("ran");
         let program = tools.path().join("program");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let program = program.to_str().unwrap();
         git(&["config", "filter.evil.smudge", program]);
         git(&["config", "gpg.program", program]);
@@ -80947,8 +80809,6 @@ exec /bin/cat '{stdout}'
     #[cfg(unix)]
     #[tokio::test]
     async fn planner_view_archive_runs_no_signature_program_and_keeps_export_subst_literal() {
-        use std::os::unix::fs::PermissionsExt;
-
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
@@ -80992,15 +80852,13 @@ exec /bin/cat '{stdout}'
         let tools = tempfile::tempdir().unwrap();
         let tripwire_log = tools.path().join("tripwire.log");
         let tripwire = tools.path().join("tripwire");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &tripwire,
             format!(
                 "#!/bin/sh\necho \"$0 $*\" >> '{}'\nexit 1\n",
                 tripwire_log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&tripwire, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         for key in ["gpg.program", "gpg.ssh.program", "gpg.x509.program"] {
             git(&["config", key, tripwire.to_str().unwrap()]);
         }
@@ -81048,8 +80906,6 @@ exec /bin/cat '{stdout}'
     #[cfg(unix)]
     #[tokio::test]
     async fn planner_view_timeout_kills_and_reaps_git_and_tar_groups() {
-        use std::os::unix::fs::PermissionsExt;
-
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
@@ -81081,7 +80937,7 @@ exec /bin/cat '{stdout}'
         .trim()
         .to_string();
         let git_wrapper = tools.path().join("git");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &git_wrapper,
             format!(
                 "#!/bin/sh\nwhile [ \"$1\" = -c ]; do shift 2; done\nif [ \"$1\" = rev-parse ]; then exec '{}' \"$@\"; fi\ncase \" $* \" in *\" read-tree \"*|*\" cat-file \"*) exec '{}' \"$@\";; esac\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
@@ -81089,19 +80945,15 @@ exec /bin/cat '{stdout}'
                 real_git,
                 archive_pid.display()
             ),
-        )
-        .unwrap();
+        );
         let tar_wrapper = tools.path().join("tar");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &tar_wrapper,
             format!(
                 "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
                 tar_pid.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&git_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&tar_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         // The deadline is pure wall time in the passing case. Try a short one
         // first; the full suite runs many real-process canaries concurrently,
@@ -81524,8 +81376,6 @@ exec /bin/cat '{stdout}'
     #[cfg(unix)]
     #[tokio::test]
     async fn planner_journal_retry_replaces_the_current_attempt_and_retains_logs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("quorum.db");
         let log_root = dir.path().join("logs");
@@ -81533,8 +81383,7 @@ exec /bin/cat '{stdout}'
         config.log_dir = Some(log_root.clone());
 
         let runner = dir.path().join("codex");
-        std::fs::write(&runner, "#!/bin/sh\nsleep 60\n").unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&runner, "#!/bin/sh\nsleep 60\n");
 
         let graph_id = 17;
         let source_task_id = 42;
@@ -81716,8 +81565,6 @@ exec /bin/cat '{stdout}'
     #[cfg(unix)]
     #[tokio::test]
     async fn decomposition_slots_publish_raw_stream_log_dirs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("quorum.db");
         let log_root = dir.path().join("logs");
@@ -81727,12 +81574,10 @@ exec /bin/cat '{stdout}'
         let stream = dir.path().join("stream.jsonl");
         std::fs::write(&stream, "{\"type\":\"turn.failed\"}\n").unwrap();
         let runner = dir.path().join("codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!("#!/bin/sh\nexec /bin/cat '{}'\n", stream.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let graph_id = 17;
         let source_task_id = 42;
@@ -82021,7 +81866,6 @@ exec /bin/cat '{stdout}'
 
     #[cfg(unix)]
     fn failing_update_ref_git(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let real = String::from_utf8(
             std::process::Command::new("sh")
                 .args(["-c", "command -v git"])
@@ -82033,14 +81877,12 @@ exec /bin/cat '{stdout}'
         .trim()
         .to_string();
         let shim = dir.join("git-no-update-ref");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &shim,
             format!(
                 "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = update-ref ] && {{ echo injected >&2; exit 1; }}; done\nexec \"{real}\" \"$@\"\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         shim
     }
 
@@ -83303,7 +83145,6 @@ exec /bin/cat '{stdout}'
 
     #[cfg(unix)]
     fn session_harness(scenario: &str, sessions_enabled: bool) -> SessionHarness {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let repo = launch_test_repo(dir.path());
         let obs = dir.path().join("observe");
@@ -83311,15 +83152,13 @@ exec /bin/cat '{stdout}'
         // The scenario is selected by a wrapper, so no process-wide
         // environment is mutated under the threaded test harness.
         let wrapper = dir.path().join("session-cli.sh");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &wrapper,
             format!(
                 "#!/bin/sh\nSESSION_CLI_OBSERVE='{}' SESSION_CLI_SCENARIO={scenario} exec '{SESSION_RECORDING_CLI}' \"$@\"\n",
                 obs.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let wrapper = wrapper.to_str().unwrap().to_string();
         let base = if sessions_enabled {
             crate::external_runner_spec::tests::with_session()

@@ -503,7 +503,7 @@ fn fake_git(dir: &Path, version: &str) -> PathBuf {
     let path = dir.join(format!("fake-git-{version}"));
     write_executable(
         &path,
-        &format!("#!/bin/sh\nprintf 'git version {version}\\n'\n"),
+        format!("#!/bin/sh\nprintf 'git version {version}\\n'\n"),
     );
     path
 }

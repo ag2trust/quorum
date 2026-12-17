@@ -854,20 +854,16 @@ pub(super) mod external_fixture {
     /// Write an `agent_bin` wrapper that runs `scenario` and records argv,
     /// env, and stdin under the returned observation directory.
     pub fn runner(dir: &Path, scenario: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let observe = dir.join("observe");
         std::fs::create_dir_all(&observe).unwrap();
         let runner = dir.join("external-cli");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\nFAKE_CLI_SCENARIO='{scenario}' FAKE_CLI_OBSERVE='{}' exec '{FAKE_CLI}' \"$@\"\n",
                 observe.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (runner, observe)
     }
 }
@@ -905,11 +901,8 @@ mod tests {
 
     #[cfg(unix)]
     fn executable_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let runner = dir.join(name);
-        std::fs::write(&runner, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&runner, format!("#!/bin/sh\n{body}\n"));
         runner
     }
 

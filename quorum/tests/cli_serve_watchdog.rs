@@ -6,11 +6,11 @@
 //! 2. max-turn-tokens: worker killed when single-turn tokens exceed ceiling
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -61,7 +61,7 @@ fn create_gh_shim() -> (tempfile::TempDir, std::path::PathBuf, String) {
     let state = shim.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let path = shim.path().join("gh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &path,
         r#"#!/bin/sh
 set -eu
@@ -105,9 +105,7 @@ else
   exit 1
 fi
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let search_path = format!(
         "{}:{}",
         shim.path().display(),
@@ -150,7 +148,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -199,9 +197,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -1773,7 +1769,7 @@ fn reviewer_ceiling_kills_reviewer_and_respawns() {
     // setup consuming the test's timing budget.
     let fake_agent = cargo_bin("fake-agent");
     let wrapper = wrapper_dir.path().join("agent-wrapper.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &wrapper,
         format!(
             "#!/bin/bash\n\
@@ -1781,13 +1777,7 @@ fn reviewer_ceiling_kills_reviewer_and_respawns() {
              exec \"{fake_agent}\" \"$@\"\n",
             fake_agent = fake_agent.display(),
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let sentinel = tempfile::tempdir().unwrap();
     let sentinel_path = sentinel.path().to_string_lossy().to_string();

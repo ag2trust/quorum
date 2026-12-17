@@ -1,9 +1,6 @@
 use std::{
     env, fs,
-    os::unix::{
-        fs::PermissionsExt,
-        process::{CommandExt, ExitStatusExt},
-    },
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Mutex, MutexGuard},
@@ -344,21 +341,12 @@ fn git<const N: usize>(cwd: &Path, args: [&str; N]) {
 }
 
 fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("write fixture executable");
-    let mut permissions = fs::metadata(path)
-        .expect("stat fixture executable")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).expect("chmod fixture executable");
+    crate::write_executable::write_executable(path, contents);
 }
 
 fn copy_executable(source: &Path, destination: &Path) {
-    fs::copy(source, destination).expect("copy preflight fixture source");
-    let mut permissions = fs::metadata(destination)
-        .expect("stat copied preflight source")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(destination, permissions).expect("chmod copied preflight source");
+    let contents = fs::read(source).expect("read preflight fixture source");
+    crate::write_executable::write_executable(destination, contents);
 }
 
 fn assert_gate(timing: &Value, name: &str, expected_exit_code: i64) {

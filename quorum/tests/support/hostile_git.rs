@@ -16,7 +16,6 @@
 #![allow(dead_code)]
 
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -110,38 +109,11 @@ pub fn git_stdin(dir: &Path, args: &[&str], stdin: &[u8]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-/// Write an executable script at `path`.
-///
-/// The file is written by a child `cat`, never through a descriptor in this
-/// process: a test thread that forks while this process holds a writable
-/// descriptor for the script hands that descriptor to its child until exec, and
-/// exec'ing the script then fails with ETXTBSY ("Text file busy").
-pub fn write_executable(path: &Path, body: &str) {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    let mut child = Command::new("/bin/sh")
-        .env_clear()
-        .args(["-c", "exec /bin/cat > \"$1\"", "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(body.as_bytes())
-        .unwrap();
-    let status = child.wait().unwrap();
-    assert!(
-        status.success(),
-        "writing {} failed: {status}",
-        path.display()
-    );
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
+// The `quorum` unit tests also load this file as `crate::test_exec`.
+#[allow(clippy::duplicate_mod)]
+#[path = "write_executable.rs"]
+mod write_executable;
+pub use write_executable::write_executable;
 
 /// Per-test tripwire directory plus the planted commands that write to it.
 pub struct Tripwire {
@@ -167,7 +139,7 @@ impl Tripwire {
 
     /// Plant a tripwire command at `path` that records `name`.
     pub fn install(&self, path: &Path, name: &str) {
-        write_executable(path, &self.body(name));
+        write_executable(path, self.body(name));
     }
 
     /// A tripwire command in the shared tripwire bin directory.

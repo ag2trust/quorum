@@ -1426,20 +1426,14 @@ exec sleep 300
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_planner_run_envelope_survives_only_with_mcp() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let fake_codex = tmp.path().join("fake-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_codex,
             r#"#!/bin/sh
 printf '{"repo":"%s","agent":"%s","run":"%s","endpoint":"%s","home":"%s","gh":"%s","openai":"%s","orchestrator":"%s"}\n' "$QUORUM_REPO" "$QUORUM_AGENT" "$QUORUM_RUN_ID" "$QUORUM_AGENT_ENDPOINT" "$QUORUM_HOME" "$GH_TOKEN" "$OPENAI_API_KEY" "$QUORUM_ORCHESTRATOR_TOKEN"
 "#,
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, permissions).unwrap();
+        );
 
         for (agent_mcp, expect_envelope) in [
             (Some(crate::serve::runner::AGENT_MCP_SERVER), true),
@@ -1561,19 +1555,13 @@ printf '{"repo":"%s","agent":"%s","run":"%s","endpoint":"%s","home":"%s","gh":"%
     /// policy after the spec environment.
     #[tokio::test]
     async fn every_codex_spawn_path_drops_github_and_quorum_home_authority() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let fake_codex = tmp.path().join("fake-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_codex,
             "#!/bin/sh\nprintf 'gh=%s\\ngithub=%s\\nquorum_home=%s\\nrun=%s\\ngh_config=%s\\nend\\n' \
              \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"$QUORUM_HOME\" \"$QUORUM_RUN_ID\" \"$GH_CONFIG_DIR\"\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, permissions).unwrap();
+        );
 
         let env_vars: Vec<(String, String)> = vec![
             ("QUORUM_RUN_ID".into(), "run-capability".into()),
@@ -1648,20 +1636,14 @@ printf '{"repo":"%s","agent":"%s","run":"%s","endpoint":"%s","home":"%s","gh":"%
 
     #[tokio::test]
     async fn planner_spawn_strips_coordination_authority_but_preserves_provider_auth() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let fake_codex = tmp.path().join("fake-codex");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_codex,
             r#"#!/bin/sh
 printf '{"quorum_agent":"%s","quorum_home":"%s","quorum_repo":"%s","quorum_run_id":"%s","gh_token":"%s","github_token":"%s","openai_api_key":"%s","codex_home":"%s","harmless":"%s"}\n' "$QUORUM_AGENT" "$QUORUM_HOME" "$QUORUM_REPO" "$QUORUM_RUN_ID" "$GH_TOKEN" "$GITHUB_TOKEN" "$OPENAI_API_KEY" "$CODEX_HOME" "$HARMLESS"
 "#,
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, permissions).unwrap();
+        );
 
         let spec = CodexSpec {
             worktree: tmp.path().to_path_buf(),
@@ -1794,8 +1776,6 @@ printf '{"quorum_agent":"%s","quorum_home":"%s","quorum_repo":"%s","quorum_run_i
     /// boundary for a fresh provider-issued thread and its exact resume.
     #[tokio::test]
     async fn real_cli_forwards_managed_environment_to_fresh_and_resumed_mcp_children() {
-        use std::os::unix::fs::PermissionsExt;
-
         if !codex_available() {
             eprintln!("skipped: no codex binary on PATH");
             return;
@@ -1804,7 +1784,7 @@ printf '{"quorum_agent":"%s","quorum_home":"%s","quorum_repo":"%s","quorum_run_i
         let tmp = tempfile::tempdir().unwrap();
         let capture = tmp.path().join("mcp-environment.log");
         let fake_quorum = tmp.path().join("quorum");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_quorum,
             format!(
                 r#"#!/bin/sh
@@ -1822,11 +1802,7 @@ while IFS= read -r request; do :; done
 "#,
                 capture.display()
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_quorum).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_quorum, permissions).unwrap();
+        );
 
         let codex_home = tmp.path().join("codex-home");
         std::fs::create_dir(&codex_home).unwrap();
@@ -1978,7 +1954,6 @@ while IFS= read -r request; do :; done
     #[tokio::test]
     #[ignore = "real codex binary; run with --ignored"]
     async fn codex_planner_sandbox_allows_mcp_socket() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -2021,7 +1996,7 @@ while IFS= read -r request; do :; done
         let marker = tmp.path().join("connected");
         let probe_log = tmp.path().join("probe.log");
         let fake_quorum = tmp.path().join("quorum");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_quorum,
             format!(
                 r#"#!/bin/sh
@@ -2040,11 +2015,7 @@ while IFS= read -r _line; do :; done
                 socket = socket.display().to_string(),
                 marker = marker.display().to_string(),
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_quorum).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_quorum, permissions).unwrap();
+        );
 
         let codex_home = tmp.path().join("codex-home");
         std::fs::create_dir(&codex_home).unwrap();

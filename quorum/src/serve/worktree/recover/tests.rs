@@ -93,7 +93,6 @@ fn recover_refs(repo: &Path, task: i64) -> Vec<String> {
 
 #[cfg(unix)]
 fn failing_git_shim(dir: &Path, fail_on: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let real = String::from_utf8(
         StdCommand::new("sh")
             .args(["-c", "command -v git"])
@@ -105,14 +104,12 @@ fn failing_git_shim(dir: &Path, fail_on: &str) -> PathBuf {
     .trim()
     .to_string();
     let shim = dir.join("git-shim");
-    std::fs::write(
+    crate::test_exec::write_executable(
         &shim,
         format!(
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"{fail_on}\" ] && {{ echo injected >&2; exit 1; }}; done\nexec \"{real}\" \"$@\"\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     shim
 }
 
