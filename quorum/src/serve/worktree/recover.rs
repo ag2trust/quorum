@@ -1,9 +1,10 @@
 //! Worker-work preservation ("recover refs").
 //!
-//! Every daemon teardown of a worker worktree force-removes the checkout and
-//! most paths also delete the local branch. Workers commit but never push, so
-//! both uncommitted edits and committed-but-unpushed commits would be lost.
-//! Before any such destruction the daemon snapshots the work into a
+//! Every daemon teardown of a worker worktree retires the checkout (moves the
+//! directory aside under `.retired/`, see `retire_worktree_unlocked`)
+//! and most paths also delete the local branch. Workers commit but never
+//! push, so committed-but-unpushed commits would be lost with the branch.
+//! Before any such teardown the daemon pins those commits into a
 //! daemon-owned ref namespace:
 //!
 //! ```text
@@ -15,19 +16,23 @@
 //! operator may create by hand. Any ref keeps its objects reachable after the
 //! worktree is pruned.
 //!
+//! Uncommitted state is never snapshotted: `git add` in a worker-writable
+//! checkout would run the filters and attribute drivers planted there. The
+//! retired directory keeps that state on disk instead. Snapshot refs
+//! recorded by earlier daemons (`snapshot_parent` set) are still verified
+//! and restored on resume.
+//!
 //! Trust: managed workers share this repository's ref store and can write any
 //! ref, including this namespace. A ref is therefore never authority by name.
 //! The serving layer records every ref this module creates (`recover_refs`
 //! table) and passes only recorded refs back in as `trusted`; resume
-//! re-verifies that the ref still names the recorded SHA (and, for a
+//! re-verifies that the ref still names the recorded SHA (and, for a legacy
 //! snapshot, the recorded parent and daemon identity). Unrecorded refs are
 //! never resumed and never count as preserving a worker's commits.
 //!
-//! The snapshot uses plumbing only (temporary `GIT_INDEX_FILE`, `add`,
-//! `write-tree`, `commit-tree`, `update-ref`): no hooks run, the worktree's
-//! real index and files are untouched, and the ref is written last with a
-//! create-only CAS. A daemon that dies mid-snapshot leaves the worktree intact
-//! and no partial ref; the next teardown attempt simply snapshots again.
+//! The ref is written with a create-only CAS before anything is retired; a
+//! daemon that dies in between leaves the worktree in place and the next
+//! teardown attempt pins again.
 
 use super::{git_diagnostic, run_git, WorktreeManager};
 use std::path::Path;
@@ -76,12 +81,13 @@ impl RecoverIdentity {
 pub struct RecoverRef {
     pub refname: String,
     pub sha: String,
-    /// `Some(parent)` when `sha` is a daemon snapshot commit of uncommitted
-    /// state on top of `parent`; `None` for pinned worker commits.
+    /// `Some(parent)` when `sha` is a (legacy) daemon snapshot commit of
+    /// uncommitted state on top of `parent`; `None` for pinned worker commits.
     pub snapshot_parent: Option<String>,
-    /// Untracked files could not be captured; only tracked changes are in it.
+    /// Legacy snapshot whose untracked files could not be captured.
     pub tracked_only: bool,
-    /// Why untracked files were skipped (only on a freshly created ref).
+    /// Why untracked files were skipped. The daemon no longer snapshots
+    /// uncommitted state, so freshly created refs always carry `None`.
     pub untracked_skip: Option<String>,
 }
 
@@ -207,10 +213,12 @@ fn now_millis() -> u128 {
 }
 
 impl WorktreeManager {
-    /// Snapshot any work that destroying `worktree_dir` and/or deleting
-    /// `deleting_branch` would lose. Returns the refs created (empty when the
-    /// worktree is clean and nothing is unique to the branch, or when an
-    /// identical trusted snapshot already exists). Caller MUST hold
+    /// Pin any commits that destroying `worktree_dir` and/or deleting
+    /// `deleting_branch` would lose. Returns the refs created (empty when
+    /// nothing is unique to the worktree HEAD or the branch). Uncommitted
+    /// state is never captured here: running `git add` in a worker-writable
+    /// checkout would run its planted filters and attributes, so teardown
+    /// retires the directory (keeping it on disk) instead. Caller MUST hold
     /// `self.lock`.
     pub(super) async fn preserve_unlocked(
         &self,
@@ -220,9 +228,7 @@ impl WorktreeManager {
         identity: &RecoverIdentity,
     ) -> Result<Vec<RecoverRef>, String> {
         let bucket = recover_bucket(identity.task_id);
-        // (commit, snapshot_parent, untracked_skip)
-        let mut candidates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-        let mut worktree_head = None;
+        let mut candidates: Vec<String> = Vec::new();
 
         if let Some(worktree) = worktree_dir {
             if self.is_worktree_root_unlocked(worktree).await? {
@@ -232,50 +238,7 @@ impl WorktreeManager {
                     .ok_or_else(|| {
                         format!("worktree {} has no resolvable HEAD", worktree.display())
                     })?;
-                let head_tree = self
-                    .rev_parse_unlocked(worktree, "HEAD^{tree}")
-                    .await?
-                    .ok_or_else(|| "worktree HEAD tree is unresolvable".to_string())?;
-                let (tree, untracked_skip) = self.snapshot_tree_unlocked(worktree).await?;
-                // A tracked-only fallback is acceptable only when it actually
-                // records a new snapshot (loudly). If untracked capture failed
-                // and nothing new would be written, the untracked files would
-                // be destroyed silently: refuse instead.
-                let refuse_untracked_loss = |why: &str| {
-                    format!(
-                        "untracked files could not be captured ({}) and {why}; \
-                         refusing to destroy the worktree",
-                        untracked_skip.as_deref().unwrap_or_default()
-                    )
-                };
-                if tree != head_tree {
-                    let duplicate = self
-                        .trusted_snapshot_exists_unlocked(repo_dir, &identity.trusted, &tree, &head)
-                        .await?;
-                    if duplicate && untracked_skip.is_some() {
-                        return Err(refuse_untracked_loss(
-                            "the tracked changes are already preserved",
-                        ));
-                    }
-                    if !duplicate {
-                        let commit = self
-                            .commit_snapshot_unlocked(
-                                repo_dir,
-                                &tree,
-                                &head,
-                                identity,
-                                untracked_skip.is_some(),
-                            )
-                            .await?;
-                        candidates.push((commit, Some(head.clone()), untracked_skip));
-                    }
-                } else {
-                    if untracked_skip.is_some() {
-                        return Err(refuse_untracked_loss("there are no tracked changes"));
-                    }
-                    candidates.push((head.clone(), None, None));
-                }
-                worktree_head = Some(head);
+                candidates.push(head);
             }
         }
         if let Some(branch) = deleting_branch {
@@ -283,34 +246,26 @@ impl WorktreeManager {
                 .rev_parse_unlocked(repo_dir, &format!("refs/heads/{branch}^{{commit}}"))
                 .await?
             {
-                if worktree_head.as_deref() != Some(tip.as_str()) {
-                    candidates.push((tip, None, None));
+                if !candidates.contains(&tip) {
+                    candidates.push(tip);
                 }
             }
         }
 
         let mut created = Vec::new();
         let millis = now_millis();
-        for (index, (commit, snapshot_parent, untracked_skip)) in candidates.into_iter().enumerate()
-        {
-            if snapshot_parent.is_none()
-                && !self
-                    .commit_unique_unlocked(repo_dir, &commit, deleting_branch, &identity.trusted)
-                    .await?
+        for (index, commit) in candidates.into_iter().enumerate() {
+            if !self
+                .commit_unique_unlocked(repo_dir, &commit, deleting_branch, &identity.trusted)
+                .await?
             {
                 continue;
             }
-            let tracked_only = snapshot_parent.is_some() && untracked_skip.is_some();
-            let reason = if tracked_only {
-                format!("{}-tracked-only", identity.reason)
-            } else {
-                identity.reason.clone()
-            };
             let refname = format!(
                 "{bucket}/{:013}/{}/{}",
                 millis + index as u128,
                 recover_component(&identity.agent),
-                recover_component(&reason),
+                recover_component(&identity.reason),
             );
             let mut update = self.git_cmd(repo_dir);
             update.args([
@@ -333,13 +288,7 @@ impl WorktreeManager {
                     git_diagnostic(&out.stderr)
                 ));
             }
-            created.push(RecoverRef {
-                refname,
-                sha: commit,
-                snapshot_parent,
-                tracked_only,
-                untracked_skip: if tracked_only { untracked_skip } else { None },
-            });
+            created.push(RecoverRef::listed(&refname, &commit));
         }
         if !created.is_empty() && identity.task_id.is_none() {
             self.prune_bucket_unlocked(repo_dir, &bucket, UNATTRIBUTED_KEEP)
@@ -348,11 +297,12 @@ impl WorktreeManager {
         Ok(created)
     }
 
-    /// Preserve, then force-remove the worktree and optionally delete its
-    /// branch. A preservation failure destroys nothing.
+    /// Preserve, then retire the worktree (move it aside, prune its
+    /// registration) and optionally delete its branch. A preservation
+    /// failure destroys nothing.
     ///
     /// `record` durably records the created refs (write ref → record row →
-    /// destroy). If recording fails nothing is destroyed.
+    /// retire). If recording fails nothing is retired.
     pub async fn release_preserving<F, Fut>(
         &self,
         repo_dir: &Path,
@@ -378,46 +328,26 @@ impl WorktreeManager {
             })?;
         }
 
-        let mut remove_error = None;
-        match std::fs::symlink_metadata(worktree_dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => {
-                let mut cmd = self.git_cmd(repo_dir);
-                cmd.args(["worktree", "remove"])
-                    .arg(worktree_dir)
-                    .arg("--force");
-                match run_git(cmd, self.local_timeout, "git worktree remove").await {
-                    Ok(out) if out.status.success() => {}
-                    Ok(out) => {
-                        remove_error = Some(format!(
-                            "git worktree remove failed: {}",
-                            git_diagnostic(&out.stderr)
-                        ))
-                    }
-                    Err(error) => remove_error = Some(error),
-                }
-            }
-        }
+        self.retire_worktree_unlocked(repo_dir, worktree_dir)
+            .await
+            .map_err(ReleaseError::Remove)?;
         if let Some(branch) = deleting {
-            if remove_error.is_none() {
-                let mut cmd = self.git_cmd(repo_dir);
-                cmd.args(["branch", "-D", branch]);
-                match run_git(cmd, self.local_timeout, "git branch -D").await {
-                    Ok(out) if out.status.success() => {}
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        if !stderr.contains("not found") {
-                            remove_error = Some(format!("git branch -D {branch} failed: {stderr}"));
-                        }
+            let mut cmd = self.git_cmd(repo_dir);
+            cmd.args(["branch", "-D", branch]);
+            match run_git(cmd, self.local_timeout, "git branch -D").await {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.contains("not found") {
+                        return Err(ReleaseError::Remove(format!(
+                            "git branch -D {branch} failed: {stderr}"
+                        )));
                     }
-                    Err(error) => remove_error = Some(error),
                 }
+                Err(error) => return Err(ReleaseError::Remove(error)),
             }
         }
-        match remove_error {
-            Some(error) => Err(ReleaseError::Remove(error)),
-            None => Ok(created),
-        }
+        Ok(created)
     }
 
     /// The branch ref registered for the worktree at `path`: `None` when the
@@ -796,127 +726,6 @@ impl WorktreeManager {
         let top = std::fs::canonicalize(&top).ok();
         let dir = std::fs::canonicalize(dir).ok();
         Ok(top.is_some() && top == dir)
-    }
-
-    /// Tree of the worktree's full state built in a throwaway index. When
-    /// capturing untracked files fails (e.g. a huge untracked tree times
-    /// out), fall back to tracked changes only and report why; fail only if
-    /// even that fails.
-    async fn snapshot_tree_unlocked(
-        &self,
-        worktree: &Path,
-    ) -> Result<(String, Option<String>), String> {
-        match self.build_tree_unlocked(worktree, "-A").await {
-            Ok(tree) => Ok((tree, None)),
-            Err(full) => match self.build_tree_unlocked(worktree, "-u").await {
-                Ok(tree) => Ok((tree, Some(full))),
-                Err(tracked) => Err(format!("{full}; tracked-only fallback: {tracked}")),
-            },
-        }
-    }
-
-    async fn build_tree_unlocked(&self, worktree: &Path, add_mode: &str) -> Result<String, String> {
-        let scratch = tempfile::tempdir()
-            .map_err(|error| format!("cannot create snapshot index dir: {error}"))?;
-        let index = scratch.path().join("index");
-        let steps: [(&[&str], &str); 3] = [
-            (&["read-tree", "HEAD"], "git read-tree snapshot"),
-            (&["add", add_mode, "--", "."], "git add snapshot"),
-            (&["write-tree"], "git write-tree snapshot"),
-        ];
-        let mut tree = String::new();
-        for (args, label) in steps {
-            let mut cmd = self.git_cmd(worktree);
-            cmd.env("GIT_INDEX_FILE", &index).args(args);
-            let out = run_git(cmd, self.local_timeout, label).await?;
-            if !out.status.success() {
-                return Err(format!("{label} failed: {}", git_diagnostic(&out.stderr)));
-            }
-            tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
-        if tree.is_empty() {
-            return Err("git write-tree snapshot returned no tree".into());
-        }
-        Ok(tree)
-    }
-
-    async fn commit_snapshot_unlocked(
-        &self,
-        repo_dir: &Path,
-        tree: &str,
-        parent: &str,
-        identity: &RecoverIdentity,
-        tracked_only: bool,
-    ) -> Result<String, String> {
-        let message = format!(
-            "{SNAPSHOT_SUBJECT_PREFIX}: task {} agent {} ({})\n\n\
-             Uncommitted worktree state preserved by the daemon before teardown.{}\n",
-            identity
-                .task_id
-                .map_or_else(|| "unknown".to_string(), |id| format!("#{id}")),
-            recover_component(&identity.agent),
-            recover_component(&identity.reason),
-            if tracked_only {
-                " Untracked files were NOT captured."
-            } else {
-                ""
-            },
-        );
-        let mut cmd = self.git_cmd(repo_dir);
-        cmd.env("GIT_AUTHOR_NAME", SNAPSHOT_IDENTITY_NAME)
-            .env("GIT_AUTHOR_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
-            .env("GIT_COMMITTER_NAME", SNAPSHOT_IDENTITY_NAME)
-            .env("GIT_COMMITTER_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
-            .args([
-                "commit-tree",
-                "--no-gpg-sign",
-                tree,
-                "-p",
-                parent,
-                "-m",
-                &message,
-            ]);
-        let out = run_git(cmd, self.local_timeout, "git commit-tree snapshot").await?;
-        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !out.status.success() || sha.is_empty() {
-            return Err(format!(
-                "git commit-tree snapshot failed: {}",
-                git_diagnostic(&out.stderr)
-            ));
-        }
-        Ok(sha)
-    }
-
-    /// A trusted snapshot that still exists with the same tree on `parent`.
-    async fn trusted_snapshot_exists_unlocked(
-        &self,
-        repo_dir: &Path,
-        trusted: &[RecoverRef],
-        tree: &str,
-        parent: &str,
-    ) -> Result<bool, String> {
-        for recover in trusted {
-            if recover.snapshot_parent.as_deref() != Some(parent) {
-                continue;
-            }
-            if self
-                .rev_parse_unlocked(repo_dir, &recover.refname)
-                .await?
-                .as_deref()
-                != Some(recover.sha.as_str())
-            {
-                continue;
-            }
-            if self
-                .rev_parse_unlocked(repo_dir, &format!("{}^{{tree}}", recover.sha))
-                .await?
-                .as_deref()
-                == Some(tree)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// True when `commit` has history reachable from no ref other than the

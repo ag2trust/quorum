@@ -4758,12 +4758,7 @@ esac
 "#,
             checks = checks_behavior
         );
-        std::fs::write(&shim_path, script).unwrap();
-        std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&shim_path)
-            .output()
-            .unwrap();
+        crate::test_exec::write_executable(&shim_path, script);
         shim_path
     }
 

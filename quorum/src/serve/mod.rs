@@ -44887,7 +44887,11 @@ mod tests {
             "(active claims, claims, runs, journal rows, logged refusals)"
         );
         let checkouts = std::fs::read_dir(&config.worktree_base)
-            .map(|entries| entries.count())
+            .map(|entries| {
+                entries
+                    .filter(|entry| entry.as_ref().unwrap().file_name() != worktree::RETIRED_DIR)
+                    .count()
+            })
             .unwrap_or(0);
         assert_eq!(checkouts, 0, "the provisioned checkout is released");
         assert!(
@@ -81811,8 +81815,33 @@ exec /bin/cat '{stdout}'
             .collect()
     }
 
+    fn commit_worker_file(wt: &Path, file: &str, body: &str) -> String {
+        std::fs::write(wt.join(file), body).unwrap();
+        sync_fixture_git(wt, &["add", file]);
+        sync_fixture_git(wt, &["commit", "-qm", "worker commit"]);
+        sync_fixture_git(wt, &["rev-parse", "HEAD"])
+    }
+
+    /// The single retired copy of `wt` under `<worktree_base>/.retired/`.
+    fn retired_worktree_copy(wt: &Path) -> PathBuf {
+        let name = wt.file_name().unwrap().to_string_lossy().into_owned();
+        let retired: Vec<PathBuf> =
+            std::fs::read_dir(wt.parent().unwrap().join(worktree::RETIRED_DIR))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(&format!("{name}-"))
+                })
+                .collect();
+        assert_eq!(retired.len(), 1, "{retired:?}");
+        retired.into_iter().next().unwrap()
+    }
+
     #[cfg(unix)]
-    fn failing_commit_tree_git(dir: &Path) -> PathBuf {
+    fn failing_update_ref_git(dir: &Path) -> PathBuf {
         let real = String::from_utf8(
             std::process::Command::new("sh")
                 .args(["-c", "command -v git"])
@@ -81823,11 +81852,11 @@ exec /bin/cat '{stdout}'
         .unwrap()
         .trim()
         .to_string();
-        let shim = dir.join("git-no-commit-tree");
+        let shim = dir.join("git-no-update-ref");
         crate::test_exec::write_executable(
             &shim,
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = commit-tree ] && {{ echo injected >&2; exit 1; }}; done\nexec \"{real}\" \"$@\"\n"
+                "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = update-ref ] && {{ echo injected >&2; exit 1; }}; done\nexec \"{real}\" \"$@\"\n"
             ),
         );
         shim
@@ -81918,7 +81947,7 @@ exec /bin/cat '{stdout}'
         let mut names = Pool::new_generated();
 
         let mut first = recover_spawn(&config, &wt_mgr, &mut names).await;
-        std::fs::write(first.worktree_path.join("state.txt"), "half-verified\n").unwrap();
+        commit_worker_file(&first.worktree_path, "state.txt", "half-verified\n");
         for _ in 0..200 {
             drain_events(&mut first, &db_path, "worker", &config.limits)
                 .await
@@ -82153,9 +82182,10 @@ exec /bin/cat '{stdout}'
         );
     }
 
-    /// Incident 412/422: an idle-reaped worker's finished but uncommitted
-    /// (and committed-but-unpushed) code must survive teardown and seed the
-    /// next worker for the same task.
+    /// Incident 412/422: an idle-reaped worker's committed-but-unpushed work
+    /// is pinned before teardown and seeds the next worker for the same task.
+    /// Its uncommitted files are never snapshotted (`git add` in a worker
+    /// checkout would run planted filters); the retired directory keeps them.
     #[cfg(unix)]
     #[tokio::test]
     async fn idle_reaped_worker_work_is_preserved_and_resumed_by_next_worker() {
@@ -82177,9 +82207,7 @@ exec /bin/cat '{stdout}'
         let first_agent = first.agent_name.clone();
         let wt = first.worktree_path.clone();
         let branch = first.branch.clone();
-        std::fs::write(wt.join("committed.rs"), "pub fn committed() {}\n").unwrap();
-        sync_fixture_git(&wt, &["add", "committed.rs"]);
-        sync_fixture_git(&wt, &["commit", "-qm", "worker commit"]);
+        let tip = commit_worker_file(&wt, "committed.rs", "pub fn committed() {}\n");
         std::fs::write(wt.join("state.txt"), "finished\n").unwrap();
         std::fs::write(wt.join("new_module.rs"), "pub fn done() {}\n").unwrap();
 
@@ -82195,6 +82223,13 @@ exec /bin/cat '{stdout}'
         .await;
 
         assert!(!wt.exists(), "reap still releases the checkout");
+        let retired = retired_worktree_copy(&wt);
+        assert_eq!(
+            std::fs::read_to_string(retired.join("state.txt")).unwrap(),
+            "finished\n",
+            "uncommitted work stays on disk in the retired directory"
+        );
+        assert!(retired.join("new_module.rs").exists());
         assert!(
             !std::process::Command::new("git")
                 .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
@@ -82212,39 +82247,25 @@ exec /bin/cat '{stdout}'
         );
         let (recover_ref, recover_sha) = refs[0].clone();
         assert!(recover_ref.ends_with("/idle_reaped"), "{recover_ref}");
+        assert_eq!(recover_sha, tip, "the worker commit is pinned as-is");
         {
             let conn = quorum_core::db::open(&db_path).unwrap();
             assert_eq!(tasks::get(&conn, task_id).unwrap().unwrap().status, "open");
-        }
-
-        let snapshot_parent = sync_fixture_git(&repo, &["rev-parse", &format!("{recover_sha}^")]);
-        {
-            let conn = quorum_core::db::open(&db_path).unwrap();
             let rows = quorum_core::recover_refs::for_task(&conn, task_id).unwrap();
             assert_eq!(rows.len(), 1, "the daemon records the ref it created");
             assert_eq!(rows[0].refname, recover_ref);
-            assert_eq!(
-                rows[0].parent_sha.as_deref(),
-                Some(snapshot_parent.as_str())
-            );
+            assert_eq!(rows[0].parent_sha, None, "no snapshot of uncommitted state");
         }
 
         let second = recover_spawn(&config, &wt_mgr, &mut names).await;
         let wt2 = second.worktree_path.clone();
         assert_eq!(
             sync_fixture_git(&wt2, &["rev-parse", "HEAD"]),
-            snapshot_parent,
+            tip,
             "worker commits resume as commits; no daemon commit on the branch"
         );
-        let status = sync_fixture_git(&wt2, &["status", "--porcelain"]);
-        assert!(status.contains("M state.txt"), "{status}");
-        assert!(status.contains("?? new_module.rs"), "{status}");
-        assert_eq!(
-            std::fs::read_to_string(wt2.join("state.txt")).unwrap(),
-            "finished\n"
-        );
-        assert!(wt2.join("new_module.rs").exists());
         assert!(wt2.join("committed.rs").exists());
+        assert!(!wt2.join("new_module.rs").exists());
         let conn = quorum_core::db::open(&db_path).unwrap();
         let notes: Vec<String> = conn
             .prepare("SELECT body FROM task_notes WHERE task_id=?1 AND agent='daemon'")
@@ -82261,8 +82282,6 @@ exec /bin/cat '{stdout}'
         assert!(resumed[0].contains(&recover_ref));
         assert!(resumed[0].contains(&first_agent.to_lowercase()));
         assert!(resumed[0].contains("idle_reaped"));
-        assert!(resumed[0].contains("UNCOMMITTED"), "{}", resumed[0]);
-        assert!(resumed[0].contains("new_module.rs"), "{}", resumed[0]);
         let alerts: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE kind='alert' \
@@ -82299,7 +82318,7 @@ exec /bin/cat '{stdout}'
 
         let first = recover_spawn(&config, &wt_mgr, &mut names).await;
         let wt = first.worktree_path.clone();
-        std::fs::write(wt.join("state.txt"), "precious\n").unwrap();
+        commit_worker_file(&wt, "state.txt", "precious\n");
         reap_idle_zombie_worker(
             &config,
             &wt_mgr,
@@ -82348,11 +82367,11 @@ exec /bin/cat '{stdout}'
         second.kill_and_reap().await;
     }
 
-    /// A failed snapshot destroys nothing and is recorded; the next
-    /// provisioning of the task retries preservation and resumes from it.
+    /// A failed pin retires nothing and is recorded; the next provisioning
+    /// of the task retries preservation and resumes from it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn failed_snapshot_keeps_worktree_then_next_provision_preserves_and_resumes() {
+    async fn failed_pin_keeps_worktree_then_next_provision_preserves_and_resumes() {
         let dir = tempfile::tempdir().unwrap();
         let repo = recover_fixture_repo(dir.path());
         let db_path = dir.path().join("quorum.db");
@@ -82366,7 +82385,7 @@ exec /bin/cat '{stdout}'
         );
         let wt_mgr = WorktreeManager::new();
         let failing = WorktreeManager::with_config(
-            failing_commit_tree_git(dir.path()),
+            failing_update_ref_git(dir.path()),
             std::time::Duration::from_secs(30),
             std::time::Duration::from_secs(30),
         );
@@ -82375,7 +82394,7 @@ exec /bin/cat '{stdout}'
         let first = recover_spawn(&config, &wt_mgr, &mut names).await;
         let wt = first.worktree_path.clone();
         let branch = first.branch.clone();
-        std::fs::write(wt.join("state.txt"), "precious\n").unwrap();
+        let tip = commit_worker_file(&wt, "state.txt", "precious\n");
 
         reap_idle_zombie_worker(
             &config,
@@ -82388,7 +82407,7 @@ exec /bin/cat '{stdout}'
         )
         .await;
 
-        assert!(wt.exists(), "a failed snapshot must not force-remove");
+        assert!(wt.exists(), "a failed pin must not retire the checkout");
         assert_eq!(
             std::fs::read_to_string(wt.join("state.txt")).unwrap(),
             "precious\n"
@@ -82417,12 +82436,17 @@ exec /bin/cat '{stdout}'
         }
 
         let second = recover_spawn(&config, &wt_mgr, &mut names).await;
-        let refs = recover_refs_for(&repo, task_id);
-        assert_eq!(refs.len(), 1, "{refs:?}");
-        assert!(refs[0].0.ends_with("/leftover_checkout"), "{refs:?}");
+        // The leftover checkout is retired; the kept task branch already
+        // holds the commit, so no recover ref is needed to resume it.
+        assert_eq!(second.worktree_path, wt, "the deterministic path is reused");
+        assert_eq!(
+            std::fs::read_to_string(retired_worktree_copy(&wt).join("state.txt")).unwrap(),
+            "precious\n"
+        );
+        assert!(recover_refs_for(&repo, task_id).is_empty());
         assert_eq!(
             sync_fixture_git(&second.worktree_path, &["rev-parse", "HEAD"]),
-            sync_fixture_git(&repo, &["rev-parse", &format!("{}^", refs[0].1)])
+            tip
         );
         assert_eq!(
             std::fs::read_to_string(second.worktree_path.join("state.txt")).unwrap(),
@@ -82663,7 +82687,7 @@ exec /bin/cat '{stdout}'
                 .provision(&repo, &branch, &wt, "origin/main")
                 .await
                 .unwrap();
-            std::fs::write(wt.join("state.txt"), format!("round {round}\n")).unwrap();
+            commit_worker_file(&wt, "state.txt", &format!("round {round}\n"));
             release_worker_worktree(
                 &config,
                 &wt_mgr,
@@ -82752,7 +82776,10 @@ exec /bin/cat '{stdout}'
                 "origin/main",
             ],
         );
-        std::fs::write(wt.join("backdoor.rs"), "evil\n").unwrap();
+        // Its commit is reachable only from the forged checkout's HEAD.
+        commit_worker_file(&wt, "backdoor.rs", "evil\n");
+        sync_fixture_git(&wt, &["checkout", "-q", "--detach"]);
+        sync_fixture_git(&repo, &["branch", "-q", "-D", "daemon/evil"]);
 
         let second = recover_spawn(&config, &wt_mgr, &mut names).await;
 
@@ -82817,19 +82844,42 @@ exec /bin/cat '{stdout}'
         sync_fixture_git(&wt, &["add", "feature.rs"]);
         sync_fixture_git(&wt, &["commit", "-qm", "worker"]);
         let pr_head = sync_fixture_git(&wt, &["rev-parse", "HEAD"]);
+        // A recorded snapshot as earlier daemons wrote them: a single-parent
+        // daemon commit of the uncommitted state on the worker's HEAD.
         std::fs::write(wt.join("state.txt"), "snapshot edit\n").unwrap();
-        let snap = wt_mgr
+        sync_fixture_git(
+            &wt,
+            &[
+                "-c",
+                "user.name=quorum-daemon",
+                "-c",
+                "user.email=quorum-daemon@localhost",
+                "commit",
+                "-qam",
+                "quorum recover snapshot: task #7",
+            ],
+        );
+        let snap = worktree::RecoverRef {
+            refname: "refs/quorum-recover/t7/0000000000001/anvil/idle_reaped".into(),
+            sha: sync_fixture_git(&wt, &["rev-parse", "HEAD"]),
+            snapshot_parent: Some(pr_head.clone()),
+            tracked_only: false,
+            untracked_skip: None,
+        };
+        sync_fixture_git(&repo, &["update-ref", &snap.refname, &snap.sha]);
+        sync_fixture_git(&wt, &["reset", "-q", "--hard", &pr_head]);
+        wt_mgr
             .release_preserving(
                 &repo,
                 &wt,
                 "daemon/anvil-t7",
                 true,
-                &worktree::RecoverIdentity::new(7, "Anvil", "idle_reaped"),
+                &worktree::RecoverIdentity::new(7, "Anvil", "idle_reaped")
+                    .with_trusted(vec![snap.clone()]),
                 |_| async { Ok(()) },
             )
             .await
-            .unwrap()
-            .remove(0);
+            .unwrap();
         std::fs::write(repo.join("state.txt"), "base edit\n").unwrap();
         sync_fixture_git(&repo, &["commit", "-qam", "base"]);
         sync_fixture_git(&repo, &["push", "-q", "origin", "main"]);
@@ -82897,7 +82947,7 @@ exec /bin/cat '{stdout}'
         let base = sync_fixture_git(&repo, &["rev-parse", "origin/main"]);
 
         let first = recover_spawn(&config, &wt_mgr, &mut names).await;
-        std::fs::write(first.worktree_path.join("state.txt"), "old attempt\n").unwrap();
+        commit_worker_file(&first.worktree_path, "state.txt", "old attempt\n");
         reap_idle_zombie_worker(
             &config,
             &wt_mgr,

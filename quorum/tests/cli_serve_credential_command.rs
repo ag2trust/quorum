@@ -547,6 +547,42 @@ fn configure_credential_command(home: &std::path::Path, issuer: &std::path::Path
 
 /// Assert `needle` appears in no file below `root` (logs, DB, worktrees).
 fn assert_absent_from_tree(root: &std::path::Path, needle: &str) {
+    assert_absent_from_tree_except_committed(root, needle, None);
+}
+
+/// Like [`assert_absent_from_tree`], but a file inside a retired worktree
+/// (`.retired/`) whose exact bytes are a blob already in `repo_dir`'s object
+/// store is checked-out source (this repository's own tests name the
+/// needle), not a runtime leak. Any other retired file is still scanned.
+fn assert_absent_from_tree_except_committed(
+    root: &std::path::Path,
+    needle: &str,
+    repo_dir: Option<&std::path::Path>,
+) {
+    let committed = |path: &std::path::Path| {
+        let Some(repo_dir) = repo_dir else {
+            return false;
+        };
+        if !path.components().any(|c| c.as_os_str() == ".retired") {
+            return false;
+        }
+        let hashed = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["hash-object", "--no-filters"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(hashed.status.success(), "{hashed:?}");
+        let oid = String::from_utf8(hashed.stdout).unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["cat-file", "-e", oid.trim()])
+            .status()
+            .unwrap()
+            .success()
+    };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -564,7 +600,8 @@ fn assert_absent_from_tree(root: &std::path::Path, needle: &str) {
                 assert!(
                     !bytes
                         .windows(needle.len())
-                        .any(|window| window == needle.as_bytes()),
+                        .any(|window| window == needle.as_bytes())
+                        || committed(&path),
                     "token leaked into {}",
                     path.display()
                 );
@@ -669,7 +706,7 @@ fn credential_command_serves_startup_lookup_publication_and_merge() {
     assert!(!env_dump.is_empty(), "agent wrapper never ran");
     assert!(!env_dump.contains(TOKEN), "token in an agent environment");
     assert_absent_from_tree(home.path(), TOKEN);
-    assert_absent_from_tree(wt_base.path(), TOKEN);
+    assert_absent_from_tree_except_committed(wt_base.path(), TOKEN, Some(repo_dir.path()));
 }
 
 /// Fail closed: a failing credential command fails the startup repository
