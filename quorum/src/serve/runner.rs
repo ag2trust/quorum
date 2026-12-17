@@ -2578,7 +2578,6 @@ pub(crate) fn assert_run_private_gh_config(captured: &str, ambient: &str) {
 #[cfg(test)]
 pub(crate) mod discovery_probe {
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     pub(crate) const REPO: &str = "owner/name";
@@ -2654,9 +2653,11 @@ pub(crate) mod discovery_probe {
             std::fs::create_dir(&dir).unwrap();
             let quorum = crate::serve::collector::package_bin("quorum");
             let script = dir.join("provider");
-            std::fs::write(
+            // Written by a child process, never through a descriptor this
+            // process holds while other test threads fork (ETXTBSY).
+            crate::serve::hostile_git::write_executable(
                 &script,
-                format!(
+                &format!(
                     "#!/bin/sh\n\
                      out='{out}'\n\
                      IFS= read -r _turn || :\n\
@@ -2669,9 +2670,7 @@ pub(crate) mod discovery_probe {
                     out = dir.display(),
                     quorum = quorum.display(),
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             Probe { dir, script }
         }
 
