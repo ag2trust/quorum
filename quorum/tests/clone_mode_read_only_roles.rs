@@ -308,8 +308,8 @@ impl Scene {
             Role::Reviewer | Role::ContinuationReviewer => "daemon/worker-t1",
         };
         write_executable(
-            &dir.join("gh"),
-            &format!(
+            dir.join("gh"),
+            format!(
                 r#"#!/bin/sh
 cmd="${{1:-}} ${{2:-}}"
 if [ "$cmd" = "auth token" ]; then printf 'shim-token\n'; exit 0; fi
@@ -346,7 +346,7 @@ exit 1
         };
         write_executable(
             &path,
-            &format!(
+            format!(
                 r#"#!/bin/sh
 capture='{capture}'
 if [ ! -e "$capture" ]; then
