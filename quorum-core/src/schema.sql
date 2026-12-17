@@ -482,7 +482,13 @@ CREATE TABLE IF NOT EXISTS journal (
     provider        TEXT,
     continuation_id TEXT,
     local_branch    TEXT,
-    updated_at      INTEGER NOT NULL
+    updated_at      INTEGER NOT NULL,
+    -- Reviewer rows: the PR head SHA the daemon seeded into the reviewer
+    -- workspace for this session. Verdict recovery trusts only this value and
+    -- never reads the agent-writable workspace. NULL (legacy rows, a new
+    -- session, or a re-review fed without re-seeding) means no recoverable
+    -- reviewed head: recovery falls back to a fresh review.
+    seeded_head_sha TEXT
 );
 
 -- #228 durable approval record: an attested review verdict persisted against the

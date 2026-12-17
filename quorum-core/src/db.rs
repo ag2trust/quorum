@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Schema version this binary understands. Bump when adding a migration.
-pub const SCHEMA_VERSION: i64 = 85;
+pub const SCHEMA_VERSION: i64 = 86;
 
 /// SQLite per-connection busy timeout: how long the engine sleeps on a held lock before
 /// returning `SQLITE_BUSY`. 5s comfortably absorbs the BUSY window of any single in-process
@@ -1624,6 +1624,13 @@ fn migrate_txn(conn: &Connection, current: i64, fk_prior: bool) -> Result<Migrat
                 [],
             )?;
         }
+        // v86 records the daemon-seeded reviewer head SHA on the journal row, replacing
+        // the workspace `git rev-parse HEAD` read in reviewer verdict recovery. Additive
+        // and not backfilled: legacy rows read NULL, which recovery treats as "no
+        // recoverable reviewed head" and answers with a fresh review.
+        if current < 86 && !column_exists(conn, "journal", "seeded_head_sha")? {
+            conn.execute("ALTER TABLE journal ADD COLUMN seeded_head_sha TEXT", [])?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         // Integrity safety net, run while the transaction is still rollback-capable. The v57
         // rebuild preserves ids/data via INSERT…SELECT, so no reference should dangle; if one
@@ -2237,6 +2244,76 @@ mod tests {
             SCHEMA_VERSION,
             "a current database re-enters migrate as a no-op"
         );
+    }
+
+    /// A v85 journal has no seeded reviewer head. Upgrading adds the nullable
+    /// column without backfill (legacy rows read NULL), re-running the v86
+    /// branch over the existing column is a no-op that keeps written values,
+    /// and a DB one version newer than the binary is still refused.
+    #[test]
+    fn v85_to_v86_adds_journal_seeded_head_sha_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v85-journal-seed.db");
+        {
+            let raw = Connection::open(&path).unwrap();
+            apply_pragmas(&raw).unwrap();
+            migrate(&raw).unwrap();
+            raw.execute_batch(
+                "ALTER TABLE journal DROP COLUMN seeded_head_sha;
+                 INSERT INTO journal(agent,role,task_id,session_id,worktree,phase,pr,updated_at)
+                     VALUES ('legacy','reviewer',7,'s','/wt/r','reviewing',9,1);
+                 PRAGMA user_version=85;",
+            )
+            .unwrap();
+        }
+        let seed = |conn: &Connection| -> Option<String> {
+            conn.query_row(
+                "SELECT seeded_head_sha FROM journal WHERE agent='legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let migrated = open(&path).unwrap();
+        assert!(column_exists(&migrated, "journal", "seeded_head_sha").unwrap());
+        assert_eq!(seed(&migrated), None, "legacy rows are not backfilled");
+        assert_eq!(
+            crate::journal::seeded_head_sha(&migrated, "legacy", 7, 9).unwrap(),
+            None
+        );
+        assert_eq!(
+            migrated
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+
+        migrated
+            .execute(
+                "UPDATE journal SET seeded_head_sha='abc' WHERE agent='legacy'",
+                [],
+            )
+            .unwrap();
+        migrated.execute_batch("PRAGMA user_version=85;").unwrap();
+        drop(migrated);
+        let reopened = open(&path).unwrap();
+        assert_eq!(seed(&reopened).as_deref(), Some("abc"));
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+
+        reopened
+            .execute_batch(&format!("PRAGMA user_version={};", SCHEMA_VERSION + 1))
+            .unwrap();
+        drop(reopened);
+        assert!(matches!(
+            open(&path),
+            Err(QuorumError::SchemaTooNew { db, bin: SCHEMA_VERSION }) if db == SCHEMA_VERSION + 1
+        ));
     }
 
     /// A v75 database predates branch synchronization storage. Upgrading must
