@@ -1284,7 +1284,6 @@ impl<'a> RunWorkspace<'a> {
 
     /// A read-only role's clone-mode run over an exported tree, with the
     /// daemon-written materials in `inputs_dir`. It has no export declaration.
-    #[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 13
     pub fn clone_read_only(identity: CloneRunIdentity<'a>, inputs_dir: Option<&'a Path>) -> Self {
         Self {
             mount: MountMode::ReadOnly,

@@ -1536,6 +1536,7 @@ mod tests {
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
+            clone_read_only: None,
         }
     }
 
