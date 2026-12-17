@@ -2657,7 +2657,7 @@ pub(crate) mod discovery_probe {
             // process holds while other test threads fork (ETXTBSY).
             crate::serve::hostile_git::write_executable(
                 &script,
-                &format!(
+                format!(
                     "#!/bin/sh\n\
                      out='{out}'\n\
                      IFS= read -r _turn || :\n\
