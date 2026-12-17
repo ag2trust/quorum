@@ -16,6 +16,7 @@
 //! written: the fetched tip is resolved from the destination ref.
 
 use std::path::PathBuf;
+use std::sync::MutexGuard;
 use std::time::Duration;
 
 use super::{failed, PrivateRepo, OUTPUT_LIMIT};
@@ -24,8 +25,8 @@ use crate::git::{validate_ref_name, HardenedGit, TransportConfig, TransportGit};
 
 use super::url::RemoteUrl;
 
-/// Timeout for one transport fetch (`run_git`'s fetch timeout).
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for one transport command (`run_git`'s fetch timeout).
+pub(super) const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Options on every transport fetch: no tags, no `FETCH_HEAD`, no automatic
 /// maintenance, no submodules, and an all-or-nothing ref update.
@@ -38,11 +39,13 @@ const FETCH_OPTIONS: &[&str] = &[
     "--atomic",
 ];
 
-/// The remote side of a fetch: the transport profile against `remote_url`
-/// for one private repository, plus the `git_fsck_ignore` message IDs.
+/// The remote side of a fetch or push: the transport profile against
+/// `remote_url` for one private repository, plus the `git_fsck_ignore`
+/// message IDs (fetches only). Publication ([`super::publish`]) pushes and
+/// runs `ls-remote` through the same handle.
 #[derive(Debug)]
 pub struct FetchSource {
-    transport: TransportGit,
+    pub(super) transport: TransportGit,
     repo: PathBuf,
     fsck_ignore: Vec<String>,
 }
@@ -76,6 +79,18 @@ impl FetchSource {
     pub fn remote_url(&self) -> &str {
         self.transport.remote_url()
     }
+
+    /// Refuse a source built for another private repository (exit 3).
+    pub(super) fn check_repo(&self, repo: &PrivateRepo) -> Result<()> {
+        if self.repo != repo.path() {
+            return Err(QuorumError::Io(format!(
+                "remote handle was built for {}, not {}",
+                self.repo.display(),
+                repo.path().display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl PrivateRepo {
@@ -105,13 +120,19 @@ impl PrivateRepo {
     /// Fetch `remote` into `local` with a forced, single-ref refspec, then
     /// resolve `local` to a commit, all under one hold of the manager mutex.
     fn fetch_into(&self, source: &FetchSource, remote: &str, local: &str) -> Result<String> {
-        if source.repo != self.path() {
-            return Err(QuorumError::Io(format!(
-                "fetch source was built for {}, not {}",
-                source.repo.display(),
-                self.path().display()
-            )));
-        }
+        let guard = self.guard();
+        self.fetch_into_locked(&guard, source, remote, local)
+    }
+
+    /// [`PrivateRepo::fetch_into`] under a held manager mutex.
+    pub(super) fn fetch_into_locked(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        source: &FetchSource,
+        remote: &str,
+        local: &str,
+    ) -> Result<String> {
+        source.check_repo(self)?;
         validate_ref_name(local)?;
         let command = source
             .transport
@@ -119,13 +140,11 @@ impl PrivateRepo {
             .args(FETCH_OPTIONS)
             .data(source.transport.remote_url())
             .data(format!("+{remote}:{local}"));
-        let guard = self.guard();
         let output = command.output_bounded(None, OUTPUT_LIMIT, FETCH_TIMEOUT)?;
         if !output.status.success() {
             return Err(failed(&format!("fetch {remote}"), &output));
         }
-        let oid = self.resolve_locked(&guard, &format!("{local}^{{commit}}"))?;
-        drop(guard);
+        let oid = self.resolve_locked(guard, &format!("{local}^{{commit}}"))?;
         oid.ok_or_else(|| {
             QuorumError::Io(format!(
                 "fetch {remote} succeeded but {local} names no commit"
