@@ -6,7 +6,12 @@
 //! carries `remote_url` validation and derivation ([`url`]), and
 //! [`PrivateRepo`]: create, startup verification ([`verify`]), `resolve`, and
 //! `is_ancestor`, `tree_entry`, the hardened transport fetches ([`fetch`]),
-//! and quarantined, resource-bounded pack indexing ([`quarantine`]).
+//! quarantined, resource-bounded pack indexing ([`quarantine`]), the
+//! provenance, membership, and history checks over a quarantine
+//! ([`import_checks`]), and the verified import that sequences them through
+//! ordered promotion and the task head ref update ([`import`]), and clone-mode
+//! workspace seeding in staging with a no-replace handover ([`workspace`]),
+//! and the review materials for read-only roles ([`review_materials`]).
 //!
 //! Every local git process on the private repository runs through the
 //! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
@@ -15,9 +20,13 @@
 //! command runs under the repository's manager mutex.
 
 pub mod fetch;
+pub mod import;
+pub mod import_checks;
 pub mod quarantine;
+pub mod review_materials;
 pub mod url;
 pub mod verify;
+pub mod workspace;
 
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
@@ -30,7 +39,10 @@ use crate::error::{QuorumError, Result};
 use crate::git::{validate_sha, GitCommand, HardenedGit, LocalGit, ObjectFormat};
 
 pub use fetch::FetchSource;
+pub use import::{task_head_ref, Expectation, ImportLimits, ImportOutcome};
+pub use import_checks::{CheckInputs, Checked, Received};
 pub use quarantine::{IndexOutcome, IndexedPack, Quarantine};
+pub use review_materials::{ReviewLimits, ReviewMaterials};
 pub use url::{derive_remote_url, validate_remote_url, RemoteScheme, RemoteUrl};
 pub use verify::VerifyPaths;
 

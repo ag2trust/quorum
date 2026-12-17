@@ -66,3 +66,4 @@ pub mod sync;
 pub mod task_messages;
 pub mod tasks;
 pub mod token_usage;
+pub mod workspace_state;

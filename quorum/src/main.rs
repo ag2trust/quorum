@@ -8,6 +8,7 @@ mod agent_client;
 mod agent_mcp;
 mod cheatsheet;
 mod cli;
+mod clone_retention;
 mod cockpit;
 mod config;
 mod coordinator;
@@ -2637,8 +2638,9 @@ fn main() {
 
 /// Clone-mode startup (behind `--incomplete-clone-mode`): with the remote URL
 /// already resolved by `serve_config::resolve_push_url`, create the private
-/// repository when absent, and verify it. A tampered or misplaced private
-/// repository is exit 3.
+/// repository when absent, and verify it, then run the retention sweep of
+/// `<worktree_base>/.retired/`. A tampered or misplaced private repository or
+/// a sweep failure is exit 3.
 fn clone_mode_startup(
     remote_url: &quorum_core::private_repo::RemoteUrl,
     workspace: &serve_config::WorkspaceSettings,
@@ -2686,6 +2688,21 @@ fn clone_mode_startup(
         "quorum serve: verified private repository {}",
         path.display()
     );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| QuorumError::Io(format!("system clock before unix epoch: {error}")))?
+        .as_secs();
+    let swept = clone_retention::sweep_retired(
+        worktree_base,
+        now,
+        clone_retention::DEFAULT_RETENTION_SECS,
+    )?;
+    for removed in &swept.removed {
+        eprintln!(
+            "quorum serve: retention sweep removed {}",
+            removed.display()
+        );
+    }
     Ok(())
 }
 

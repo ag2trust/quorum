@@ -186,6 +186,16 @@ fn retire_dir(parent: &Path, name: &std::ffi::OsStr, dir: &Path) -> Result<PathB
     ))
 }
 
+/// `path` with only its parent canonicalized, so a removed directory can
+/// still be compared with a worktree registration of the same location.
+fn path_via_canonical_parent(path: &Path) -> Option<PathBuf> {
+    Some(
+        std::fs::canonicalize(path.parent()?)
+            .ok()?
+            .join(path.file_name()?),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinuationBaseMerge {
     Clean,
@@ -2306,6 +2316,36 @@ impl WorktreeManager {
         active_worktrees: &[String],
     ) -> Result<bool, String> {
         let _guard = self.lock.lock().await;
+        if !self
+            .stale_unregistered_dir_removable_unlocked(
+                repo_dir,
+                worktree_base,
+                path,
+                active_worktrees,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        std::fs::remove_dir_all(path).map_err(|error| {
+            format!(
+                "cannot remove stale unregistered directory {}: {error}",
+                path.display()
+            )
+        })?;
+        Ok(true)
+    }
+
+    /// The refusal checks of [`Self::remove_stale_unregistered_dir`], run
+    /// under the caller's held lock. `Ok(false)` when nothing is at `path`,
+    /// `Ok(true)` when it may be removed, and `Err` on a refusal.
+    async fn stale_unregistered_dir_removable_unlocked(
+        &self,
+        repo_dir: &Path,
+        worktree_base: &Path,
+        path: &Path,
+        active_worktrees: &[String],
+    ) -> Result<bool, String> {
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -2373,12 +2413,6 @@ impl WorktreeManager {
                 ))
             }
         }
-        std::fs::remove_dir_all(path).map_err(|error| {
-            format!(
-                "cannot remove stale unregistered directory {}: {error}",
-                path.display()
-            )
-        })?;
         Ok(true)
     }
 
@@ -2973,14 +3007,33 @@ impl WorktreeManager {
             .collect())
     }
 
+    /// `git worktree prune`, failing loudly. Caller MUST hold `self.lock`.
+    async fn prune_worktrees_unlocked(&self, repo_dir: &Path) -> Result<(), String> {
+        let mut prune = self.git_cmd(repo_dir);
+        prune.args(["worktree", "prune"]);
+        let out = run_git(prune, self.local_timeout, "git worktree prune").await?;
+        if !out.status.success() {
+            return Err(format!(
+                "git worktree prune failed: {}",
+                git_diagnostic(&out.stderr)
+            ));
+        }
+        Ok(())
+    }
+
     /// Remove a finished branch sync's kept checkout at `worktree_dir` (a
     /// direct child of `sync_root`) and its local `branch`. Idempotent across
     /// any mix of missing directory, missing branch, and stale registration:
-    /// `git worktree prune` first drops registrations whose directory is gone,
-    /// a registered checkout is force-removed, and an unregistered leftover
-    /// directory goes through [`Self::remove_stale_unregistered_dir`]'s
-    /// refusal checks. Refuses, destroying nothing, while `branch` is checked
-    /// out in any other worktree. Ok means both are gone.
+    /// `git worktree prune` first drops registrations whose directory is gone.
+    /// A registered checkout must be a real directory directly under
+    /// `sync_root`; an unregistered leftover must pass
+    /// [`Self::remove_stale_unregistered_dir`]'s refusal checks. The tree is
+    /// then deleted with [`crate::untrusted_fs::remove_tree`] off the runtime, so
+    /// read-only directories inside it cannot block removal and no symbolic
+    /// link is followed, and a second prune drops the now-dangling
+    /// registration. Refuses, destroying nothing, while `branch` is checked
+    /// out in any other worktree. Ok means checkout, registration, and branch
+    /// are all gone.
     pub async fn remove_sync_checkout(
         &self,
         repo_dir: &Path,
@@ -2988,51 +3041,84 @@ impl WorktreeManager {
         worktree_dir: &Path,
         branch: &str,
     ) -> Result<(), String> {
-        {
-            let _guard = self.lock.lock().await;
-            let mut prune = self.git_cmd(repo_dir);
-            prune.args(["worktree", "prune"]);
-            let out = run_git(prune, self.local_timeout, "git worktree prune").await?;
-            if !out.status.success() {
+        let _guard = self.lock.lock().await;
+        self.prune_worktrees_unlocked(repo_dir).await?;
+        let canonical = std::fs::canonicalize(worktree_dir).ok();
+        let branch_ref = format!("refs/heads/{branch}");
+        let mut registered = false;
+        for registration in self.list_worktrees_unlocked(repo_dir).await? {
+            let same_path = registration.path == worktree_dir
+                || (canonical.is_some()
+                    && std::fs::canonicalize(&registration.path).ok() == canonical);
+            if same_path {
+                registered = true;
+            } else if registration.branch.as_deref() == Some(branch_ref.as_str()) {
                 return Err(format!(
-                    "git worktree prune failed: {}",
-                    git_diagnostic(&out.stderr)
+                    "refusing to remove {branch}: checked out in worktree {}",
+                    registration.path.display()
                 ));
             }
-            let canonical = std::fs::canonicalize(worktree_dir).ok();
-            let branch_ref = format!("refs/heads/{branch}");
-            let mut registered = false;
-            for registration in self.list_worktrees_unlocked(repo_dir).await? {
-                let same_path = registration.path == worktree_dir
-                    || (canonical.is_some()
-                        && std::fs::canonicalize(&registration.path).ok() == canonical);
-                if same_path {
-                    registered = true;
-                } else if registration.branch.as_deref() == Some(branch_ref.as_str()) {
+        }
+        let removable = if registered {
+            match std::fs::symlink_metadata(worktree_dir) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
                     return Err(format!(
-                        "refusing to remove {branch}: checked out in worktree {}",
-                        registration.path.display()
-                    ));
+                        "cannot inspect {}: {error}",
+                        worktree_dir.display()
+                    ))
                 }
-            }
-            if registered {
-                let mut cmd = self.git_cmd(repo_dir);
-                cmd.args(["worktree", "remove", "--force"])
-                    .arg(worktree_dir);
-                let out = run_git(cmd, self.local_timeout, "git worktree remove").await?;
-                if !out.status.success() {
+                Ok(metadata) if !metadata.file_type().is_dir() => {
                     return Err(format!(
-                        "git worktree remove {} failed: {}",
+                        "refusing to remove {}: not a directory",
+                        worktree_dir.display()
+                    ))
+                }
+                Ok(_) if !is_direct_child_of(sync_root, worktree_dir) => {
+                    return Err(format!(
+                        "refusing to remove {}: outside sync root {}",
                         worktree_dir.display(),
-                        git_diagnostic(&out.stderr)
-                    ));
+                        sync_root.display()
+                    ))
                 }
+                Ok(_) => true,
+            }
+        } else {
+            self.stale_unregistered_dir_removable_unlocked(repo_dir, sync_root, worktree_dir, &[])
+                .await?
+        };
+        if removable {
+            let path = worktree_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || crate::untrusted_fs::remove_tree(&path))
+                .await
+                .map_err(|error| format!("sync checkout removal task failed: {error}"))?
+                .map_err(|error| {
+                    format!(
+                        "cannot remove sync checkout {}: {error}",
+                        worktree_dir.display()
+                    )
+                })?;
+        }
+        if registered {
+            self.prune_worktrees_unlocked(repo_dir).await?;
+            let expected = path_via_canonical_parent(worktree_dir);
+            if let Some(registration) = self
+                .list_worktrees_unlocked(repo_dir)
+                .await?
+                .into_iter()
+                .find(|registration| {
+                    registration.path == worktree_dir
+                        || (expected.is_some()
+                            && path_via_canonical_parent(&registration.path) == expected)
+                })
+            {
+                return Err(format!(
+                    "sync checkout {} is still registered after prune",
+                    registration.path.display()
+                ));
             }
         }
-        self.remove_stale_unregistered_dir(repo_dir, sync_root, worktree_dir, &[])
-            .await?;
 
-        let _guard = self.lock.lock().await;
         if self.branch_exists_unlocked(repo_dir, branch).await? {
             let mut cmd = self.git_cmd(repo_dir);
             cmd.args(["branch", "-D", branch]);

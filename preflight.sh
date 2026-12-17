@@ -819,6 +819,7 @@ else
       fail "cargo test"
       ;;
     test_execute) fail "cargo test" ;;
+    test_temp_leak) fail "cargo test temp-dir leak" ;;
     *)
       printf 'preflight.sh: timing collector failed (exit %s)\n' \
         "$TIMING_STATUS" >&2

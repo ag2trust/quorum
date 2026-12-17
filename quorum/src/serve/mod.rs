@@ -16,6 +16,8 @@ pub mod codex_agent;
 pub mod codex_stream;
 pub mod collector;
 pub mod doctor;
+#[cfg(unix)]
+pub mod export;
 // Dormant until the external process adapter consumes it.
 #[allow(dead_code)]
 pub mod external_agent;
@@ -29,6 +31,7 @@ pub mod fallback_preflight;
 pub mod fallback_retire;
 pub mod github_outbox;
 pub mod grok_agent;
+mod lfs_detect;
 // The shared adversarial fixture, for daemon-side unit tests of private
 // resolution helpers (the integration suites include the same file).
 #[cfg(all(test, unix))]
@@ -1836,6 +1839,12 @@ struct PrTarget {
 /// with framing prefixes ("daemon-owned publication failed: …"), so match by
 /// substring against the shape produced in `existing_pr_lease_baseline`.
 fn publication_failure_kind_from_error(error: &str) -> tasks::PublicationFailureKind {
+    // An LFS refusal quotes a path from the delivered tree, which a worker
+    // controls. It is never PR-state evidence, so classify it before the
+    // substring markers can match worker-chosen text.
+    if lfs_detect::is_lfs_unsupported(error) {
+        return tasks::PublicationFailureKind::Other;
+    }
     // MERGED must be checked first because the merged-shape error also names
     // the PR and could otherwise be misread. Neither marker appears in the
     // other classification's error text; the ordering is defense in depth.
@@ -2820,6 +2829,40 @@ async fn reconcile_publication_intent_with_task_target(
     Ok(())
 }
 
+/// Refuse a publication whose base or delivered tree uses LFS before any
+/// push (technical spec, "Git LFS"). The `lfs-unsupported` error becomes the
+/// park reason through [`publication_park_reason`].
+async fn refuse_lfs_publication(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    base_branch: &str,
+    source_sha: &str,
+) -> std::result::Result<(), String> {
+    lfs_detect::ensure_no_lfs(
+        &lfs_detection_scope(&config.repo_dir),
+        wt_mgr.object_format(),
+        &format!("refs/remotes/origin/{base_branch}"),
+        source_sha,
+    )
+    .await
+}
+
+/// Linked-mode LFS detection runs in `repo_dir`, whose object store holds
+/// both the base tracking ref and every worktree's delivered commit.
+pub(crate) fn lfs_detection_scope(repo_dir: &Path) -> [std::ffi::OsString; 2] {
+    ["-C".into(), repo_dir.as_os_str().to_owned()]
+}
+
+/// Park reason for a rejected daemon publication. An LFS refusal parks with
+/// its own `lfs-unsupported` reason; every other failure keeps its framing.
+fn publication_park_reason(framing: &str, error: &str) -> String {
+    if lfs_detect::is_lfs_unsupported(error) {
+        error.to_string()
+    } else {
+        format!("{framing}: {error}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_worker_completion(
     config: &ServeConfig,
@@ -2962,6 +3005,7 @@ async fn publish_worker_completion(
             persist_publication_intent(&config.db_path, task_id, &intent).await?;
             return Ok(published_completion(intent, pr));
         };
+        refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha).await?;
         wt_mgr
             .push_to_pr_head(
                 worktree,
@@ -2977,6 +3021,7 @@ async fn publish_worker_completion(
         return Ok(published_completion(intent, pr));
     }
 
+    refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha).await?;
     let pushed_sha = wt_mgr
         .push_new_branch(worktree, branch, &intent.local_sha)
         .await?;
@@ -6342,7 +6387,8 @@ async fn recover_late_worker_done_with_publication(
                 log(&format!(
                     "late worker publication failed for task #{task_id}: {error}"
                 ));
-                let reason = format!("restart publication reconciliation failed: {error}");
+                let reason =
+                    publication_park_reason("restart publication reconciliation failed", &error);
                 if is_active_branch_sync_ci_fix(&config.db_path, task_id).await? {
                     fail_worker_assignment_settled(&config.db_path, &row.agent, task_id, &reason)
                         .await;
@@ -6563,36 +6609,21 @@ async fn fold_late_reviewer_verdict(
     let reviewed_sha = if verdict == tasks::LateReviewerVerdict::Approved {
         let p = config.db_path.clone();
         let agent = row.agent.clone();
-        let reviewed_sha = tokio::task::spawn_blocking(move || -> Option<String> {
-            let conn = quorum_core::db::open(&p).ok()?;
-            let worktree: String = conn
-                .query_row(
-                    "SELECT worktree FROM journal
-                     WHERE agent=?1 AND role='reviewer' AND task_id=?2 AND pr=?3",
-                    (&agent, task_id, pr),
-                    |r| r.get(0),
-                )
-                .ok()?;
-            let worktree = Path::new(&worktree);
-            let output = worktree::git_non_checkout_command(
-                "git",
-                worktree::repository_object_format(Some(worktree)),
-            )
-            .args(["rev-parse", "HEAD"])
-            .current_dir(worktree)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()?;
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        // The reviewed head is the durable SHA the daemon seeded into the
+        // reviewer workspace; recovery never runs git in that agent-writable
+        // workspace. A legacy or cleared row has none: no recovered approval,
+        // and the task gets a fresh review.
+        let reviewed_sha = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let conn = quorum_core::db::open(&p)?;
+            journal::seeded_head_sha(&conn, &agent, task_id, pr)
         })
         .await
-        .ok()
-        .flatten();
-        let Some(reviewed_sha) = reviewed_sha.filter(|sha| !sha.is_empty()) else {
+        .map_err(|error| QuorumError::Io(format!("late reviewer seed lookup join: {error}")))??;
+        let Some(reviewed_sha) = reviewed_sha else {
+            log(&format!(
+                "startup verdict recovery: {} journal row for PR #{pr} has no seeded head; retaining approval for fresh review",
+                row.agent
+            ));
             return Ok(None);
         };
         let repo = config.repo_dir.clone();
@@ -11209,7 +11240,10 @@ fn classify_tick_error(e: &QuorumError) -> TickErrorAction {
         | QuorumError::FallbackInstallConflict
         | QuorumError::TerminalIdentityRejected(_)
         | QuorumError::Db(_)
-        | QuorumError::Io(_) => TickErrorAction::Continue,
+        | QuorumError::Io(_)
+        // Export failures are per-task parks or retries, decided where the
+        // export runs; one never ends the daemon's tick loop.
+        | QuorumError::Export { .. } => TickErrorAction::Continue,
     }
 }
 
@@ -13189,6 +13223,21 @@ async fn resume_reviewer_after_ci(
             pre_review_checks.remove(&task_id);
             return Ok(true);
         }
+    }
+    // The re-review head is fed, not seeded into the workspace, so the
+    // journal's seeded head no longer names what this turn reviews. Clear it
+    // before feeding: a verdict recovered across a restart then falls back to
+    // a fresh review instead of stamping the spawn-time head.
+    if reviewers[reviewer_index].reviewed_head_sha.as_deref() != Some(gated_head_sha.as_str()) {
+        let p = config.db_path.clone();
+        let agent = reviewers[reviewer_index].agent_name.clone();
+        let session = reviewers[reviewer_index].session_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let mut conn = quorum_core::db::open(&p)?;
+            journal::clear_seeded_head_sha(&mut conn, &agent, &session)
+        })
+        .await
+        .map_err(|error| QuorumError::Io(format!("reviewer seed clear join: {error}")))??;
     }
     install_reviewer_rereview_pending_turn(&mut reviewers[reviewer_index], &rereview_turn);
     reviewers[reviewer_index]
@@ -18605,7 +18654,7 @@ async fn tick(
                     ));
                     let w = workers.remove(wi);
                     let resume_status = if w.rework_count > 0 { "rework" } else { "open" };
-                    let reason = format!("daemon-owned publication failed: {error}");
+                    let reason = publication_park_reason("daemon-owned publication failed", error);
                     if is_active_branch_sync_ci_fix(&db_path, w.task_id).await? {
                         fail_worker_assignment_settled(&db_path, &w.agent_name, w.task_id, &reason)
                             .await;
@@ -27389,9 +27438,13 @@ async fn provision_reviewer_reserved(
         continuation_id: reviewer_continuation_id.clone(),
         local_branch: Some(branch.clone()),
     };
+    // Provisioning above verified the workspace HEAD equals the gated head, so
+    // that is the head the daemon seeded. Verdict recovery reads this durable
+    // value instead of running git in the agent-writable workspace.
+    let seeded_head_sha = head_sha.to_string();
     let journal_result = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut conn = quorum_core::db::open(&p)?;
-        journal::upsert(&mut conn, &entry)
+        journal::upsert_seeded(&mut conn, &entry, &seeded_head_sha)
     })
     .await
     .map_err(|e| QuorumError::Io(format!("spawn_blocking join: {e}")));
@@ -38113,6 +38166,140 @@ mod tests {
             ),
             ""
         );
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn finished_sync_checkout_with_read_only_tree_and_outside_symlinks_is_reclaimed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sync_fixture_git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+        sync_fixture_git(&repo, &["init", "-b", "main"]);
+        sync_fixture_git(&repo, &["config", "user.email", "test@test.com"]);
+        sync_fixture_git(&repo, &["config", "user.name", "Test"]);
+        sync_fixture_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        sync_fixture_git(&repo, &["add", "shared.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "base"]);
+        sync_fixture_git(&repo, &["checkout", "-b", "release"]);
+        std::fs::write(repo.join("release.txt"), "release\n").unwrap();
+        sync_fixture_git(&repo, &["add", "release.txt"]);
+        sync_fixture_git(&repo, &["commit", "-m", "release change"]);
+        sync_fixture_git(&repo, &["checkout", "main"]);
+        sync_fixture_git(&repo, &["push", "origin", "main", "release"]);
+
+        let db_path = tmp.path().join("quorum.db");
+        let mut config = pre_review_checks_config(db_path.clone(), repo.clone());
+        config.worktree_base = tmp.path().join("worktrees");
+        std::fs::create_dir_all(&config.worktree_base).unwrap();
+        let mgr = WorktreeManager::new();
+        let mut checks = branch_sync::BranchSyncChecks::default();
+        let id = {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            match quorum_core::branch_sync::request(&mut conn, "release", "main", "owner", 1)
+                .unwrap()
+            {
+                quorum_core::branch_sync::RequestOutcome::Requested(row) => row.id,
+                quorum_core::branch_sync::RequestOutcome::AlreadyActive(_) => unreachable!(),
+            }
+        };
+        for _ in 0..2 {
+            branch_sync::reconcile_one(&config, &mgr, &mut checks)
+                .await
+                .unwrap();
+        }
+        let checkout = branch_sync_worktree_path(&config, id);
+        let branch = format!("sync/{id}");
+        assert!(worktree_registered(&repo, &checkout));
+        {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE branch_syncs SET phase='done', active=0 WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        }
+
+        // Outside sentinels, reachable from the checkout only via symlinks.
+        let outside = tmp.path().join("outside");
+        let outside_dir = outside.join("dir");
+        let outside_file = outside.join("file.txt");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("inner.txt"), "inner\n").unwrap();
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        std::fs::set_permissions(
+            outside_dir.join("inner.txt"),
+            PermissionsExt::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(&outside_dir, PermissionsExt::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&outside_file, PermissionsExt::from_mode(0o444)).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let before = [
+            mode(&outside_dir),
+            mode(&outside_dir.join("inner.txt")),
+            mode(&outside_file),
+        ];
+        std::os::unix::fs::symlink(&outside_dir, checkout.join("link-to-dir")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, checkout.join("link-to-file")).unwrap();
+
+        // A read-only subtree, like a Go module cache: 0555 dirs, 0444 files.
+        let cache = checkout.join("pkg/mod/example.com/m@v1");
+        std::fs::create_dir_all(cache.join("sub")).unwrap();
+        std::fs::write(cache.join("go.mod"), "module m\n").unwrap();
+        std::fs::write(cache.join("sub/x.go"), "package sub\n").unwrap();
+        for file in [cache.join("go.mod"), cache.join("sub/x.go")] {
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o444)).unwrap();
+        }
+        for dir in [
+            cache.join("sub"),
+            cache.clone(),
+            checkout.join("pkg/mod/example.com"),
+            checkout.join("pkg/mod"),
+            checkout.join("pkg"),
+        ] {
+            std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o555)).unwrap();
+        }
+
+        reclaim_finished_branch_sync_checkouts(&config, &mgr, &[]).await;
+        assert!(
+            std::fs::symlink_metadata(&checkout).is_err(),
+            "read-only checkout is removed"
+        );
+        assert!(!worktree_registered(&repo, &checkout));
+        assert!(!local_branch_exists(&repo, &branch));
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside\n");
+        assert_eq!(
+            std::fs::read_to_string(outside_dir.join("inner.txt")).unwrap(),
+            "inner\n"
+        );
+        assert_eq!(
+            [
+                mode(&outside_dir),
+                mode(&outside_dir.join("inner.txt")),
+                mode(&outside_file),
+            ],
+            before,
+            "symlink targets keep their modes"
+        );
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        assert_eq!(
+            quorum_core::branch_sync::get(&conn, id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            "done",
+            "reclaim never changes the row"
+        );
+        let errors: i64 = conn
+            .query_row("SELECT count(*) FROM errors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(errors, 0);
+        drop(conn);
+        std::fs::set_permissions(&outside_dir, PermissionsExt::from_mode(0o755)).unwrap();
         drop(tmp);
     }
 
@@ -60967,6 +61154,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
     /// settlement.
     #[cfg(unix)]
     async fn restart_publication_fixture(live_base: &str) -> RestartPublicationFixture {
+        restart_publication_fixture_with(live_base, &[], &[]).await
+    }
+
+    /// The restart fixture with `base_files` in the base commit and
+    /// `worker_files` in the worker completion.
+    #[cfg(unix)]
+    async fn restart_publication_fixture_with(
+        live_base: &str,
+        base_files: &[(&str, &[u8])],
+        worker_files: &[(&str, &[u8])],
+    ) -> RestartPublicationFixture {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let remote = dir.path().join("remote.git");
@@ -60993,8 +61191,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         git(&["init", "-q"]);
         git(&["config", "user.email", "test@example.com"]);
         git(&["config", "user.name", "test"]);
+        let write_files = |files: &[(&str, &[u8])]| {
+            for (path, content) in files {
+                let full = repo.join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, content).unwrap();
+            }
+        };
         std::fs::write(repo.join("state.txt"), "base\n").unwrap();
-        git(&["add", "state.txt"]);
+        write_files(base_files);
+        git(&["add", "-A"]);
         git(&["commit", "-qm", "base"]);
         git(&["branch", "-M", "main"]);
         git(&["remote", "add", "origin", remote.to_str().unwrap()]);
@@ -61006,7 +61212,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         git(&["push", "-q", "-u", "origin", &branch]);
         let remote_sha = git(&["rev-parse", "HEAD"]);
         std::fs::write(repo.join("state.txt"), "published source\n").unwrap();
-        git(&["add", "state.txt"]);
+        write_files(worker_files);
+        git(&["add", "-A"]);
         git(&["commit", "-qm", "worker completion"]);
         let source_sha = git(&["rev-parse", "HEAD"]);
 
@@ -63036,6 +63243,178 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(intent.branch, fresh_branch);
     }
 
+    /// An LFS pointer delivered without any `filter=lfs` attribute, the legacy
+    /// pointer header, `filter=lfs` in the base, and an exceeded detection
+    /// bound each park through the real publication park site with
+    /// `lfs-unsupported`, and the PR head is never pushed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lfs_publication_parks_lfs_unsupported_without_pushing() {
+        let pointer = |header: &str| {
+            format!("{header}\noid sha256:{}\nsize 42\n", "b".repeat(64)).into_bytes()
+        };
+        let current = pointer("version https://git-lfs.github.com/spec/v1");
+        let legacy = pointer("version https://hawser.github.com/spec/v1");
+        type Files<'a> = Vec<(&'a str, &'a [u8])>;
+        type Case<'a> = (&'a str, Files<'a>, Files<'a>, Option<usize>, &'a str);
+        let cases: Vec<Case> = vec![
+            (
+                "pointer",
+                vec![],
+                vec![("model.bin", current.as_slice())],
+                None,
+                "lfs-unsupported: pointer file \"model.bin\"",
+            ),
+            (
+                "legacy pointer",
+                vec![],
+                vec![("old.bin", legacy.as_slice())],
+                None,
+                "lfs-unsupported: pointer file \"old.bin\"",
+            ),
+            (
+                "base filter",
+                vec![(
+                    ".gitattributes",
+                    b"*.psd filter=lfs diff=lfs merge=lfs -text\n",
+                )],
+                vec![],
+                None,
+                "lfs-unsupported: filter=lfs in \".gitattributes\"",
+            ),
+            (
+                "bound",
+                vec![],
+                vec![("plain.txt", b"plain\n")],
+                Some(16),
+                "lfs-unsupported: detection bound exceeded",
+            ),
+            // Worker-chosen paths carrying the PR-state markers must not be
+            // classified as PR-merged/closed evidence.
+            (
+                "merged marker path",
+                vec![],
+                vec![("pr is already merged.bin", current.as_slice())],
+                None,
+                "lfs-unsupported: pointer file \"pr is already merged.bin\"",
+            ),
+            (
+                "closed marker path",
+                vec![],
+                // `*.bin`, not `*`: a host-installed LFS clean filter would
+                // otherwise rewrite this `.gitattributes` itself into a pointer.
+                vec![(
+                    "pr is closed (unmerged)/.gitattributes",
+                    b"*.bin filter=lfs\n",
+                )],
+                None,
+                "lfs-unsupported: filter=lfs in \"pr is closed (unmerged)/.gitattributes\"",
+            ),
+        ];
+        for (label, base_files, worker_files, bound, expected) in cases {
+            let fixture =
+                restart_publication_fixture_with("develop", &base_files, &worker_files).await;
+            let _override = bound.map(|bound| {
+                lfs_detect::TEST_OVERRIDE
+                    .with(|o| *o.borrow_mut() = Some((PathBuf::from("git"), bound)));
+                scopeguard_reset_lfs_override()
+            });
+            assert!(
+                !recover_late_worker_done_with_publication(
+                    &fixture.config,
+                    &fixture.wt_mgr,
+                    fixture.mailbox_id,
+                    &fixture.row,
+                )
+                .await
+                .unwrap(),
+                "{label}: an LFS publication must not be recovered as published"
+            );
+            assert_eq!(
+                remote_branch_sha(&fixture.config.repo_dir, &fixture.branch),
+                fixture.remote_sha,
+                "{label}: nothing may be pushed"
+            );
+            let conn = quorum_core::db::open(&fixture.config.db_path).unwrap();
+            let task = tasks::get(&conn, fixture.task_id).unwrap().unwrap();
+            assert_eq!(task.status, "failed", "{label}: LFS must park");
+            let refs: serde_json::Value =
+                serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
+            assert_eq!(refs["daemon_parked"], true, "{label}: {refs}");
+            assert_eq!(refs["daemon_parked_reason"], expected, "{label}: {refs}");
+            assert!(
+                refs.get(tasks::PUBLICATION_FAILURE_KIND_REF).is_none(),
+                "{label}: an LFS refusal is not PR-state evidence: {refs}"
+            );
+        }
+    }
+
+    /// Clears the thread's LFS detection override when dropped.
+    #[cfg(unix)]
+    fn scopeguard_reset_lfs_override() -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lfs_detect::TEST_OVERRIDE.with(|o| *o.borrow_mut() = None);
+            }
+        }
+        Reset
+    }
+
+    /// A first delivery refuses LFS before `push_new_branch`: no remote
+    /// branch is created and the error is the `lfs-unsupported` park reason.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lfs_new_branch_publication_is_refused_before_push() {
+        let fixture = restart_publication_fixture_with(
+            "develop",
+            &[],
+            &[("sub/.gitattributes", b"*.bin filter=lfs\n")],
+        )
+        .await;
+        let mut conn = quorum_core::db::open(&fixture.config.db_path).unwrap();
+        let task_id = tasks::create(
+            &mut conn,
+            "owner",
+            "fresh lfs delivery",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            now_unix(),
+        )
+        .unwrap();
+        drop(conn);
+        let branch = "daemon/fresh-lfs-t590";
+        let error = publish_worker_completion(
+            &fixture.config,
+            &fixture.wt_mgr,
+            task_id,
+            &fixture.config.repo_dir,
+            branch,
+            None,
+        )
+        .await
+        .expect_err("an LFS delivery must not publish");
+        assert_eq!(
+            publication_park_reason("daemon-owned publication failed", &error),
+            "lfs-unsupported: filter=lfs in \"sub/.gitattributes\""
+        );
+        let listed = std::process::Command::new("git")
+            .args(["ls-remote", "origin", &format!("refs/heads/{branch}")])
+            .current_dir(&fixture.config.repo_dir)
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        assert!(listed.stdout.is_empty(), "no branch may be pushed");
+        assert_eq!(
+            publication_park_reason("daemon-owned publication failed", "remote rejected push"),
+            "daemon-owned publication failed: remote rejected push"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn restart_targetless_intent_wrong_live_base_does_not_push_or_settle_task() {
@@ -63984,6 +64363,16 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             ),
             tasks::PublicationFailureKind::Other,
         );
+        for path in [PUBLICATION_PR_MERGED_MARKER, PUBLICATION_PR_CLOSED_MARKER] {
+            assert_eq!(
+                publication_failure_kind_from_error(&format!(
+                    "{}: pointer file \"{path}.bin\"",
+                    lfs_detect::LFS_UNSUPPORTED
+                )),
+                tasks::PublicationFailureKind::Other,
+                "an LFS refusal quoting a worker path must not classify as PR state"
+            );
+        }
     }
 
     fn seed_sticky_rework_task(
@@ -68655,6 +69044,22 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(task.rework_round, 1);
     }
 
+    const SEEDED_REVIEW_HEAD: &str = "5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed";
+
+    /// Record the head the daemon seeded for the fixture reviewer, as the
+    /// reviewer spawn does through `journal::upsert_seeded`.
+    #[cfg(unix)]
+    fn seed_reviewer_journal_head(db_path: &Path, head_sha: &str) {
+        let conn = quorum_core::db::open(db_path).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE journal SET seeded_head_sha=?1 WHERE agent=?2 AND role='reviewer'",
+                rusqlite::params![head_sha, DRAIN_REVIEWER],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
     #[cfg(unix)]
     fn init_reviewer_git_worktree(worktree: &Path) -> String {
         let run = |args: &[&str]| {
@@ -68684,7 +69089,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let db_path = dir.path().join("drain-approved.db");
         let worktree = dir.path().join("reviewer-wt");
         std::fs::create_dir_all(&worktree).unwrap();
-        let head_sha = init_reviewer_git_worktree(&worktree);
+        let head_sha = SEEDED_REVIEW_HEAD.to_string();
         let fx = seed_drain_verdict_fixture(
             &db_path,
             &worktree,
@@ -68692,6 +69097,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             Some(r#"{"blocking":0}"#),
             None,
         );
+        seed_reviewer_journal_head(&db_path, &head_sha);
         let mut config = pre_review_ci_test_config(db_path.clone(), dir.path().to_path_buf());
         config.merge_executor = Arc::new(FallbackHeadExecutor(head_sha.clone()));
         let wt_mgr = WorktreeManager::new();
@@ -68750,6 +69156,138 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
                 .len(),
             1
         );
+    }
+
+    /// Startup recovery of one pending approval row. Returns the recorded R1
+    /// approval head (if any) and whether the mailbox row was consumed.
+    #[cfg(unix)]
+    async fn recover_fixture_approval(
+        dir: &Path,
+        worktree: &Path,
+        seeded_head: Option<&str>,
+        live_head: &str,
+    ) -> (Option<String>, bool, String) {
+        let db_path = dir.join("late-approval.db");
+        let fx = seed_drain_verdict_fixture(
+            &db_path,
+            worktree,
+            Some("approved"),
+            Some(r#"{"blocking":0}"#),
+            None,
+        );
+        if let Some(head) = seeded_head {
+            seed_reviewer_journal_head(&db_path, head);
+        }
+        let mut config = pre_review_ci_test_config(db_path.clone(), dir.to_path_buf());
+        config.merge_executor = Arc::new(FallbackHeadExecutor(live_head.to_string()));
+        assert_eq!(
+            recover_late_reviewer_verdicts(&config).await.unwrap(),
+            LateReviewerRecovery::Settled
+        );
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let approval = quorum_core::approvals::get(&conn, DRAIN_PR, "r1")
+            .unwrap()
+            .map(|approval| approval.approved_head_sha);
+        let (consumed, _) = mailbox_consumption(&conn, fx.mailbox_id);
+        let status = tasks::get(&conn, fx.task_id).unwrap().unwrap().status;
+        (approval, consumed == 1, status)
+    }
+
+    /// R17 replacement: a reviewer that creates a `.git` directory in its
+    /// workspace naming another commit cannot change the recovered head. The
+    /// approval is stamped with the daemon-seeded head.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_ignores_planted_git_dir_in_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("reviewer-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let planted = init_reviewer_git_worktree(&worktree);
+        assert_ne!(planted, SEEDED_REVIEW_HEAD);
+        let (approval, consumed, status) = recover_fixture_approval(
+            dir.path(),
+            &worktree,
+            Some(SEEDED_REVIEW_HEAD),
+            SEEDED_REVIEW_HEAD,
+        )
+        .await;
+        assert_eq!(approval.as_deref(), Some(SEEDED_REVIEW_HEAD));
+        assert!(consumed);
+        assert_eq!(status, "in-review");
+    }
+
+    /// A `.git` symlink naming another repository whose HEAD equals the live
+    /// PR head must not let recovery stamp that head: the seeded head differs,
+    /// so no approval is recovered and the row stays for a fresh review.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_ignores_planted_git_symlink_matching_live_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other-repo");
+        std::fs::create_dir_all(&other).unwrap();
+        let planted = init_reviewer_git_worktree(&other);
+        let worktree = dir.path().join("reviewer-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::os::unix::fs::symlink(other.join(".git"), worktree.join(".git")).unwrap();
+        let (approval, consumed, status) =
+            recover_fixture_approval(dir.path(), &worktree, Some(SEEDED_REVIEW_HEAD), &planted)
+                .await;
+        assert_eq!(approval, None, "a planted head must never be approved");
+        assert!(!consumed, "the verdict row is retained for a fresh review");
+        assert_eq!(status, "in-review");
+    }
+
+    /// Recovery needs nothing from the workspace: with the directory gone
+    /// (so no git could resolve a head there) the seeded head still recovers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_reads_seeded_head_without_a_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("missing-reviewer-wt");
+        let (approval, consumed, _) = recover_fixture_approval(
+            dir.path(),
+            &worktree,
+            Some(SEEDED_REVIEW_HEAD),
+            SEEDED_REVIEW_HEAD,
+        )
+        .await;
+        assert_eq!(approval.as_deref(), Some(SEEDED_REVIEW_HEAD));
+        assert!(consumed);
+    }
+
+    /// Fail-safe for legacy journal rows: without a seeded head, recovery
+    /// yields no verdict even when the workspace HEAD equals the live PR head,
+    /// and the task stays in review for a fresh review.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_legacy_row_without_seed_yields_fresh_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("reviewer-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let workspace_head = init_reviewer_git_worktree(&worktree);
+        let (approval, consumed, status) =
+            recover_fixture_approval(dir.path(), &worktree, None, &workspace_head).await;
+        assert_eq!(approval, None);
+        assert!(!consumed);
+        assert_eq!(status, "in-review");
+    }
+
+    /// A stale seed never authorizes a moved PR: seeded head != live head
+    /// yields no approval.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_approval_recovery_rejects_seed_that_differs_from_live_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("reviewer-wt");
+        let (approval, consumed, _) = recover_fixture_approval(
+            dir.path(),
+            &worktree,
+            Some(SEEDED_REVIEW_HEAD),
+            "1111111111111111111111111111111111111111",
+        )
+        .await;
+        assert_eq!(approval, None);
+        assert!(!consumed);
     }
 
     /// Workers are torn down before reviewers. A sticky worker whose task is
@@ -68828,7 +69366,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         let db_path = dir.path().join("drain-recorded-approval.db");
         let worktree = dir.path().join("reviewer-wt");
         std::fs::create_dir_all(&worktree).unwrap();
-        let head_sha = init_reviewer_git_worktree(&worktree);
+        let head_sha = SEEDED_REVIEW_HEAD.to_string();
         let fx = seed_drain_verdict_fixture(
             &db_path,
             &worktree,
@@ -68836,6 +69374,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             Some(r#"{"blocking":0}"#),
             None,
         );
+        seed_reviewer_journal_head(&db_path, &head_sha);
         {
             let mut conn = quorum_core::db::open(&db_path).unwrap();
             quorum_core::approvals::record(
@@ -84032,10 +84571,41 @@ exec /bin/cat '{stdout}'
             let mut reviewers = vec![reviewer];
             let mut workers = vec![worker];
             let mut gate = ready_gate(HEAD_B);
+            // The spawn seeded HEAD_A into this reviewer's journal row.
+            let seeded = || journal::seeded_head_sha(&fixture.conn(), AGENT, TASK, PR).unwrap();
+            journal::upsert_seeded(
+                &mut fixture.conn(),
+                &JournalEntry {
+                    agent: AGENT.into(),
+                    role: "reviewer".into(),
+                    task_id: Some(TASK),
+                    session_id: session.clone(),
+                    worktree: None,
+                    branch: None,
+                    phase: "reviewing".into(),
+                    cost_tokens: 0,
+                    agent_state: None,
+                    cost_usd: 0.0,
+                    log_dir: None,
+                    pid: None,
+                    pr: Some(PR),
+                    rework_count: 0,
+                    provider: None,
+                    continuation_id: None,
+                    local_branch: None,
+                },
+                HEAD_A,
+            )
+            .unwrap();
 
             assert!(
                 !resume(&config, &mut workers, &mut reviewers, &mut gate).await,
                 "a barrier wait keeps the resume pending"
+            );
+            assert_eq!(
+                seeded().as_deref(),
+                Some(HEAD_A),
+                "an unfed wait keeps the seed"
             );
             assert!(waiting.calls().is_empty());
             assert!(!reviewers[0].draining, "the reviewer was not fed");
@@ -84061,6 +84631,11 @@ exec /bin/cat '{stdout}'
             assert_eq!(reviewers[0].session_id, session);
             assert!(reviewers[0].draining, "the re-review turn was fed");
             assert_eq!(reviewers[0].reviewed_head_sha.as_deref(), Some(HEAD_B));
+            assert_eq!(
+                seeded(),
+                None,
+                "a fed, unseeded re-review head clears the seed so recovery re-reviews"
+            );
             assert!(!gate.contains_key(&TASK));
             for slot in reviewers.drain(..).chain(workers.drain(..)) {
                 slot.kill_and_reap().await;

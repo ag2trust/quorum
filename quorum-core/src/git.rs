@@ -612,6 +612,18 @@ impl LocalGit {
         self.with_attr_source(sub, self.format.empty_tree())
     }
 
+    /// `git <sub>` for the seeding checkout: the local profile without
+    /// `GIT_ATTR_SOURCE`, so the checked-out tree's own `eol` and
+    /// `working-tree-encoding` attributes apply (technical spec,
+    /// "GIT_ATTR_SOURCE is not applied to the seeding checkout"). The profile
+    /// reads no configuration that defines a filter or driver, so an attribute
+    /// can select only built-in behavior.
+    pub fn checkout_command(&self, sub: &'static str) -> GitCommand {
+        let mut command = self.command(sub);
+        command.env.retain(|(key, _)| key != "GIT_ATTR_SOURCE");
+        command
+    }
+
     /// `git merge-tree` reading the sanitized attribute tree of `<ours>`.
     pub fn merge_tree(&self, attrs: &AttrTree) -> GitCommand {
         self.with_attr_source("merge-tree", &attrs.sha)
@@ -1959,7 +1971,7 @@ mod tests {
     const WORKING_DIRECTORY_ALLOWLIST: &[&str] = &[
         // The private-repository module (clone mode).
         "quorum-core/src/private_repo/",
-        // The local launcher's export step (plan slice 11; not yet written).
+        // The local launcher's export step (plan slice 11).
         "quorum/src/serve/export.rs",
         // Existing linked-worktree git/gh call sites, audited on this base.
         "quorum/src/serve/agent_endpoint.rs",
@@ -2469,6 +2481,26 @@ mod tests {
                 "--no-color",
                 "--remerge-diff"
             ]
+        );
+    }
+
+    #[test]
+    fn checkout_command_drops_only_the_attribute_source() {
+        let git = ctx().local("/state/repository.git", ObjectFormat::Sha1);
+        let plain = git.command("read-tree");
+        let checkout = git.checkout_command("read-tree");
+        assert_eq!(checkout.env_value("GIT_ATTR_SOURCE"), None);
+        assert_eq!(checkout.argv, plain.argv);
+        let expected: Vec<_> = plain
+            .env
+            .iter()
+            .filter(|(key, _)| key != "GIT_ATTR_SOURCE")
+            .cloned()
+            .collect();
+        assert_eq!(checkout.env, expected);
+        assert_eq!(
+            checkout.env_value("GIT_CONFIG_GLOBAL").unwrap(),
+            "/dev/null"
         );
     }
 

@@ -99,7 +99,7 @@ impl BareServeHandle {
     ) -> Self {
         let sentinel = tempfile::tempdir().unwrap();
         let fake_agent = cargo_bin("fake-agent");
-        let mut cmd = common::test_daemon_command(cargo_bin("quorum"));
+        let mut cmd = common::test_daemon_command(cargo_bin("quorum"), home);
         cmd.env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .arg("serve")

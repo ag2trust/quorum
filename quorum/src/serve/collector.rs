@@ -2389,6 +2389,10 @@ async fn process_group_gone_by(pgid: i32, deadline: tokio::time::Instant) -> boo
     }
 }
 
+/// The package-bin locator, shared with other daemon unit tests.
+#[cfg(test)]
+pub(crate) use tests::package_bin;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2755,7 +2759,7 @@ mod tests {
     /// A filtered unit-test run (`cargo test --bin quorum`) does not build the
     /// bins, so they may be missing or stale; `cargo test --workspace` and
     /// `cargo build --bins` build them.
-    fn package_bin(name: &str) -> std::path::PathBuf {
+    pub(crate) fn package_bin(name: &str) -> std::path::PathBuf {
         if let Some(path) = std::env::var_os(format!("CARGO_BIN_EXE_{name}")) {
             return path.into();
         }

@@ -7,7 +7,7 @@
 use crate::clock;
 use crate::db::begin_immediate;
 use crate::error::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,8 +54,66 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
 }
 
 pub fn upsert(conn: &mut Connection, entry: &JournalEntry) -> Result<()> {
-    let now = clock::now();
     let tx = begin_immediate(conn)?;
+    upsert_in(&tx, entry)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Upsert a reviewer row and record the PR head SHA the daemon seeded into
+/// its workspace, in one write transaction. Verdict recovery reads only this
+/// durable value (never the agent-writable workspace).
+pub fn upsert_seeded(
+    conn: &mut Connection,
+    entry: &JournalEntry,
+    seeded_head_sha: &str,
+) -> Result<()> {
+    let tx = begin_immediate(conn)?;
+    upsert_in(&tx, entry)?;
+    tx.execute(
+        "UPDATE journal SET seeded_head_sha = ?2 WHERE agent = ?1",
+        params![entry.agent, seeded_head_sha],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Forget a reviewer's seeded head when the daemon feeds it a head it did not
+/// seed, so recovery of that turn's verdict falls back to a fresh review.
+pub fn clear_seeded_head_sha(conn: &mut Connection, agent: &str, session_id: &str) -> Result<bool> {
+    let tx = begin_immediate(conn)?;
+    let changed = tx.execute(
+        "UPDATE journal SET seeded_head_sha = NULL
+         WHERE agent = ?1 AND session_id = ?2 AND seeded_head_sha IS NOT NULL",
+        params![agent, session_id],
+    )?;
+    tx.commit()?;
+    Ok(changed > 0)
+}
+
+/// The seeded head SHA of the reviewer journal row for exactly this
+/// agent/task/PR, or `None` (no row, or a legacy/cleared row).
+pub fn seeded_head_sha(
+    conn: &Connection,
+    agent: &str,
+    task_id: i64,
+    pr: i64,
+) -> Result<Option<String>> {
+    let sha: Option<Option<String>> = conn
+        .query_row(
+            "SELECT seeded_head_sha FROM journal
+             WHERE agent = ?1 AND role = 'reviewer' AND task_id = ?2 AND pr = ?3",
+            params![agent, task_id, pr],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(sha.flatten().filter(|sha| !sha.is_empty()))
+}
+
+/// Shared upsert body. A row taken over by a new session forgets its seeded
+/// head: the seed belongs to the session that was provisioned with it.
+fn upsert_in(tx: &rusqlite::Transaction<'_>, entry: &JournalEntry) -> Result<()> {
+    let now = clock::now();
     tx.execute(
         "INSERT INTO journal (agent, role, task_id, session_id, worktree, branch, phase, cost_tokens, agent_state, cost_usd, log_dir, pid, pr, rework_count, provider, continuation_id, local_branch, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
@@ -76,7 +134,9 @@ pub fn upsert(conn: &mut Connection, entry: &JournalEntry) -> Result<()> {
              provider = excluded.provider,
              continuation_id = excluded.continuation_id,
              local_branch = excluded.local_branch,
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at,
+             seeded_head_sha = CASE WHEN journal.session_id = excluded.session_id
+                                    THEN journal.seeded_head_sha END",
         params![
             entry.agent,
             entry.role,
@@ -98,7 +158,6 @@ pub fn upsert(conn: &mut Connection, entry: &JournalEntry) -> Result<()> {
             now,
         ],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -333,6 +392,64 @@ mod tests {
         let stored = list_in_flight(&conn).unwrap().pop().unwrap();
         assert_eq!(stored.continuation_id.as_deref(), Some("thread-2"));
         assert_eq!(stored.local_branch.as_deref(), Some("daemon/local-rework"));
+    }
+
+    fn reviewer_entry(session: &str) -> JournalEntry {
+        let mut entry = sample_entry("R1");
+        entry.role = "reviewer".into();
+        entry.session_id = session.into();
+        entry.phase = "reviewing".into();
+        entry.pr = Some(7);
+        entry
+    }
+
+    #[test]
+    fn seeded_head_sha_survives_same_session_upserts_and_resets_on_new_session() {
+        let (mut conn, _dir) = test_conn();
+        let mut entry = reviewer_entry("sess-a");
+        upsert_seeded(&mut conn, &entry, "aaaa").unwrap();
+        assert_eq!(
+            seeded_head_sha(&conn, "R1", 42, 7).unwrap().as_deref(),
+            Some("aaaa")
+        );
+
+        // Same-session rewrites (pid fill, cost update) keep the seed.
+        entry.pid = Some(4242);
+        entry.cost_tokens = 9;
+        upsert(&mut conn, &entry).unwrap();
+        assert_eq!(
+            seeded_head_sha(&conn, "R1", 42, 7).unwrap().as_deref(),
+            Some("aaaa")
+        );
+
+        // Identity mismatch never yields a SHA.
+        assert_eq!(seeded_head_sha(&conn, "R1", 42, 8).unwrap(), None);
+        assert_eq!(seeded_head_sha(&conn, "R2", 42, 7).unwrap(), None);
+
+        // A new session taking over the name forgets the old seed.
+        upsert(&mut conn, &reviewer_entry("sess-b")).unwrap();
+        assert_eq!(seeded_head_sha(&conn, "R1", 42, 7).unwrap(), None);
+    }
+
+    #[test]
+    fn clear_seeded_head_sha_is_session_guarded() {
+        let (mut conn, _dir) = test_conn();
+        upsert_seeded(&mut conn, &reviewer_entry("sess-a"), "aaaa").unwrap();
+        assert!(!clear_seeded_head_sha(&mut conn, "R1", "sess-other").unwrap());
+        assert_eq!(
+            seeded_head_sha(&conn, "R1", 42, 7).unwrap().as_deref(),
+            Some("aaaa")
+        );
+        assert!(clear_seeded_head_sha(&mut conn, "R1", "sess-a").unwrap());
+        assert_eq!(seeded_head_sha(&conn, "R1", 42, 7).unwrap(), None);
+        assert!(!clear_seeded_head_sha(&mut conn, "R1", "sess-a").unwrap());
+    }
+
+    #[test]
+    fn legacy_reviewer_row_has_no_seeded_head_sha() {
+        let (mut conn, _dir) = test_conn();
+        upsert(&mut conn, &reviewer_entry("sess-a")).unwrap();
+        assert_eq!(seeded_head_sha(&conn, "R1", 42, 7).unwrap(), None);
     }
 
     #[test]
