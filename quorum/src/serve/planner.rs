@@ -1753,7 +1753,6 @@ pub async fn spawn_planner(
 /// `<state dir>/empty/.none`, and `QUORUM_REPO`, which a tool-less planner
 /// keeps because it is the repository identity, not a credential.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 13
 pub async fn spawn_planner_in(
     provider: AgentKind,
     model: &str,

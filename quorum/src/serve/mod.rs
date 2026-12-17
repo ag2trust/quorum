@@ -5341,6 +5341,24 @@ pub struct ServeConfig {
     /// `serve_config::resolve_push_url` (`remote_url`, or derived from
     /// `repo_dir`, then URL-rewrite checked). `None` refuses every daemon push.
     pub push_url: Option<String>,
+    /// Clone workspace mode's daemon state, set only by clone-mode startup
+    /// (behind `--incomplete-clone-mode`). `None` is linked-worktree mode.
+    pub clone_mode: Option<Arc<CloneMode>>,
+}
+
+/// The daemon's clone-mode context (sandboxed-workspace technical spec,
+/// "Private repository"): the verified private repository, the transport
+/// fetch source against `remote_url`, and the paths and bounds read-only
+/// views are built with. Built once by clone-mode startup.
+pub struct CloneMode {
+    pub repo: quorum_core::private_repo::PrivateRepo,
+    pub fetch: quorum_core::private_repo::FetchSource,
+    /// The daemon state directory (`quorum.db`'s parent).
+    pub state_dir: PathBuf,
+    /// Absolute `worktree_base`; read-only views are exported beneath it.
+    pub worktree_base: PathBuf,
+    /// `[workspace_limits].max_export_bytes`.
+    pub max_export_bytes: u64,
 }
 
 /// Fixed identity for test `ServeConfig` fixtures.
@@ -7153,12 +7171,46 @@ struct DecompositionCoordinator {
 /// An extracted planner tree and the immutable source it represents.
 ///
 /// This stays in the coordinator rather than the worktree manager: it is a
-/// temporary `git archive` tree, never a Git worktree, and therefore remains
+/// temporary exported tree, never a Git worktree, and therefore remains
 /// outside worktree-GC ownership.
 struct CachedFrozenPlannerView {
     repo: PathBuf,
     frozen_sha: String,
-    directory: tempfile::TempDir,
+    directory: FrozenViewDirectory,
+}
+
+/// Where a cached planner view lives. Both variants delete their files on
+/// drop; a crash leaves the journalled `frozen-view` marker for recovery.
+enum FrozenViewDirectory {
+    /// Linked mode: a temporary directory holding the `git archive` of
+    /// `repo_dir`'s object store.
+    Linked(tempfile::TempDir),
+    /// Clone mode: `Workspace::export_tree` of the private repository under
+    /// `worktree_base`, and the planner run's empty inputs directory.
+    Clone {
+        view: ExportedPlannerView,
+        inputs: tempfile::TempDir,
+    },
+}
+
+/// A clone-mode planner view, `<worktree_base>/quorum-planner-<uuid>`,
+/// removed on drop. The name keeps the `quorum-planner-` prefix startup
+/// recovery requires before it removes a journalled view.
+struct ExportedPlannerView {
+    path: PathBuf,
+}
+
+impl Drop for ExportedPlannerView {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log(&format!(
+                    "failed to remove planner view {}: {error}",
+                    self.path.display()
+                ));
+            }
+        }
+    }
 }
 
 impl CachedFrozenPlannerView {
@@ -7167,7 +7219,18 @@ impl CachedFrozenPlannerView {
     }
 
     fn path(&self) -> &Path {
-        self.directory.path()
+        match &self.directory {
+            FrozenViewDirectory::Linked(directory) => directory.path(),
+            FrozenViewDirectory::Clone { view, .. } => &view.path,
+        }
+    }
+
+    /// The planner run's inputs directory; clone mode only.
+    fn inputs(&self) -> Option<&Path> {
+        match &self.directory {
+            FrozenViewDirectory::Linked(_) => None,
+            FrozenViewDirectory::Clone { inputs, .. } => Some(inputs.path()),
+        }
     }
 }
 
@@ -7670,11 +7733,25 @@ async fn frozen_planner_view(repo: &Path, frozen_sha: &str) -> Result<tempfile::
 /// Return this coordinator's frozen archive for `(repo, frozen_sha)`, creating
 /// it only when that immutable source has changed. A coordinator plans one
 /// graph at a time, which bounds this cache to one temporary archive.
+#[cfg(test)]
 async fn cached_frozen_planner_view(
     coordinator: &mut DecompositionCoordinator,
     repo: &Path,
     frozen_sha: &str,
 ) -> Result<PathBuf> {
+    cached_frozen_planner_view_from(coordinator, None, repo, frozen_sha).await
+}
+
+/// [`cached_frozen_planner_view`] for either workspace mode. In clone mode
+/// (audit row M25) the view is the private repository's exported tree of
+/// `frozen_sha`; `repo_dir` is never read.
+async fn cached_frozen_planner_view_from(
+    coordinator: &mut DecompositionCoordinator,
+    clone_mode: Option<&Arc<CloneMode>>,
+    repo_dir: &Path,
+    frozen_sha: &str,
+) -> Result<PathBuf> {
+    let repo = clone_mode.map_or(repo_dir, |clone| clone.repo.path());
     if let Some(view) = coordinator
         .frozen_view
         .as_ref()
@@ -7687,14 +7764,85 @@ async fn cached_frozen_planner_view(
     // before extracting its replacement so an active coordinator owns at most
     // one view even if a graph is re-frozen at a new SHA.
     coordinator.release_frozen_view();
-    let directory = frozen_planner_view(repo, frozen_sha).await?;
-    let path = directory.path().to_path_buf();
-    coordinator.frozen_view = Some(CachedFrozenPlannerView {
+    let directory = match clone_mode {
+        Some(clone) => clone_frozen_planner_view(clone, frozen_sha).await?,
+        None => FrozenViewDirectory::Linked(frozen_planner_view(repo, frozen_sha).await?),
+    };
+    let view = CachedFrozenPlannerView {
         repo: repo.to_path_buf(),
         frozen_sha: frozen_sha.to_owned(),
         directory,
-    });
+    };
+    let path = view.path().to_path_buf();
+    coordinator.frozen_view = Some(view);
     Ok(path)
+}
+
+/// Clone mode's planner view (technical spec, "Review and planning
+/// materials"): `Workspace::export_tree` of `frozen_sha` from the private
+/// repository into `<worktree_base>/quorum-planner-<uuid>` (no `.git`, refs,
+/// or objects; bounded by `max_export_bytes`), plus an empty inputs
+/// directory under `<state dir>/runs/`. The blocking export runs off the
+/// runtime; if the caller is cancelled, the returned guards drop with the
+/// task output and delete both directories.
+async fn clone_frozen_planner_view(
+    clone: &Arc<CloneMode>,
+    frozen_sha: &str,
+) -> Result<FrozenViewDirectory> {
+    let clone = Arc::clone(clone);
+    let frozen_sha = frozen_sha.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<FrozenViewDirectory> {
+        let inputs = planner_inputs_dir(&clone.state_dir)?;
+        let name = format!("quorum-planner-{}", uuid::Uuid::new_v4().simple());
+        let path = quorum_core::private_repo::workspace::Workspace::export_tree(
+            &clone.repo,
+            &clone.worktree_base,
+            &name,
+            &frozen_sha,
+            clone.max_export_bytes,
+        )?;
+        Ok(FrozenViewDirectory::Clone {
+            view: ExportedPlannerView { path },
+            inputs,
+        })
+    })
+    .await
+    .map_err(|error| QuorumError::Io(format!("planner view export join: {error}")))?
+}
+
+/// A fresh, empty, mode-0700 planner inputs directory in `<state dir>/runs/`.
+/// The planner has no PR range, so nothing is written into it. `runs/` must
+/// be a real directory; a symlink is refused, never followed.
+fn planner_inputs_dir(state_dir: &Path) -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::DirBuilderExt;
+    let runs = state_dir.join(export::RUNS_DIR_NAME);
+    match std::fs::DirBuilder::new().mode(0o700).create(&runs) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "create {}: {error}",
+                runs.display()
+            )))
+        }
+    }
+    let metadata = std::fs::symlink_metadata(&runs)
+        .map_err(|error| QuorumError::Io(format!("inspect {}: {error}", runs.display())))?;
+    if !metadata.file_type().is_dir() {
+        return Err(QuorumError::Io(format!(
+            "{} is not a directory; refusing to create planner inputs under it",
+            runs.display()
+        )));
+    }
+    tempfile::Builder::new()
+        .prefix("planner-inputs-")
+        .tempdir_in(&runs)
+        .map_err(|error| {
+            QuorumError::Io(format!(
+                "create planner inputs in {}: {error}",
+                runs.display()
+            ))
+        })
 }
 
 /// Well-known empty tree for the object format implied by `frozen_sha`, used
@@ -8134,7 +8282,9 @@ async fn kill_and_reap_planner_view_processes(
 /// `origin/<target>` of the source task, proving every dependency merge commit
 /// is reachable from it. This is the same target resolution and the same
 /// bounded fetch/verification workers use before cutting a branch; the
-/// daemon's repo-dir `HEAD` is never a planning base.
+/// daemon's repo-dir `HEAD` is never a planning base. In clone mode the fetch
+/// and verification run in the private repository instead of `repo_dir`
+/// ([`clone_fetch_base_and_verify_dependency_commits`]).
 ///
 /// Done dependencies with a PR but no stamped SHA are first recovered through
 /// the worker path's shared `recover_missing_dependency_merge_commits`. A
@@ -8251,25 +8401,65 @@ async fn capture_decomposition_frozen_base(
             }
         }
     }
-    Ok(
-        match wt_mgr
-            .fetch_base_and_verify_dependency_commits(
-                &config.repo_dir,
-                &base_branch,
-                &merge_commits,
-            )
-            .await
-        {
-            Ok(DependencyBaseVerification::Verified { base_sha }) => Ok(base_sha),
-            Ok(DependencyBaseVerification::Missing { merge_commit_sha }) => Err(format!(
-                "fetched origin/{base_branch} does not yet contain dependency merge commit \
+    let verification = match config.clone_mode.as_ref() {
+        // Audit row M26: clone mode fetches the base into the private
+        // repository and resolves it there; `repo_dir` is never read.
+        Some(clone) => {
+            clone_fetch_base_and_verify_dependency_commits(clone, &base_branch, &merge_commits)
+                .await
+        }
+        None => {
+            wt_mgr
+                .fetch_base_and_verify_dependency_commits(
+                    &config.repo_dir,
+                    &base_branch,
+                    &merge_commits,
+                )
+                .await
+        }
+    };
+    Ok(match verification {
+        Ok(DependencyBaseVerification::Verified { base_sha }) => Ok(base_sha),
+        Ok(DependencyBaseVerification::Missing { merge_commit_sha }) => Err(format!(
+            "fetched origin/{base_branch} does not yet contain dependency merge commit \
                  {merge_commit_sha}"
-            )),
-            Err(error) => Err(format!(
-                "fetching origin/{base_branch} for the frozen base failed: {error}"
-            )),
-        },
-    )
+        )),
+        Err(error) => Err(format!(
+            "fetching origin/{base_branch} for the frozen base failed: {error}"
+        )),
+    })
+}
+
+/// Clone mode's frozen-base capture (audit row M26): fetch
+/// `refs/heads/<base_branch>` from `remote_url` into the private repository's
+/// `refs/remotes/origin/<base_branch>` through the hardened transport
+/// profile, then require every dependency merge commit to be present there
+/// and an ancestor of the fetched tip. An absent or non-ancestor merge commit
+/// is `Missing` (the bounded deferral); any git failure is `Err`.
+async fn clone_fetch_base_and_verify_dependency_commits(
+    clone: &Arc<CloneMode>,
+    base_branch: &str,
+    merge_commits: &[String],
+) -> std::result::Result<DependencyBaseVerification, String> {
+    let clone = Arc::clone(clone);
+    let base_branch = base_branch.to_owned();
+    let merge_commits = merge_commits.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<DependencyBaseVerification> {
+        let base_sha = clone.repo.fetch_branch(&clone.fetch, &base_branch)?;
+        for merge_commit_sha in merge_commits {
+            let present = clone
+                .repo
+                .resolve(&format!("{merge_commit_sha}^{{commit}}"))?
+                .is_some();
+            if !present || !clone.repo.is_ancestor(&merge_commit_sha, &base_sha)? {
+                return Ok(DependencyBaseVerification::Missing { merge_commit_sha });
+            }
+        }
+        Ok(DependencyBaseVerification::Verified { base_sha })
+    })
+    .await
+    .map_err(|error| format!("private repository base fetch join: {error}"))?
+    .map_err(|error| error.to_string())
 }
 
 /// Record why the drain-to-planning handoff did not bind a frozen base. The
@@ -8453,6 +8643,27 @@ async fn record_decomposition_attempt(
     Ok(())
 }
 
+/// Record a failed planner-view build through the decomposition's existing
+/// failure path. A clone-mode export that cannot succeed on retry
+/// (`ExportFailure::UnsafePath`, `ExportFailure::TooLarge`) holds the graph as
+/// a blocker under the failure's stable name; a timeout and every other
+/// failure is a provider failure under `code`, retried within the bounded
+/// provider-failure budget.
+async fn record_frozen_view_failure(
+    config: &ServeConfig,
+    graph_id: i64,
+    code: &str,
+    error: &QuorumError,
+) -> Result<()> {
+    let (kind, code) = match error {
+        QuorumError::Export { failure, .. } if !failure.retryable() => {
+            ("blocker", failure.as_str())
+        }
+        _ => ("provider", code),
+    };
+    record_decomposition_attempt(config, graph_id, kind, code, &error.to_string()).await
+}
+
 fn decomposition_process_name(graph_id: i64, role: &str) -> String {
     format!("decomposition-{role}-{graph_id}")
 }
@@ -8533,8 +8744,13 @@ async fn retain_cached_frozen_planner_view(
     coordinator: &mut DecompositionCoordinator,
     snapshot: &PlanningSnapshot,
 ) -> Result<PathBuf> {
-    let view = cached_frozen_planner_view(coordinator, &config.repo_dir, &snapshot.frozen_base_sha)
-        .await?;
+    let view = cached_frozen_planner_view_from(
+        coordinator,
+        config.clone_mode.as_ref(),
+        &config.repo_dir,
+        &snapshot.frozen_base_sha,
+    )
+    .await?;
     if let Err(error) = journal_decomposition_process(
         config,
         snapshot.graph_id,
@@ -9868,14 +10084,8 @@ async fn spawn_arbiter_review(
     let view = match retain_cached_frozen_planner_view(config, coordinator, snapshot).await {
         Ok(view) => view,
         Err(error) => {
-            record_decomposition_attempt(
-                config,
-                snapshot.graph_id,
-                "provider",
-                "arbiter-frozen-view",
-                &error.to_string(),
-            )
-            .await?;
+            record_frozen_view_failure(config, snapshot.graph_id, "arbiter-frozen-view", &error)
+                .await?;
             coordinator.proposal = None;
             coordinator.classifications = None;
             return Ok(());
@@ -10924,14 +11134,8 @@ async fn tick_decomposition(
         let view = match retain_cached_frozen_planner_view(config, coordinator, &snapshot).await {
             Ok(view) => view,
             Err(error) => {
-                record_decomposition_attempt(
-                    config,
-                    snapshot.graph_id,
-                    "provider",
-                    "frozen-view",
-                    &error.to_string(),
-                )
-                .await?;
+                record_frozen_view_failure(config, snapshot.graph_id, "frozen-view", &error)
+                    .await?;
                 return Ok(false);
             }
         };
@@ -10980,19 +11184,60 @@ async fn tick_decomposition(
             agent_mcp_url: config.agent_mcp_url.clone().unwrap_or_default(),
             db_path: config.db_path.clone(),
         };
-        match planner::spawn_planner(
-            planner_kind,
-            &assignment.model,
-            &assignment.effort,
-            &view,
-            &prompt,
-            config.bare_agent,
-            agent_bin_for_kind(config, planner_kind),
-            config.external_runner.as_deref(),
-            Some(&run),
-        )
-        .await
-        {
+        // Clone mode launches the planner read-only over the exported tree,
+        // with its empty inputs directory and no export declaration.
+        let inputs = coordinator
+            .frozen_view
+            .as_ref()
+            .and_then(CachedFrozenPlannerView::inputs)
+            .map(Path::to_path_buf);
+        let spawned = match config.clone_mode.as_ref() {
+            Some(_) => match (quorum_core::git::process_empty_dir(), inputs.as_deref()) {
+                (Ok(empty), Some(inputs)) => {
+                    let workspace = runner::RunWorkspace::clone_read_only(
+                        runner::CloneRunIdentity {
+                            repo: &config.repo,
+                            empty,
+                        },
+                        Some(inputs),
+                    );
+                    planner::spawn_planner_in(
+                        planner_kind,
+                        &assignment.model,
+                        &assignment.effort,
+                        &view,
+                        &prompt,
+                        config.bare_agent,
+                        agent_bin_for_kind(config, planner_kind),
+                        config.external_runner.as_deref(),
+                        Some(&run),
+                        &workspace,
+                    )
+                    .await
+                }
+                (Err(error), _) => Err(std::io::Error::other(format!(
+                    "clone-mode planner launch: {error}"
+                ))),
+                (Ok(_), None) => Err(std::io::Error::other(
+                    "clone-mode planner launch: the frozen view has no inputs directory",
+                )),
+            },
+            None => {
+                planner::spawn_planner(
+                    planner_kind,
+                    &assignment.model,
+                    &assignment.effort,
+                    &view,
+                    &prompt,
+                    config.bare_agent,
+                    agent_bin_for_kind(config, planner_kind),
+                    config.external_runner.as_deref(),
+                    Some(&run),
+                )
+                .await
+            }
+        };
+        match spawned {
             Ok(mut slot) => {
                 let session_started_at = now_unix();
                 if let Some(log_dir) = config.log_dir.as_ref() {
@@ -28339,6 +28584,22 @@ async fn recover_missing_dependency_merge_commits(
             merge::MergeCommitStatus::Merged {
                 merge_commit_sha: None,
             }
+            | merge::MergeCommitStatus::Unknown
+                if config.clone_mode.is_some() =>
+            {
+                // The fallback reads `repo_dir`'s history, which clone mode
+                // never consults (audit row M26): defer instead.
+                return Ok(DependencyMergeRecovery::LookupFailed {
+                    reason: format!(
+                        "dependency #{}, PR #{pr_number} merge commit is not reported by \
+                         GitHub; clone mode has no repo_dir history fallback",
+                        dependency.task_id
+                    ),
+                });
+            }
+            merge::MergeCommitStatus::Merged {
+                merge_commit_sha: None,
+            }
             | merge::MergeCommitStatus::Unknown => {
                 match wt_mgr
                     .find_merged_pr_commit(repo_dir, base_branch, pr_number)
@@ -37347,6 +37608,7 @@ mod tests {
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
+            clone_mode: None,
         }
     }
 
@@ -42295,6 +42557,7 @@ mod tests {
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
+            clone_mode: None,
         }
     }
 
@@ -54456,6 +54719,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
+            clone_mode: None,
         }
     }
 
