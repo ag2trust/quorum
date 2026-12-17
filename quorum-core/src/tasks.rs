@@ -123,6 +123,24 @@ pub const CI_REMEDIATION_HEAD_SHA_REF: &str = "ci_remediation_head_sha";
 pub const CI_REMEDIATION_FEEDBACK_REF: &str = "ci_remediation_feedback";
 pub const CI_REMEDIATION_CHECKS_REF: &str = "ci_remediation_checks";
 pub const CI_REMEDIATION_ATTEMPTS_REF: &str = "ci_remediation_attempts";
+/// Unix second before which the daemon's remediation reconcilers must not try
+/// another guarded claim after a lost one (logical read filter, task #614).
+pub const REMEDIATION_CLAIM_RETRY_AFTER_REF: &str = "remediation_claim_retry_after";
+/// Consecutive lost remediation claims since the last successful claim; it
+/// drives the exponential backoff in [`defer_remediation_after_claim_loss`].
+pub const REMEDIATION_CLAIM_LOSSES_REF: &str = "remediation_claim_losses";
+/// First backoff after a lost remediation claim; doubles per further loss.
+pub const REMEDIATION_CLAIM_BACKOFF_BASE_SECS: i64 = 15;
+/// Upper bound of the lost-claim backoff.
+pub const REMEDIATION_CLAIM_BACKOFF_MAX_SECS: i64 = 300;
+/// SQL predicate (unaliased `tasks` row) that is true while the task carries an
+/// un-retried worker provider block. Such a task waits for an owner
+/// `task-retry`: no daemon remediation claim may run for it (spec: "There is no
+/// automatic provider retry for a provider-blocked task").
+/// Always 0 or 1 (never NULL), so `NOT {PROVIDER_BLOCKED_CLAUSE}` is safe.
+pub const PROVIDER_BLOCKED_CLAUSE: &str = "(COALESCE(json_valid(refs) AND (
+    json_type(refs, '$.runner_provider_block') IS NOT NULL
+    OR COALESCE(json_type(refs, '$.codex_provider_blocked') = 'true', 0)), 0) = 1)";
 pub const COMPLETION_PROVENANCE_MERGED: &str = "merged";
 pub const COMPLETION_PROVENANCE_MANUAL: &str = "manual";
 /// Exact commit GitHub created when the daemon merged this task's PR. Dependent
@@ -2568,24 +2586,31 @@ pub fn claim_remediation_rework_with_feedback(
 
     if let Some(feedback) = feedback {
         tx.execute(
-            "UPDATE tasks
-             SET refs=json_set(COALESCE(refs, '{}'), '$.remediation_feedback', ?2),
-                 updated_at=?3
-             WHERE id=?1 AND status='rework'
-               AND NOT EXISTS (
-                   SELECT 1 FROM claims c
-                   WHERE c.target='task#' || tasks.id
-                     AND c.active=1 AND c.expires_at > ?3
-               )",
+            &format!(
+                "UPDATE tasks
+                 SET refs=json_set(COALESCE(refs, '{{}}'), '$.remediation_feedback', ?2),
+                     updated_at=?3
+                 WHERE id=?1 AND status='rework' AND NOT {PROVIDER_BLOCKED_CLAUSE}
+                   AND NOT EXISTS (
+                       SELECT 1 FROM claims c
+                       WHERE c.target='task#' || tasks.id
+                         AND c.active=1 AND c.expires_at > ?3
+                   )"
+            ),
             params![id, feedback, now],
         )?;
     }
 
     // `no_rework=0`: a review-only/no-rework task is never remediated, so it
     // can never install a remediation lease even if a stale caller asks.
+    // A provider-blocked task waits for an owner `task-retry`; even after its
+    // retained lease expires, no daemon remediation may start it (#614).
     let status: Option<String> = tx
         .query_row(
-            &format!("SELECT status FROM tasks WHERE id=?1 AND no_rework=0 AND {DEP_READY_CLAUSE}"),
+            &format!(
+                "SELECT status FROM tasks WHERE id=?1 AND no_rework=0 AND {DEP_READY_CLAUSE}
+                   AND NOT {PROVIDER_BLOCKED_CLAUSE}"
+            ),
             params![id],
             |r| r.get(0),
         )
@@ -2644,12 +2669,13 @@ pub fn claim_remediation_rework_with_feedback(
     // A recovered-remediation intent represents exactly one replacement
     // worker.  Consume it in this same transaction as the unique lease
     // installation, so a restart or a second reconciler tick cannot launch a
-    // duplicate worker for the same reap.
+    // duplicate worker for the same reap. A won claim also ends any lost-claim
+    // backoff.
     tx.execute(
         "UPDATE tasks
          SET assignee=?1,
              refs=CASE WHEN json_valid(COALESCE(refs, '{}'))
-                       THEN json_remove(COALESCE(refs, '{}'), ?4)
+                       THEN json_remove(COALESCE(refs, '{}'), ?4, ?5, ?6)
                        ELSE refs END,
              updated_at=?2
          WHERE id=?3",
@@ -2657,7 +2683,9 @@ pub fn claim_remediation_rework_with_feedback(
             agent,
             now,
             id,
-            format!("$.{RECOVERED_REMEDIATION_RETRY_REF}")
+            format!("$.{RECOVERED_REMEDIATION_RETRY_REF}"),
+            format!("$.{REMEDIATION_CLAIM_RETRY_AFTER_REF}"),
+            format!("$.{REMEDIATION_CLAIM_LOSSES_REF}"),
         ],
     )?;
     crate::events::emit(
@@ -3770,6 +3798,7 @@ pub fn record_ci_remediation_claim_loss(
                  WHERE id=?1 AND status='rework' AND json_valid(refs)
                    AND json_extract(refs, '$.ci_remediation_requested')=1
                    AND {DEP_READY_CLAUSE}
+                   AND NOT {PROVIDER_BLOCKED_CLAUSE}
                    AND NOT EXISTS (
                        SELECT 1 FROM claims c
                        WHERE c.target='task#' || tasks.id
@@ -3783,6 +3812,131 @@ pub fn record_ci_remediation_claim_loss(
         .optional()?;
     tx.commit()?;
     Ok(attempts)
+}
+
+/// Durable result of [`defer_remediation_after_claim_loss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemediationClaimDeferral {
+    /// Consecutive lost claims, this one included.
+    pub losses: i64,
+    /// Unix second before which no reconciler retries the claim.
+    pub retry_after: i64,
+    /// New `ci_remediation_attempts` value when this loss was charged as a
+    /// CI remediation provisioning strike.
+    pub ci_attempts: Option<i64>,
+}
+
+/// Lost-claim backoff for the given consecutive loss count.
+pub fn remediation_claim_backoff_secs(losses: i64) -> i64 {
+    let doublings = (losses.max(1) - 1).min(16) as u32;
+    (REMEDIATION_CLAIM_BACKOFF_BASE_SECS << doublings).min(REMEDIATION_CLAIM_BACKOFF_MAX_SECS)
+}
+
+/// True when a remediation reconciler must not try to claim this task now:
+/// it carries an un-retried provider block (it waits for `task-retry`), or a
+/// lost-claim backoff that has not elapsed.
+pub fn remediation_dispatch_held(refs: Option<&str>, now: i64) -> bool {
+    let Some(value) = refs.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    else {
+        return false;
+    };
+    runner_state::provider_block(&value).is_some()
+        || value
+            .get(REMEDIATION_CLAIM_RETRY_AFTER_REF)
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|retry_after| retry_after > now)
+}
+
+/// Record that a daemon remediation reconciler lost the guarded claim for a
+/// still-`rework` task, so the next attempt waits an exponential backoff
+/// instead of the next 500 ms tick (task #614).
+///
+/// The caller must have verified that it runs no worker slot for this task.
+/// A live lease is then held by a holder the daemon no longer runs, so this
+/// loss is also charged as one CI remediation provisioning strike: the
+/// existing strike limit eventually parks the task instead of waiting on the
+/// orphaned lease forever. A dependency hold or a provider block is never
+/// charged; nothing here touches the lease, `rework_round`, or recovery
+/// attempts. Returns `None` when the task is no longer in `rework`.
+pub fn defer_remediation_after_claim_loss(
+    conn: &mut Connection,
+    id: i64,
+    now: i64,
+) -> Result<Option<RemediationClaimDeferral>> {
+    let tx = begin_immediate(conn)?;
+    let row = tx
+        .query_row(
+            &format!(
+                "SELECT refs,
+                        {DEP_READY_CLAUSE},
+                        {PROVIDER_BLOCKED_CLAUSE},
+                        EXISTS (
+                            SELECT 1 FROM claims c
+                            WHERE c.target='task#' || tasks.id
+                              AND c.active=1 AND c.expires_at > ?2
+                        )
+                 FROM tasks WHERE id=?1 AND status='rework'"
+            ),
+            params![id, now],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((refs_raw, dep_ready, provider_blocked, lease_live)) = row else {
+        tx.commit()?;
+        return Ok(None);
+    };
+    let mut refs = match refs_raw
+        .as_deref()
+        .map(serde_json::from_str::<serde_json::Value>)
+    {
+        None => serde_json::json!({}),
+        Some(Ok(value)) if value.is_object() => value,
+        // Corrupt refs are never rewritten by a backoff marker.
+        Some(_) => {
+            tx.commit()?;
+            return Ok(None);
+        }
+    };
+    let losses = refs
+        .get(REMEDIATION_CLAIM_LOSSES_REF)
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let retry_after = now.saturating_add(remediation_claim_backoff_secs(losses));
+    refs[REMEDIATION_CLAIM_LOSSES_REF] = serde_json::json!(losses);
+    refs[REMEDIATION_CLAIM_RETRY_AFTER_REF] = serde_json::json!(retry_after);
+    let ci_requested = refs
+        .get(CI_REMEDIATION_REQUESTED_REF)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let ci_attempts = (ci_requested && lease_live && dep_ready && !provider_blocked).then(|| {
+        let attempts = refs
+            .get(CI_REMEDIATION_ATTEMPTS_REF)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        refs[CI_REMEDIATION_ATTEMPTS_REF] = serde_json::json!(attempts);
+        attempts
+    });
+    // `updated_at` is deliberately unchanged: a housekeeping marker must not
+    // extend the sweep's rework provisioning grace.
+    tx.execute(
+        "UPDATE tasks SET refs=?2 WHERE id=?1 AND status='rework'",
+        params![id, refs.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(Some(RemediationClaimDeferral {
+        losses,
+        retry_after,
+        ci_attempts,
+    }))
 }
 
 /// Clear stale runtime ownership for a durable CI remediation after daemon
@@ -8002,6 +8156,11 @@ pub fn retry_provider_blocked(
     }
     let poison_retry_generation = next_poison_retry_generation(&refs_raw)?;
     refs[POISON_RETRY_GENERATION_REF] = serde_json::json!(poison_retry_generation);
+    // The owner retry resumes on the next tick, not after a stale backoff.
+    if let Some(object) = refs.as_object_mut() {
+        object.remove(REMEDIATION_CLAIM_RETRY_AFTER_REF);
+        object.remove(REMEDIATION_CLAIM_LOSSES_REF);
+    }
     let next_status = if status == "working" {
         "open"
     } else {

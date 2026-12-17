@@ -13294,8 +13294,12 @@ async fn reconcile_ci_remediations(
         let p = config.db_path.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<(i64, tasks::CiRemediationIntent)>> {
             let conn = quorum_core::db::open(&p)?;
+            let now = now_unix();
             tasks::list(&conn, Some("rework"), None, None)?
                 .into_iter()
+                // A provider-blocked task waits for `task-retry`, and a lost
+                // claim waits out its backoff: neither is provisioned (#614).
+                .filter(|task| !tasks::remediation_dispatch_held(task.refs.as_deref(), now))
                 .filter_map(
                     |task| match tasks::ci_remediation_intent(task.refs.as_deref()) {
                         Ok(Some(intent)) => Some(Ok((task.id, intent))),
@@ -13349,7 +13353,11 @@ async fn reconcile_ci_remediations(
         )
         .await?
         {
-            RemediationSpawnOutcome::Spawned | RemediationSpawnOutcome::ClaimLost => continue,
+            RemediationSpawnOutcome::Spawned => continue,
+            RemediationSpawnOutcome::ClaimLost => {
+                defer_lost_remediation_claim(config, task_id, intent.pr).await?;
+                continue;
+            }
             RemediationSpawnOutcome::ProvisionFailed { cause } => cause,
         };
         persist_provisioning_failure(
@@ -13441,17 +13449,22 @@ async fn reconcile_remediation_retries(
         let p = config.db_path.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<tasks::Task>> {
             let conn = quorum_core::db::open(&p)?;
+            let now = now_unix();
             Ok(tasks::list_dependency_ready_rework(&conn)?
                 .into_iter()
                 .filter(|task| {
-                    tasks::classification_is_dispatchable_for_status(
-                        &task.refs,
-                        task.review_only,
-                        task.continue_pr,
-                        task.terminal_leaf,
-                        &task.status,
-                    ) && (remediation_retry_feedback(task.refs.as_deref()).is_some()
-                        || recovered_remediation_retry_feedback(task.refs.as_deref()).is_some())
+                    // Provider-blocked: waits for `task-retry`. Lost claim:
+                    // waits out its durable backoff (#614).
+                    !tasks::remediation_dispatch_held(task.refs.as_deref(), now)
+                        && tasks::classification_is_dispatchable_for_status(
+                            &task.refs,
+                            task.review_only,
+                            task.continue_pr,
+                            task.terminal_leaf,
+                            &task.status,
+                        )
+                        && (remediation_retry_feedback(task.refs.as_deref()).is_some()
+                            || recovered_remediation_retry_feedback(task.refs.as_deref()).is_some())
                 })
                 .collect())
         })
@@ -13506,8 +13519,61 @@ async fn reconcile_remediation_retries(
             &feedback,
         )
         .await?;
+        if spawn_outcome == RemediationSpawnOutcome::ClaimLost {
+            defer_lost_remediation_claim(config, task.id, pr).await?;
+        }
         if let Some(cause) = spawn_outcome.provision_failure_cause() {
             park_remediation_provision_failure(config, task.id, pr, &feedback, cause).await;
+        }
+    }
+    Ok(())
+}
+
+/// A remediation reconciler lost its guarded claim for a task this daemon
+/// runs no worker slot for. Back off durably instead of retrying on the next
+/// tick; a loss to a lease this daemon no longer runs is also charged as a CI
+/// provisioning strike and parks the task at the existing strike limit.
+async fn defer_lost_remediation_claim(config: &ServeConfig, task_id: i64, pr: i64) -> Result<()> {
+    let p = config.db_path.clone();
+    let deferral = tokio::task::spawn_blocking(move || {
+        let mut conn = quorum_core::db::open(&p)?;
+        tasks::defer_remediation_after_claim_loss(&mut conn, task_id, now_unix())
+    })
+    .await
+    .map_err(|error| {
+        QuorumError::Io(format!(
+            "remediation claim-loss backoff join for task #{task_id}: {error}"
+        ))
+    })??;
+    let Some(deferral) = deferral else {
+        return Ok(());
+    };
+    log(&format!(
+        "remediation: backing off task #{task_id} PR #{pr} for {}s after {} lost claim(s)",
+        tasks::remediation_claim_backoff_secs(deferral.losses),
+        deferral.losses
+    ));
+    let Some(attempts) = deferral.ci_attempts else {
+        return Ok(());
+    };
+    log(&format!(
+        "CI remediation provision strike \
+         {attempts}/{MAX_CI_REMEDIATION_PROVISION_STRIKES} for task #{task_id} PR #{pr}: \
+         claim held by a lease this daemon runs no worker for"
+    ));
+    if attempts >= MAX_CI_REMEDIATION_PROVISION_STRIKES {
+        let reason = format!(
+            "CI remediation provisioning exhausted for PR #{pr} after {attempts} attempts: \
+             the task lease is held by a worker this daemon no longer runs"
+        );
+        if park_task(&config.db_path, task_id, &reason, "rework").await {
+            notify_provision_failure(
+                &config.db_path,
+                task_id,
+                "CI remediation provisioning exhausted",
+                &format!("#{pr}"),
+            )
+            .await;
         }
     }
     Ok(())
@@ -32631,7 +32697,10 @@ async fn activate_worker_fallback_with(
         | fallback::FallbackInstallOutcome::FailClosed => {
             return Ok(WorkerFallbackActivation::NotInstalled);
         }
-        fallback::FallbackInstallOutcome::ProviderBlocked(block) => {
+        fallback::FallbackInstallOutcome::ProviderBlocked(mut block) => {
+            // Keep the provider's own bounded failure (for example an expired
+            // login) in the owner-visible block, not only the routing outcome.
+            block.reason = format!("{}; {}", failure.detail(), block.reason);
             let mut conn = quorum_core::db::open(&config.db_path)?;
             let _ = tasks::dispose_dead_turn_runner(
                 &mut conn,
@@ -41085,6 +41154,222 @@ mod tests {
         assert_eq!(claims, 0, "the consumed request must never re-provision");
     }
 
+    /// Task #614: a CI remediation whose lease is held by a worker this daemon
+    /// no longer runs must not be re-claimed every tick. Each loss backs off
+    /// durably and spends one CI provisioning strike; the existing strike limit
+    /// then parks the task once and later ticks do nothing.
+    #[tokio::test]
+    async fn orphan_held_ci_remediation_claim_backs_off_then_parks_at_strike_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("orphan-held-ci-remediation.db");
+        let now = now_unix();
+        let task_id = {
+            let mut conn = quorum_core::db::open(&db_path).unwrap();
+            let task_id = tasks::create(
+                &mut conn,
+                "owner",
+                "orphan-held CI remediation",
+                None,
+                0,
+                None,
+                Some(
+                    r#"{"pr":612,"cx_est":3,"cx_size":"M","cx_ready":true,
+                        "cx_not_ready_reason":null,"cx_by":"test:v2"}"#,
+                ),
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status='rework', assignee='Ghost-Worker' WHERE id=?1",
+                [task_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO claims(target, holder, ts, expires_at, active)
+                 VALUES (?1, 'Ghost-Worker', ?2, ?3, 1)",
+                rusqlite::params![format!("task#{task_id}"), now, now + 3600],
+            )
+            .unwrap();
+            seed_ci_remediation_intent(&conn, task_id, 612, "head-612");
+            task_id
+        };
+        let config = pre_review_ci_test_config(db_path.clone(), dir.path().to_path_buf());
+        let wt_mgr = WorktreeManager::new();
+        let mut name_pool = Pool::new_generated();
+        let mut workers = Vec::new();
+        let mut roster = LifetimeRoster::new();
+        let refs = || -> serde_json::Value {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            let task = tasks::get(&conn, task_id).unwrap().unwrap();
+            serde_json::from_str(task.refs.as_deref().unwrap()).unwrap()
+        };
+        let agents = || -> i64 {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            conn.query_row("SELECT count(*) FROM agents", [], |row| row.get(0))
+                .unwrap()
+        };
+        let expire_backoff = || {
+            let conn = quorum_core::db::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE tasks SET refs=json_set(refs, ?2, 0) WHERE id=?1",
+                rusqlite::params![
+                    task_id,
+                    format!("$.{}", tasks::REMEDIATION_CLAIM_RETRY_AFTER_REF)
+                ],
+            )
+            .unwrap();
+        };
+
+        for strike in 1..=MAX_CI_REMEDIATION_PROVISION_STRIKES {
+            reconcile_ci_remediations(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                &mut roster,
+                false,
+            )
+            .await
+            .unwrap();
+            let after_loss = refs();
+            let agents_after_loss = agents();
+            if strike < MAX_CI_REMEDIATION_PROVISION_STRIKES {
+                assert_eq!(after_loss[tasks::CI_REMEDIATION_ATTEMPTS_REF], strike);
+                assert_eq!(after_loss[tasks::REMEDIATION_CLAIM_LOSSES_REF], strike);
+                let retry_after = after_loss[tasks::REMEDIATION_CLAIM_RETRY_AFTER_REF]
+                    .as_i64()
+                    .unwrap();
+                assert!(
+                    retry_after >= now + tasks::remediation_claim_backoff_secs(strike),
+                    "loss {strike} backs off: {retry_after}"
+                );
+                // Ticks inside the backoff make no claim attempt at all.
+                for _ in 0..3 {
+                    reconcile_ci_remediations(
+                        &config,
+                        &wt_mgr,
+                        &mut name_pool,
+                        &mut workers,
+                        &mut roster,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(refs(), after_loss, "no write while backing off");
+                assert_eq!(agents(), agents_after_loss, "no claim while backing off");
+                expire_backoff();
+            }
+        }
+
+        // The strike limit parked the task once and released the orphan lease.
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        let parked_refs: serde_json::Value =
+            serde_json::from_str(task.refs.as_deref().unwrap()).unwrap();
+        assert_eq!(parked_refs[tasks::PARKED_REF], true);
+        assert_eq!(parked_refs[tasks::PARKED_RESUME_STATUS_REF], "rework");
+        assert_eq!(task.rework_round, 0, "a lost claim spends no rework round");
+        let active_claims: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM claims WHERE target=?1 AND active=1",
+                [format!("task#{task_id}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_claims, 0);
+        drop(conn);
+        assert!(workers.is_empty());
+        for _ in 0..3 {
+            reconcile_ci_remediations(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                &mut roster,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let conn = quorum_core::db::open(&db_path).unwrap();
+        let parked_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE subject=?1 AND kind='task_parked'",
+                [format!("task#{task_id}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked_events, 1, "the park is one-shot");
+    }
+
+    #[test]
+    fn remediation_claim_backoff_doubles_and_is_bounded() {
+        assert_eq!(tasks::remediation_claim_backoff_secs(1), 15);
+        assert_eq!(tasks::remediation_claim_backoff_secs(2), 30);
+        assert_eq!(tasks::remediation_claim_backoff_secs(3), 60);
+        assert_eq!(tasks::remediation_claim_backoff_secs(10), 300);
+        assert_eq!(tasks::remediation_claim_backoff_secs(i64::MAX), 300);
+    }
+
+    /// Task #614: once a provider-blocked task's retained lease expires, the
+    /// guarded remediation claim still refuses it and the CI request survives.
+    #[test]
+    fn provider_block_refuses_remediation_claim_after_lease_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = quorum_core::db::open(&dir.path().join("blocked.db")).unwrap();
+        let now = now_unix();
+        let task_id = tasks::create(
+            &mut conn,
+            "owner",
+            "provider-blocked remediation",
+            None,
+            0,
+            None,
+            Some(
+                r#"{"pr":613,"cx_est":3,"cx_size":"M","cx_ready":true,
+                    "cx_not_ready_reason":null,"cx_by":"test:v2",
+                    "runner_provider_block":{"provider":"claude","reason":"authentication_failed"}}"#,
+            ),
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status='rework' WHERE id=?1", [task_id])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO claims(target, holder, ts, expires_at, active)
+             VALUES (?1, 'Blocked-Worker', ?2, ?3, 1)",
+            rusqlite::params![format!("task#{task_id}"), now - 7200, now - 1],
+        )
+        .unwrap();
+        seed_ci_remediation_intent(&conn, task_id, 613, "head-613");
+        assert!(tasks::claim_remediation_rework_with_feedback(
+            &mut conn,
+            "Late-Remediator",
+            task_id,
+            3600,
+            now,
+            Some("fix failed CI"),
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            tasks::record_ci_remediation_claim_loss(&mut conn, task_id, now).unwrap(),
+            None,
+            "a provider-blocked CI request is never consumed"
+        );
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert!(tasks::ci_remediation_intent(task.refs.as_deref())
+            .unwrap()
+            .is_some());
+        assert!(tasks::remediation_dispatch_held(task.refs.as_deref(), now));
+    }
+
     #[tokio::test]
     async fn live_worker_rework_claim_survives_reaper_past_provisioning_grace() {
         // A sticky worker survives review, so VerdictChanges releases its old
@@ -45862,6 +46147,200 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    /// Task #614: a CI remediation retried by the owner whose worker then ends
+    /// provider-blocked (expired login) must stay parked on its provider block.
+    /// Neither remediation reconciler may re-provision it on later ticks, the
+    /// block keeps the provider's own reason, `status` names it, no rework
+    /// round / recovery attempt / CI strike is spent, and `task-retry`
+    /// resumes the same PR.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_blocked_ci_remediation_parks_once_and_is_never_reprovisioned() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worker-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let runner_program = live_fallback_runner(root.path());
+        let config = live_fallback_test_config(
+            root.path().join("remediation-auth-blocked.db"),
+            root.path(),
+            &runner_program,
+            Arc::new(TimedOutPreReviewChecks),
+        );
+        let (task_id, _responsibility, mut slot) =
+            seed_remediation_after_initial_failover(&config, &worktree).await;
+        let pr = 1105;
+        {
+            let conn = quorum_core::db::open(&config.db_path).unwrap();
+            seed_ci_remediation_intent(&conn, task_id, pr, "860854764388");
+            // The owner `task-retry` of the earlier park left the durable
+            // remediation-retry request the second reconciler resumes from.
+            conn.execute(
+                "UPDATE tasks SET refs=json_set(refs, '$.pr', ?2,
+                     '$.daemon_rework_retry_requested', json('true'),
+                     '$.remediation_feedback', 'fix failed CI')
+                 WHERE id=?1",
+                rusqlite::params![task_id, pr],
+            )
+            .unwrap();
+        }
+        let observed_at = now_unix();
+        let conn = quorum_core::db::open(&config.db_path).unwrap();
+        let currency = load_worker_fallback_currency(&conn, &slot, observed_at).unwrap();
+        let (round_before, recovery_before): (i64, i64) = conn
+            .query_row(
+                "SELECT rework_round, recovery_attempts FROM tasks WHERE id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(conn);
+
+        // The worker's provider rejects its login and no alternate is eligible.
+        let failure = runner::RunnerFailure::classified(
+            runner::FailureDisposition::ProviderUnavailable,
+            "Claude structured provider error: authentication_failed",
+            std::io::ErrorKind::Other,
+        );
+        assert_eq!(
+            activate_worker_fallback(
+                &config,
+                &mut slot,
+                &failure,
+                &currency,
+                &mut ProfileCooldown::new()
+            )
+            .await
+            .unwrap(),
+            WorkerFallbackActivation::Settled
+        );
+        let _ = slot.kill_and_reap().await;
+
+        let snapshot = |db: &Path| {
+            let conn = quorum_core::db::open(db).unwrap();
+            conn.query_row(
+                "SELECT
+                     (SELECT count(*) FROM agents),
+                     (SELECT count(*) FROM claims WHERE target='task#' || ?1),
+                     (SELECT group_concat(holder) FROM claims
+                      WHERE target='task#' || ?1 AND active=1),
+                     (SELECT count(*) FROM task_notes WHERE task_id=?1 AND agent='daemon'
+                        AND body LIKE 'provider-blocked:%'),
+                     (SELECT refs FROM tasks WHERE id=?1),
+                     (SELECT status FROM tasks WHERE id=?1)",
+                [task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let parked = snapshot(&config.db_path);
+        assert_eq!(parked.5, "rework");
+        assert_eq!(parked.2.as_deref(), Some("Anvil-Remediator"));
+        assert_eq!(parked.3, 1, "the provider block is noted exactly once");
+        let refs: serde_json::Value = serde_json::from_str(&parked.4).unwrap();
+        let block = runner_state::provider_block(&refs).expect("task is provider-blocked");
+        assert!(
+            block.reason.contains("authentication_failed"),
+            "the block keeps the provider's own reason: {}",
+            block.reason
+        );
+
+        let wt_mgr = WorktreeManager::new();
+        let mut name_pool = Pool::new_generated();
+        let mut workers = Vec::new();
+        let mut roster = LifetimeRoster::new();
+        for _ in 0..5 {
+            reconcile_ci_remediations(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                &mut roster,
+                false,
+            )
+            .await
+            .unwrap();
+            reconcile_remediation_retries(
+                &config,
+                &wt_mgr,
+                &mut name_pool,
+                &mut workers,
+                &mut roster,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(workers.is_empty(), "no worker may be provisioned");
+        assert_eq!(
+            name_pool.in_use_count(),
+            0,
+            "no remediation worker name may be acquired"
+        );
+        assert_eq!(
+            snapshot(&config.db_path),
+            parked,
+            "repeated ticks make no claim attempt, agent row, note, or refs change"
+        );
+        let conn = quorum_core::db::open(&config.db_path).unwrap();
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.rework_round, round_before);
+        assert_eq!(task.recovery_attempts, recovery_before);
+        assert_eq!(refs[tasks::CI_REMEDIATION_ATTEMPTS_REF], 0);
+
+        // `quorum status` names the provider and its authentication failure.
+        let view = quorum_core::stats::stats(&conn, now_unix(), 300).unwrap();
+        let alert = view
+            .alerts
+            .iter()
+            .find(|alert| alert.refs.as_deref() == Some(&format!("task#{task_id}")))
+            .expect("status alerts on the provider-blocked task");
+        assert!(
+            alert.body.contains(&format!("provider {}", block.provider))
+                && alert.body.contains("authentication_failed")
+                && alert.body.contains("task-retry"),
+            "{}",
+            alert.body
+        );
+        assert_ne!(view.health, quorum_core::stats::HealthVerdict::OnTrack);
+        drop(conn);
+
+        // The owner retry releases the held lease and resumes the same PR.
+        let mut conn = quorum_core::db::open(&config.db_path).unwrap();
+        tasks::retry_provider_blocked(&mut conn, task_id, "owner", now_unix())
+            .unwrap()
+            .expect("task-retry resumes the provider block");
+        let task = tasks::get(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.status, "rework");
+        assert!(!tasks::remediation_dispatch_held(
+            task.refs.as_deref(),
+            now_unix()
+        ));
+        let intent = tasks::ci_remediation_intent(task.refs.as_deref())
+            .unwrap()
+            .expect("the CI remediation intent survives the provider block");
+        assert_eq!(intent.pr, pr);
+        let claimed = tasks::claim_remediation_rework_with_feedback(
+            &mut conn,
+            "Fresh-Remediator",
+            task_id,
+            3600,
+            now_unix(),
+            Some("fix failed CI"),
+        )
+        .unwrap()
+        .expect("after task-retry the remediation claim is admissible again");
+        assert_eq!(tasks::extract_pr_number(&claimed.refs), Some(pr));
     }
 
     #[cfg(unix)]
