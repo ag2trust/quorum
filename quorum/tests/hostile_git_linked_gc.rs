@@ -121,7 +121,13 @@ fn linked_startup_gc_retires_a_hostile_orphan_without_running_git_add() {
     let generated = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        format!("remote_url = \"{}\"\n{generated}", file_url(&remote)),
+        // HOME is an empty directory, so serve cannot fall back to a host
+        // global git identity; configure the daemon commit identity here.
+        format!(
+            "remote_url = \"{}\"\n{generated}\n\
+             [commit_identity]\nname = \"Quorum Test\"\nemail = \"quorum@example.test\"\n",
+            file_url(&remote)
+        ),
     )
     .unwrap();
 
