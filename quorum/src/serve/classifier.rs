@@ -156,6 +156,7 @@ async fn spawn_classifier_configured_with_timeout(
     // operator's `args` and `args_restricted`, without MCP or a slot session.
     let proc = RunnerProc::launch_restricted_until(
         &LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner,
             model,
             effort,

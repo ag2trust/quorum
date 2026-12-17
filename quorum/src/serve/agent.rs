@@ -255,7 +255,7 @@ impl AgentProc {
             worktree: request.worktree.to_path_buf(),
             bare: config.claude_bare,
             allowed_tools: config.claude_allowed_tools.to_string(),
-            env_vars: request.environment.to_vec(),
+            env_vars: request.run_environment()?,
         };
         let (proc, gate) = match request.mode {
             LaunchMode::Normal => Self::spawn_configured_gated(
@@ -308,7 +308,7 @@ impl AgentProc {
             worktree: request.worktree.to_path_buf(),
             bare: config.claude_bare,
             allowed_tools: config.claude_allowed_tools.to_string(),
-            env_vars: request.environment.to_vec(),
+            env_vars: request.run_environment()?,
         };
         let mut proc = match request.mode {
             LaunchMode::Normal => Self::spawn_configured(
@@ -612,7 +612,32 @@ impl AgentProc {
         agent_bin: Option<&str>,
         agent_mcp: Option<AgentMcpServer>,
     ) -> std::io::Result<Self> {
-        Self::spawn_configured(spec, agent_bin, RestrictedMode::Planner, agent_mcp)
+        Self::spawn_planner_in(
+            spec,
+            agent_bin,
+            agent_mcp,
+            &crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+        )
+    }
+
+    /// [`Self::spawn_planner`] for a run in `workspace`. Its environment
+    /// ([`crate::serve::runner::RunWorkspace::environment`]) is applied after
+    /// the tool-less planner's coordination strip, so a clone-mode planner
+    /// keeps `QUORUM_REPO` (not a credential) and its discovery boundary.
+    pub fn spawn_planner_in(
+        spec: &AgentSpec,
+        agent_bin: Option<&str>,
+        agent_mcp: Option<AgentMcpServer>,
+        workspace: &crate::serve::runner::RunWorkspace<'_>,
+    ) -> std::io::Result<Self> {
+        let workspace_env = workspace.environment(&spec.worktree)?;
+        Self::spawn_configured_in(
+            spec,
+            agent_bin,
+            RestrictedMode::Planner,
+            agent_mcp,
+            &workspace_env,
+        )
     }
 
     fn spawn_configured(
@@ -620,6 +645,18 @@ impl AgentProc {
         agent_bin: Option<&str>,
         restricted: RestrictedMode,
         agent_mcp: Option<AgentMcpServer>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_configured_in(spec, agent_bin, restricted, agent_mcp, &[])
+    }
+
+    /// `workspace_env` is applied after every strip and before the shared
+    /// run policy, so no strip removes it and it cannot replace the policy.
+    fn spawn_configured_in(
+        spec: &AgentSpec,
+        agent_bin: Option<&str>,
+        restricted: RestrictedMode,
+        agent_mcp: Option<AgentMcpServer>,
+        workspace_env: &[(String, String)],
     ) -> std::io::Result<Self> {
         // Rendered before anything is built so a broken envelope or a
         // refused instruction file spawns nothing.
@@ -721,6 +758,9 @@ impl AgentProc {
         // daemon-home authority is stripped by the shared run policy below.
         if restricted == RestrictedMode::Planner && agent_mcp.is_none() {
             strip_coordination_env(&mut cmd);
+        }
+        for (k, v) in workspace_env {
+            cmd.env(k, v);
         }
         let run_env = crate::serve::runner::ManagedRunEnv::create()?;
         run_env.apply(&mut cmd);
@@ -1683,6 +1723,7 @@ mod tests {
         mode: LaunchMode,
     ) -> LaunchRequest<'a> {
         LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner: AgentKind::Claude,
             model: "claude-opus-4-6",
             effort: "high",
