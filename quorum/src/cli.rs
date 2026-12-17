@@ -544,6 +544,11 @@ pub enum Command {
         /// mode is complete.
         #[arg(long, hide = true)]
         incomplete_clone_mode: bool,
+        /// Test-only seam that bypasses clone-mode startup's enclosing-repository
+        /// refusal, for tests that must run from inside a scratch repository.
+        /// Removed once clone mode is complete.
+        #[arg(long, hide = true)]
+        skip_enclosing_repo_check: bool,
         /// Seconds to wait for required status checks before merging (default: 900).
         #[arg(long)]
         merge_checks_timeout_secs: Option<u64>,

@@ -1855,6 +1855,14 @@ provisioning and merge.
   clear only stale runtime ownership, and retry remediation on the existing PR branch.
   Provisioning exhaustion parks loudly in `failed` with a `rework` resume marker; it never
   degrades to a generic `open` task or a fresh implementation prompt.
+  The remediation reconcilers (failed-CI and remediation retry) never claim a task that
+  carries an un-retried worker provider block, and the guarded remediation claim refuses
+  it even after the retained lease expires; only `task-retry` resumes it. A lost
+  remediation claim for a task the daemon runs no worker for durably backs off
+  (`remediation_claim_retry_after`, 15 s doubling to 300 s, cleared by a won claim or
+  `task-retry`). When a live lease the daemon no longer runs caused the loss, it also
+  spends one CI provision strike, so the existing strike limit parks the task instead of
+  waiting on the orphaned lease. Neither path spends a rework round or recovery attempt.
 - **Pre-review conflict.** GitHub runs no `pull_request` workflows on a conflicting PR,
   so its rollup stays empty and every required job reads `absent`. Before the gate starts
   or evaluates a wait, the shared per-PR mergeability read (same `pre_review_external_poll_due`
@@ -3599,7 +3607,9 @@ those phases. The planning source stays non-dispatchable throughout: it is in `p
 neither the open-task selector nor the classifier queue selects, and the claim SQL's
 source-scoped freeze clause excludes it as defense in depth. Planning never waits on in-flight work, on
 blocked, parked, or provider-blocked tasks, or on live-agent journal rows. There is no automatic
-provider retry for a provider-blocked task; progress requires an operator `task-retry`. Status
+provider retry for a provider-blocked task; progress requires an operator `task-retry`. While
+the block holds, `status` raises an alert naming the provider and its recorded reason
+(for an exhausted fallback, the failed provider's own error followed by the routing outcome). Status
 reports no repository-wide drain: it has no drain-stall projection, health does not count a
 freeze phase as stalled, and a classification-pending reviewer wait carries no freeze context. The
 coordinator settles a previous graph's cached view, marker, and proposal whenever the selected
