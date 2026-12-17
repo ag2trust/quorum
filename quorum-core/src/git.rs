@@ -1752,6 +1752,72 @@ fn unquote_c_style(line: &[u8]) -> Option<(usize, Vec<u8>)> {
     }
 }
 
+/// Bound of a push-rejection diagnostic. The text is persisted as a task park
+/// reason and event body, so the complete error stays within the serving
+/// layer's provisioning-cause bound.
+pub const PUSH_REJECTION_MAX_BYTES: usize = 2048;
+
+/// Render captured git output only when it is safe to carry into a durable
+/// diagnostic. Git output is untrusted process output: replacement-decoding
+/// malformed bytes would make an operator believe the captured text was exact,
+/// and SQLite text must never receive an embedded NUL.
+pub fn git_diagnostic(output: &[u8]) -> String {
+    match std::str::from_utf8(output) {
+        Ok(value) if !value.contains('\0') => value.trim().to_string(),
+        Ok(_) => "git output rejected: contains embedded NUL".into(),
+        Err(_) => "git output rejected: invalid UTF-8".into(),
+    }
+}
+
+fn truncate_utf8_prefix(value: &str, limit: usize) -> &str {
+    let mut end = limit.min(value.len());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn truncate_utf8_suffix(value: &str, limit: usize) -> &str {
+    let mut start = value.len().saturating_sub(limit);
+    while !value.is_char_boundary(start) {
+        start += 1;
+    }
+    &value[start..]
+}
+
+/// Bound a durable diagnostic without discarding either the remote's headline
+/// or Git's final rejection summary.
+fn middle_truncate_git_output(value: &str, limit: usize) -> String {
+    const MARKER: &str = "\n…<middle truncated>…\n";
+    if value.len() <= limit {
+        return value.to_string();
+    }
+    if limit <= MARKER.len() {
+        return truncate_utf8_prefix(value, limit).to_string();
+    }
+    let head_limit = (limit - MARKER.len()) / 2;
+    let tail_limit = limit - MARKER.len() - head_limit;
+    format!(
+        "{}{}{}",
+        truncate_utf8_prefix(value, head_limit),
+        MARKER,
+        truncate_utf8_suffix(value, tail_limit)
+    )
+}
+
+/// Durable diagnostic for a rejected daemon push: git's and the remote's own
+/// rejection text (stderr), bounded to [`PUSH_REJECTION_MAX_BYTES`]. Daemon
+/// pushes run no local hook, so there is no hook section.
+pub fn push_rejection(remote_ref: &str, new_branch: bool, stderr: &[u8]) -> String {
+    let target = if new_branch {
+        format!("daemon push to new branch {remote_ref} rejected:")
+    } else {
+        format!("daemon push to {remote_ref} rejected:")
+    };
+    let diagnostic = format!("{target}\nstderr:\n{}", git_diagnostic(stderr));
+    middle_truncate_git_output(&diagnostic, PUSH_REJECTION_MAX_BYTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

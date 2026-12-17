@@ -11,7 +11,9 @@
 //! ([`import_checks`]), and the verified import that sequences them through
 //! ordered promotion and the task head ref update ([`import`]), and clone-mode
 //! workspace seeding in staging with a no-replace handover ([`workspace`]),
-//! and the review materials for read-only roles ([`review_materials`]).
+//! the review materials for read-only roles ([`review_materials`]), and
+//! hardened publication: pins, leased pushes to `remote_url`, cleanup
+//! tombstones, and task-ref deletion ([`publish`]).
 //!
 //! Every local git process on the private repository runs through the
 //! hardened [`LocalGit`] profile (cleared environment, `--git-dir` only, no
@@ -22,6 +24,7 @@
 pub mod fetch;
 pub mod import;
 pub mod import_checks;
+pub mod publish;
 pub mod quarantine;
 pub mod review_materials;
 pub mod url;
@@ -41,6 +44,7 @@ use crate::git::{validate_sha, GitCommand, HardenedGit, LocalGit, ObjectFormat};
 pub use fetch::FetchSource;
 pub use import::{task_head_ref, Expectation, ImportLimits, ImportOutcome};
 pub use import_checks::{CheckInputs, Checked, Received};
+pub use publish::{publication_ref, PublicationReconcile};
 pub use quarantine::{IndexOutcome, IndexedPack, Quarantine};
 pub use review_materials::{ReviewLimits, ReviewMaterials};
 pub use url::{derive_remote_url, validate_remote_url, RemoteScheme, RemoteUrl};
