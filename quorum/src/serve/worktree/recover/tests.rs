@@ -1,4 +1,5 @@
 use super::*;
+use crate::serve::worktree::RETIRED_DIR;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
 
@@ -141,12 +142,107 @@ fn commit_in(wt: &Path, file: &str, body: &str) -> String {
     git(wt, &["rev-parse", "HEAD"])
 }
 
+/// The single retired copy of `wt` under `<base>/.retired/`.
+fn retired_copy(f: &Fixture, wt: &Path) -> PathBuf {
+    let name = wt.file_name().unwrap().to_string_lossy().into_owned();
+    let entries: Vec<PathBuf> = std::fs::read_dir(f.base.join(RETIRED_DIR))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{name}-"))
+        })
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    entries.into_iter().next().unwrap()
+}
+
+fn registered(f: &Fixture, wt: &Path) -> bool {
+    git(&f.repo, &["worktree", "list", "--porcelain"])
+        .lines()
+        .any(|line| line == format!("worktree {}", wt.display()))
+}
+
+/// A recorded snapshot as daemons before retirement wrote them (uncommitted
+/// state committed on top of HEAD), built here with plain git so legacy
+/// resume paths stay covered. The worktree is then released (retired, branch
+/// deleted unless `keep_branch`).
+async fn legacy_snapshot(
+    mgr: &WorktreeManager,
+    f: &Fixture,
+    task: i64,
+    keep_branch: bool,
+) -> RecoverRef {
+    let (wt, branch) = provision_worker(mgr, f, task).await;
+    commit_in(&wt, "committed.rs", "c\n");
+    std::fs::write(wt.join("tracked.txt"), "half done\n").unwrap();
+    std::fs::write(wt.join("new_file.rs"), "new\n").unwrap();
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    let scratch = tempfile::tempdir().unwrap();
+    let index = scratch.path().join("index");
+    let in_index = |args: &[&str]| {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    in_index(&["read-tree", "HEAD"]);
+    in_index(&["add", "-A", "--", "."]);
+    let tree = in_index(&["write-tree"]);
+    let out = StdCommand::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .env("GIT_AUTHOR_NAME", SNAPSHOT_IDENTITY_NAME)
+        .env("GIT_AUTHOR_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
+        .env("GIT_COMMITTER_NAME", SNAPSHOT_IDENTITY_NAME)
+        .env("GIT_COMMITTER_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
+        .args([
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-m",
+            &format!("{SNAPSHOT_SUBJECT_PREFIX}: task #{task}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let snap = RecoverRef {
+        refname: format!("refs/quorum-recover/t{task}/0000000000001/anvil/idle_reaped"),
+        sha: sha.clone(),
+        snapshot_parent: Some(head),
+        tracked_only: false,
+        untracked_skip: None,
+    };
+    git(&f.repo, &["update-ref", &snap.refname, &sha]);
+    let created = mgr
+        .release_preserving(
+            &f.repo,
+            &wt,
+            &branch,
+            !keep_branch,
+            &ident(task).with_trusted(vec![snap.clone()]),
+            noop,
+        )
+        .await
+        .unwrap();
+    assert!(created.is_empty(), "the trusted snapshot covers HEAD");
+    snap
+}
+
 #[tokio::test]
-async fn release_snapshots_uncommitted_tracked_and_untracked_before_force_remove() {
+async fn release_retires_dirty_worktree_without_snapshotting_it() {
     let f = fixture();
     let mgr = WorktreeManager::new();
     let (wt, branch) = provision_worker(&mgr, &f, 412).await;
-    let head = git(&wt, &["rev-parse", "HEAD"]);
     std::fs::write(wt.join("tracked.txt"), "finished work\n").unwrap();
     std::fs::write(wt.join("new_module.rs"), "pub fn done() {}\n").unwrap();
     std::fs::write(wt.join("ignored.log"), "noise\n").unwrap();
@@ -156,34 +252,55 @@ async fn release_snapshots_uncommitted_tracked_and_untracked_before_force_remove
         .await
         .unwrap();
 
-    assert_eq!(created.len(), 1, "{created:?}");
-    assert!(!wt.exists(), "worktree must be removed after snapshot");
+    assert!(created.is_empty(), "uncommitted state is never snapshotted");
+    assert!(recover_refs(&f.repo, 412).is_empty());
+    assert!(!wt.exists(), "the worktree path is free again");
+    assert!(!registered(&f, &wt), "the registration is pruned");
     assert!(!git_ok(
         &f.repo,
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
     ));
-    let snap = &created[0];
-    assert!(snap.refname.starts_with("refs/quorum-recover/t412/"));
-    assert_eq!(snap.provenance(), ("anvil".into(), "idle_reaped".into()));
-    assert_eq!(snap.snapshot_parent.as_deref(), Some(head.as_str()));
-    assert!(!snap.tracked_only);
-    assert_eq!(recover_refs(&f.repo, 412), vec![snap.refname.clone()]);
-    assert_eq!(
-        git(&f.repo, &["rev-parse", &format!("{}^", snap.sha)]),
-        head
+    let retired = retired_copy(&f, &wt);
+    for (file, body) in [
+        ("tracked.txt", "finished work\n"),
+        ("new_module.rs", "pub fn done() {}\n"),
+        ("ignored.log", "noise\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(retired.join(file)).unwrap(),
+            body,
+            "{file} survives in the retired directory"
+        );
+    }
+}
+
+/// Teardown runs no `git add` at all: a git that refuses `add` still
+/// releases a worktree full of uncommitted and untracked work.
+#[cfg(unix)]
+#[tokio::test]
+async fn release_never_runs_git_add() {
+    let f = fixture();
+    let (wt, branch) = provision_worker(&WorktreeManager::new(), &f, 11).await;
+    std::fs::write(wt.join("tracked.txt"), "tracked edit\n").unwrap();
+    std::fs::write(wt.join("untracked.rs"), "only copy\n").unwrap();
+    let shim_dir = tempfile::tempdir().unwrap();
+    let no_add = WorktreeManager::with_config(
+        failing_git_shim(shim_dir.path(), "add"),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(30),
     );
+
+    no_add
+        .release_preserving(&f.repo, &wt, &branch, true, &ident(11), noop)
+        .await
+        .unwrap();
+
+    assert!(!wt.exists());
+    let retired = retired_copy(&f, &wt);
     assert_eq!(
-        git(&f.repo, &["show", &format!("{}:tracked.txt", snap.sha)]),
-        "finished work"
+        std::fs::read_to_string(retired.join("untracked.rs")).unwrap(),
+        "only copy\n"
     );
-    assert_eq!(
-        git(&f.repo, &["show", &format!("{}:new_module.rs", snap.sha)]),
-        "pub fn done() {}"
-    );
-    assert!(!git_ok(
-        &f.repo,
-        &["cat-file", "-e", &format!("{}:ignored.log", snap.sha)]
-    ));
 }
 
 #[tokio::test]
@@ -205,6 +322,7 @@ async fn release_snapshots_committed_unpushed_work_before_branch_delete() {
         &f.repo,
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
     ));
+    assert!(retired_copy(&f, &wt).join("feature.rs").exists());
 }
 
 #[tokio::test]
@@ -274,16 +392,16 @@ async fn release_keeping_branch_does_not_pin_commits_the_branch_still_holds() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn release_destroys_nothing_when_snapshot_fails_then_retry_preserves() {
+async fn release_retires_nothing_when_pinning_fails_then_retry_preserves() {
     let f = fixture();
+    let (wt, branch) = provision_worker(&WorktreeManager::new(), &f, 10).await;
+    let tip = commit_in(&wt, "feature.rs", "precious\n");
     let shim_dir = tempfile::tempdir().unwrap();
     let failing = WorktreeManager::with_config(
-        failing_git_shim(shim_dir.path(), "commit-tree"),
+        failing_git_shim(shim_dir.path(), "update-ref"),
         std::time::Duration::from_secs(30),
         std::time::Duration::from_secs(30),
     );
-    let (wt, branch) = provision_worker(&failing, &f, 10).await;
-    std::fs::write(wt.join("tracked.txt"), "precious\n").unwrap();
 
     let error = failing
         .release_preserving(&f.repo, &wt, &branch, true, &ident(10), noop)
@@ -291,15 +409,13 @@ async fn release_destroys_nothing_when_snapshot_fails_then_retry_preserves() {
         .unwrap_err();
 
     assert!(matches!(error, ReleaseError::Preserve(_)), "{error:?}");
-    assert!(wt.exists(), "worktree must survive a failed snapshot");
+    assert!(wt.exists(), "worktree must survive a failed pin");
+    assert!(registered(&f, &wt));
+    assert!(!f.base.join(RETIRED_DIR).exists(), "nothing retired");
     assert_eq!(
-        std::fs::read_to_string(wt.join("tracked.txt")).unwrap(),
-        "precious\n"
+        git(&f.repo, &["rev-parse", &format!("refs/heads/{branch}")]),
+        tip
     );
-    assert!(git_ok(
-        &f.repo,
-        &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
-    ));
     assert!(recover_refs(&f.repo, 10).is_empty(), "no partial ref");
 
     let created = WorktreeManager::new()
@@ -307,54 +423,16 @@ async fn release_destroys_nothing_when_snapshot_fails_then_retry_preserves() {
         .await
         .unwrap();
     assert_eq!(created.len(), 1);
-    assert!(!wt.exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn untracked_capture_failure_falls_back_to_tracked_only_snapshot() {
-    let f = fixture();
-    let shim_dir = tempfile::tempdir().unwrap();
-    let failing = WorktreeManager::with_config(
-        failing_git_shim(shim_dir.path(), "-A"),
-        std::time::Duration::from_secs(30),
-        std::time::Duration::from_secs(30),
-    );
-    let (wt, branch) = provision_worker(&failing, &f, 11).await;
-    std::fs::write(wt.join("tracked.txt"), "tracked edit\n").unwrap();
-    std::fs::write(wt.join("untracked.rs"), "lost\n").unwrap();
-
-    let created = failing
-        .release_preserving(&f.repo, &wt, &branch, true, &ident(11), noop)
-        .await
-        .unwrap();
-
-    assert_eq!(created.len(), 1);
-    let snap = &created[0];
-    assert!(snap.tracked_only);
-    assert!(snap.untracked_skip.as_deref().unwrap().contains("injected"));
-    assert!(
-        snap.refname.ends_with("/idle_reaped-tracked-only"),
-        "{}",
-        snap.refname
-    );
-    assert_eq!(
-        git(&f.repo, &["show", &format!("{}:tracked.txt", snap.sha)]),
-        "tracked edit"
-    );
-    assert!(!git_ok(
-        &f.repo,
-        &["cat-file", "-e", &format!("{}:untracked.rs", snap.sha)]
-    ));
+    assert_eq!(created[0].sha, tip);
     assert!(!wt.exists());
 }
 
 #[tokio::test]
-async fn concurrent_and_repeated_releases_create_one_snapshot() {
+async fn concurrent_and_repeated_releases_pin_and_retire_once() {
     let f = fixture();
     let mgr = WorktreeManager::new();
     let (wt, branch) = provision_worker(&mgr, &f, 12).await;
-    std::fs::write(wt.join("tracked.txt"), "work\n").unwrap();
+    commit_in(&wt, "feature.rs", "work\n");
 
     let id = ident(12);
     let (a, b) = tokio::join!(
@@ -368,69 +446,99 @@ async fn concurrent_and_repeated_releases_create_one_snapshot() {
         .unwrap();
 
     assert_eq!(recover_refs(&f.repo, 12).len(), 1);
+    retired_copy(&f, &wt);
 }
 
 #[tokio::test]
-async fn identical_dirty_state_dedupes_only_against_trusted_snapshots() {
+async fn pinned_commits_dedupe_against_trusted_refs() {
     let f = fixture();
     let mgr = WorktreeManager::new();
-    let (wt, _branch) = provision_worker(&mgr, &f, 13).await;
-    std::fs::write(wt.join("tracked.txt"), "same\n").unwrap();
+    let (wt, branch) = provision_worker(&mgr, &f, 13).await;
+    commit_in(&wt, "feature.rs", "same\n");
     let guard = mgr.lock.lock().await;
     let first = mgr
-        .preserve_unlocked(&f.repo, Some(&wt), None, &ident(13))
+        .preserve_unlocked(&f.repo, Some(&wt), Some(&branch), &ident(13))
         .await
         .unwrap();
     let trusted = mgr
         .preserve_unlocked(
             &f.repo,
             Some(&wt),
-            None,
+            Some(&branch),
             &ident(13).with_trusted(first.clone()),
         )
-        .await
-        .unwrap();
-    // A forged identical ref (same tree/parent) is not trusted: no dedupe.
-    let forged = vec![RecoverRef {
-        refname: "refs/quorum-recover/t13/0000000000000/evil/forged".into(),
-        ..first[0].clone()
-    }];
-    let untrusted = mgr
-        .preserve_unlocked(&f.repo, Some(&wt), None, &ident(13).with_trusted(forged))
         .await
         .unwrap();
     drop(guard);
     assert_eq!(first.len(), 1);
     assert!(trusted.is_empty());
-    assert_eq!(untrusted.len(), 1);
 }
 
 #[tokio::test]
-async fn gc_snapshots_dirty_orphan_before_removal_with_daemon_attribution() {
+async fn gc_retires_dirty_orphan_and_prunes_its_registration() {
     let f = fixture();
     let mgr = WorktreeManager::new();
     let (wt, branch) = provision_worker(&mgr, &f, 30).await;
+    std::fs::write(wt.join("tracked.txt"), "dirty\n").unwrap();
     std::fs::write(wt.join("untracked.rs"), "keep me\n").unwrap();
-    let allocations = vec![(30, branch, wt.to_string_lossy().into_owned())];
+    let allocations = vec![(30, branch.clone(), wt.to_string_lossy().into_owned())];
 
     let gc = mgr
         .gc_orphaned_detailed(&f.repo, &f.base, &[], &allocations, noop2)
         .await;
 
-    assert_eq!(gc.removed.len(), 1);
+    assert_eq!(gc.removed, vec![wt.to_string_lossy().into_owned()]);
     assert!(gc.preserve_failures.is_empty());
+    assert!(
+        gc.preserved.is_empty(),
+        "the kept branch holds every commit"
+    );
+    assert!(recover_refs(&f.repo, 30).is_empty());
     assert!(!wt.exists());
-    let refs = recover_refs(&f.repo, 30);
+    assert!(!registered(&f, &wt), "git worktree prune dropped it");
+    assert!(git_ok(
+        &f.repo,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
+    ));
+    let retired = retired_copy(&f, &wt);
     assert_eq!(
-        refs.len(),
-        1,
-        "allocation-matched path and branch attribute to the task"
+        std::fs::read_to_string(retired.join("untracked.rs")).unwrap(),
+        "keep me\n"
     );
-    assert_eq!(gc.preserved[0].refname, refs[0]);
     assert_eq!(
-        git(&f.repo, &["show", &format!("{}:untracked.rs", refs[0])]),
-        "keep me"
+        std::fs::read_to_string(retired.join("tracked.txt")).unwrap(),
+        "dirty\n"
     );
+
+    // The retired directory is never itself a GC candidate.
+    let again = mgr
+        .gc_orphaned_detailed(&f.repo, &f.base, &[], &allocations, noop2)
+        .await;
+    assert!(again.removed.is_empty());
+    assert_eq!(retired_copy(&f, &wt), retired);
+}
+
+/// Startup GC runs no `git add`: a git that refuses `add` still retires a
+/// dirty orphan.
+#[cfg(unix)]
+#[tokio::test]
+async fn gc_never_runs_git_add() {
+    let f = fixture();
+    let (wt, _branch) = provision_worker(&WorktreeManager::new(), &f, 35).await;
+    std::fs::write(wt.join("untracked.rs"), "keep me\n").unwrap();
+    let shim_dir = tempfile::tempdir().unwrap();
+    let no_add = WorktreeManager::with_config(
+        failing_git_shim(shim_dir.path(), "add"),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(30),
+    );
+
+    let gc = no_add
+        .gc_orphaned_detailed(&f.repo, &f.base, &[], &[], noop2)
+        .await;
+
+    assert_eq!(gc.removed.len(), 1, "{gc:?}");
+    assert!(retired_copy(&f, &wt).join("untracked.rs").exists());
 }
 
 #[tokio::test]
@@ -439,9 +547,12 @@ async fn gc_never_attributes_from_a_worker_chosen_branch() {
     let mgr = WorktreeManager::new();
     let (wt, branch) = provision_worker(&mgr, &f, 31).await;
     let allocations = vec![(31, branch, wt.to_string_lossy().into_owned())];
-    // The worker switches its checkout to a branch naming another task.
+    // The worker commits on a detached HEAD after visiting a branch naming
+    // another task; only HEAD holds the commit.
     git(&wt, &["checkout", "-q", "-b", "daemon/anvil-t99"]);
-    std::fs::write(wt.join("tracked.txt"), "injected\n").unwrap();
+    commit_in(&wt, "injected.rs", "injected\n");
+    git(&wt, &["checkout", "-q", "--detach"]);
+    git(&wt, &["branch", "-q", "-D", "daemon/anvil-t99"]);
 
     let gc = mgr
         .gc_orphaned_detailed(&f.repo, &f.base, &[], &allocations, noop2)
@@ -487,7 +598,9 @@ async fn gc_never_attributes_a_forged_daemon_shaped_worktree() {
             "origin/main",
         ],
     );
-    std::fs::write(forged.join("backdoor.rs"), "evil\n").unwrap();
+    commit_in(&forged, "backdoor.rs", "evil\n");
+    git(&forged, &["checkout", "-q", "--detach"]);
+    git(&f.repo, &["branch", "-q", "-D", "daemon/anvil-t99"]);
 
     let gc = mgr
         .gc_orphaned_detailed(
@@ -548,16 +661,18 @@ fn daemon_attribution_requires_a_matching_allocation_record() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn gc_keeps_orphan_when_snapshot_fails() {
+async fn gc_keeps_orphan_when_pinning_fails() {
     let f = fixture();
+    let (wt, _branch) = provision_worker(&WorktreeManager::new(), &f, 32).await;
+    commit_in(&wt, "precious.rs", "precious\n");
+    git(&wt, &["checkout", "-q", "--detach"]);
+    git(&f.repo, &["branch", "-q", "-D", "daemon/anvil-t32"]);
     let shim_dir = tempfile::tempdir().unwrap();
     let failing = WorktreeManager::with_config(
-        failing_git_shim(shim_dir.path(), "write-tree"),
+        failing_git_shim(shim_dir.path(), "update-ref"),
         std::time::Duration::from_secs(30),
         std::time::Duration::from_secs(30),
     );
-    let (wt, _branch) = provision_worker(&failing, &f, 32).await;
-    std::fs::write(wt.join("tracked.txt"), "precious\n").unwrap();
 
     let gc = failing
         .gc_orphaned_detailed(&f.repo, &f.base, &[], &[], noop2)
@@ -565,11 +680,13 @@ async fn gc_keeps_orphan_when_snapshot_fails() {
 
     assert!(gc.removed.is_empty());
     assert_eq!(gc.preserve_failures.len(), 1);
-    assert!(wt.exists());
+    assert!(wt.join("precious.rs").exists());
+    assert!(registered(&f, &wt));
+    assert!(!f.base.join(RETIRED_DIR).exists(), "nothing retired");
 }
 
 #[tokio::test]
-async fn remove_exact_snapshots_dirty_worktree() {
+async fn remove_exact_retires_dirty_worktree() {
     let f = fixture();
     let mgr = WorktreeManager::new();
     let (wt, branch) = provision_worker(&mgr, &f, 33).await;
@@ -581,24 +698,66 @@ async fn remove_exact_snapshots_dirty_worktree() {
         .unwrap();
 
     assert!(!wt.exists());
-    assert_eq!(created.len(), 1);
-    assert_eq!(recover_refs(&f.repo, 33).len(), 1);
-}
-
-async fn dirty_snapshot(
-    mgr: &WorktreeManager,
-    f: &Fixture,
-    task: i64,
-    keep_branch: bool,
-) -> RecoverRef {
-    let (wt, branch) = provision_worker(mgr, f, task).await;
-    commit_in(&wt, "committed.rs", "c\n");
-    std::fs::write(wt.join("tracked.txt"), "half done\n").unwrap();
-    std::fs::write(wt.join("new_file.rs"), "new\n").unwrap();
-    mgr.release_preserving(&f.repo, &wt, &branch, !keep_branch, &ident(task), noop)
+    assert!(!registered(&f, &wt));
+    assert!(created.is_empty());
+    assert!(recover_refs(&f.repo, 33).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(retired_copy(&f, &wt).join("tracked.txt")).unwrap(),
+        "cleanup intent\n"
+    );
+    // Replay with the path already gone is idempotent.
+    assert!(mgr
+        .remove_exact(&f.repo, &wt, &branch, &ident(33), noop)
         .await
         .unwrap()
-        .remove(0)
+        .is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retire_refuses_a_symlinked_retired_root() {
+    let f = fixture();
+    let mgr = WorktreeManager::new();
+    let (wt, branch) = provision_worker(&mgr, &f, 36).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), f.base.join(RETIRED_DIR)).unwrap();
+
+    let error = mgr
+        .release_preserving(&f.repo, &wt, &branch, true, &ident(36), noop)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ReleaseError::Remove(_)), "{error:?}");
+    assert!(wt.exists(), "nothing moved");
+    assert!(registered(&f, &wt));
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn retire_fails_loudly_when_a_locked_registration_survives_prune() {
+    let f = fixture();
+    let mgr = WorktreeManager::new();
+    let (wt, branch) = provision_worker(&mgr, &f, 37).await;
+    git(&f.repo, &["worktree", "lock", &wt.to_string_lossy()]);
+
+    let error = mgr
+        .release_preserving(&f.repo, &wt, &branch, true, &ident(37), noop)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, ReleaseError::Remove(e) if e.contains("survived git worktree prune")),
+        "{error:?}"
+    );
+    assert!(!wt.exists());
+    retired_copy(&f, &wt);
+    assert!(
+        git_ok(
+            &f.repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
+        ),
+        "the branch is kept while its registration survives"
+    );
 }
 
 #[tokio::test]
@@ -606,7 +765,7 @@ async fn resume_branch_restores_snapshot_as_uncommitted_changes() {
     let f = fixture();
     let mgr = WorktreeManager::new();
     let base = git(&f.repo, &["rev-parse", "origin/main"]);
-    let snap = dirty_snapshot(&mgr, &f, 40, false).await;
+    let snap = legacy_snapshot(&mgr, &f, 40, false).await;
     let parent = snap.snapshot_parent.clone().unwrap();
 
     let outcome = mgr
@@ -690,7 +849,7 @@ async fn resume_refuses_a_recorded_ref_a_worker_moved() {
     let f = fixture();
     let mgr = WorktreeManager::new();
     let base = git(&f.repo, &["rev-parse", "origin/main"]);
-    let snap = dirty_snapshot(&mgr, &f, 42, false).await;
+    let snap = legacy_snapshot(&mgr, &f, 42, false).await;
     // A worker repoints the recorded ref at its own injected commit.
     let (wt, _) = provision_worker(&mgr, &f, 142).await;
     let injected = commit_in(&wt, "evil.rs", "evil\n");
@@ -739,7 +898,7 @@ async fn resume_refuses_a_snapshot_that_is_not_the_recorded_daemon_commit() {
 async fn resume_branch_leaves_stale_recover_ref_alone() {
     let f = fixture();
     let mgr = WorktreeManager::new();
-    let snap = dirty_snapshot(&mgr, &f, 44, false).await;
+    let snap = legacy_snapshot(&mgr, &f, 44, false).await;
     git(&f.repo, &["checkout", "-q", "--orphan", "other"]);
     git(
         &f.repo,
@@ -770,7 +929,7 @@ async fn resume_branch_leaves_stale_recover_ref_alone() {
 async fn resume_worktree_fast_forwards_then_restores_uncommitted() {
     let f = fixture();
     let mgr = WorktreeManager::new();
-    let snap = dirty_snapshot(&mgr, &f, 45, false).await;
+    let snap = legacy_snapshot(&mgr, &f, 45, false).await;
     let parent = snap.snapshot_parent.clone().unwrap();
     let wt2 = f.base.join("forge-t45");
     mgr.provision(&f.repo, "remediation/forge-t45", &wt2, "origin/main")
@@ -815,83 +974,12 @@ fn recover_ref_task_id_parsing() {
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn untracked_only_work_is_never_destroyed_when_capture_fails() {
-    let f = fixture();
-    let shim_dir = tempfile::tempdir().unwrap();
-    let failing = WorktreeManager::with_config(
-        failing_git_shim(shim_dir.path(), "-A"),
-        std::time::Duration::from_secs(30),
-        std::time::Duration::from_secs(30),
-    );
-    let (wt, branch) = provision_worker(&failing, &f, 50).await;
-    // Only new files; no tracked change and nothing committed.
-    std::fs::write(wt.join("brand_new.rs"), "only copy\n").unwrap();
-
-    let error = failing
-        .release_preserving(&f.repo, &wt, &branch, true, &ident(50), noop)
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, ReleaseError::Preserve(_)), "{error:?}");
-    assert!(error
-        .to_string()
-        .contains("untracked files could not be captured"));
-    assert!(
-        wt.join("brand_new.rs").exists(),
-        "the only copy must survive"
-    );
-    assert!(git_ok(
-        &f.repo,
-        &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
-    ));
-    assert!(recover_refs(&f.repo, 50).is_empty());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn untracked_capture_failure_with_already_preserved_tracked_state_keeps_worktree() {
-    let f = fixture();
-    let mgr = WorktreeManager::new();
-    let (wt, branch) = provision_worker(&mgr, &f, 51).await;
-    std::fs::write(wt.join("tracked.txt"), "tracked edit\n").unwrap();
-    let guard = mgr.lock.lock().await;
-    let trusted = mgr
-        .preserve_unlocked(&f.repo, Some(&wt), None, &ident(51))
-        .await
-        .unwrap();
-    drop(guard);
-    std::fs::write(wt.join("later_untracked.rs"), "new\n").unwrap();
-    let shim_dir = tempfile::tempdir().unwrap();
-    let failing = WorktreeManager::with_config(
-        failing_git_shim(shim_dir.path(), "-A"),
-        std::time::Duration::from_secs(30),
-        std::time::Duration::from_secs(30),
-    );
-
-    let error = failing
-        .release_preserving(
-            &f.repo,
-            &wt,
-            &branch,
-            true,
-            &ident(51).with_trusted(trusted),
-            noop,
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, ReleaseError::Preserve(_)), "{error:?}");
-    assert!(wt.join("later_untracked.rs").exists());
-}
-
 #[tokio::test]
 async fn recording_failure_destroys_nothing() {
     let f = fixture();
     let mgr = WorktreeManager::new();
     let (wt, branch) = provision_worker(&mgr, &f, 52).await;
-    std::fs::write(wt.join("tracked.txt"), "work\n").unwrap();
+    commit_in(&wt, "feature.rs", "work\n");
 
     let error = mgr
         .release_preserving(&f.repo, &wt, &branch, true, &ident(52), |_| async {
@@ -901,7 +989,8 @@ async fn recording_failure_destroys_nothing() {
         .unwrap_err();
 
     assert!(matches!(error, ReleaseError::Preserve(_)), "{error:?}");
-    assert!(wt.exists(), "write ref -> record row -> destroy");
+    assert!(wt.exists(), "write ref -> record row -> retire");
+    assert!(registered(&f, &wt));
     assert!(git_ok(
         &f.repo,
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
@@ -915,7 +1004,7 @@ async fn recording_failure_destroys_nothing() {
 async fn conflicting_restore_reverts_to_a_verified_clean_worktree() {
     let f = fixture();
     let mgr = WorktreeManager::new();
-    let snap = dirty_snapshot(&mgr, &f, 53, false).await;
+    let snap = legacy_snapshot(&mgr, &f, 53, false).await;
     let parent = snap.snapshot_parent.clone().unwrap();
     let wt = f.base.join("forge-t53");
     mgr.provision(&f.repo, "remediation/forge-t53", &wt, &parent)
@@ -944,7 +1033,7 @@ async fn conflicting_restore_reverts_to_a_verified_clean_worktree() {
 async fn conflicting_restore_that_cannot_be_reverted_fails_hard() {
     let f = fixture();
     let mgr = WorktreeManager::new();
-    let snap = dirty_snapshot(&mgr, &f, 54, false).await;
+    let snap = legacy_snapshot(&mgr, &f, 54, false).await;
     let parent = snap.snapshot_parent.clone().unwrap();
     let wt = f.base.join("forge-t54");
     mgr.provision(&f.repo, "remediation/forge-t54", &wt, &parent)

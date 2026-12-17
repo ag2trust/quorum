@@ -15,6 +15,9 @@ const GIT_PIPE_LIMIT: usize = 1024 * 1024;
 // Push rejection text is persisted as a task park reason and event body. Keep
 // the complete error within the serving layer's provisioning-cause bound.
 const PUSH_REJECTION_MAX_BYTES: usize = 2048;
+/// Directory, beside the worktrees it holds, that teardown and startup GC
+/// move retired worktree directories into. Never a GC candidate itself.
+pub(crate) const RETIRED_DIR: &str = ".retired";
 
 /// `git rev-parse --show-object-format`, in `dir` or else the current
 /// directory. This probe reads no attributes and is the one non-checkout
@@ -128,6 +131,59 @@ fn is_direct_child_of(worktree_base: &Path, path: &Path) -> bool {
         (Ok(base), Ok(parent)) => base == parent && path.file_name().is_some(),
         _ => false,
     }
+}
+
+/// Move `dir` (named `name`, under `parent`) to a fresh name in
+/// `parent/.retired/`. The retired root must be a real directory, never a
+/// symlink, and the target must not exist. Nothing is followed or deleted.
+fn retire_dir(parent: &Path, name: &std::ffi::OsStr, dir: &Path) -> Result<PathBuf, String> {
+    let root = parent.join(RETIRED_DIR);
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("cannot create {}: {error}", root.display())),
+    }
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "refusing to retire into {}: not a real directory",
+                root.display()
+            ))
+        }
+        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stem = format!("{}-{millis}", name.to_string_lossy());
+    for attempt in 0..100u32 {
+        let target = if attempt == 0 {
+            root.join(&stem)
+        } else {
+            root.join(format!("{stem}-{attempt}"))
+        };
+        match std::fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => continue,
+            Err(error) => return Err(format!("cannot inspect {}: {error}", target.display())),
+        }
+        return std::fs::rename(dir, &target)
+            .map(|()| target)
+            .map_err(|error| {
+                format!(
+                    "cannot retire {} to {}: {error}",
+                    dir.display(),
+                    root.display()
+                )
+            });
+    }
+    Err(format!(
+        "cannot retire {}: no free name under {}",
+        dir.display(),
+        root.display()
+    ))
 }
 
 /// `path` with only its parent canonicalized, so a removed directory can
@@ -2011,14 +2067,15 @@ impl WorktreeManager {
     }
 
     /// Startup GC of registered, inactive direct children of `worktree_base`.
-    /// Each candidate's work is snapshotted to a recover ref before the force
-    /// removal; a candidate whose snapshot fails is kept and reported.
+    /// Each candidate's unpushed commits are pinned to a recover ref, then the
+    /// directory is retired (moved under [`RETIRED_DIR`], never deleted and
+    /// never `git add`ed) and `git worktree prune` drops its registration. A
+    /// candidate whose preservation fails is kept and reported.
     /// `allocations` are the daemon's `(task_id, branch, worktree)` records,
-    /// used (with the daemon-created directory name) to attribute a snapshot
-    /// to a task; see [`daemon_attribution`].
+    /// used to attribute a recover ref to a task; see [`daemon_attribution`].
     ///
-    /// `record` durably records each candidate's created refs before its
-    /// force removal; a recording failure keeps the worktree.
+    /// `record` durably records each candidate's created refs before it is
+    /// retired; a recording failure keeps the worktree.
     pub async fn gc_orphaned_detailed<F, Fut>(
         &self,
         repo_dir: &Path,
@@ -2062,7 +2119,7 @@ impl WorktreeManager {
                     continue;
                 }
             };
-            if !metadata.file_type().is_dir() {
+            if !metadata.file_type().is_dir() || entry.file_name() == RETIRED_DIR {
                 continue;
             }
             let path_str = path.to_string_lossy().to_string();
@@ -2125,18 +2182,9 @@ impl WorktreeManager {
                 }
             }
 
-            let mut rm_cmd = self.git_cmd(repo_dir);
-            rm_cmd.args(["worktree", "remove", &path_str, "--force"]);
-            match run_git(rm_cmd, self.local_timeout, "git worktree remove").await {
-                Ok(out) if out.status.success() => gc.removed.push(path_str),
-                Ok(out) => eprintln!(
-                    "warn: git worktree remove {} failed: {}",
-                    path.display(),
-                    git_diagnostic(&out.stderr)
-                ),
-                Err(e) => {
-                    eprintln!("warn: {e}");
-                }
+            match self.retire_worktree_unlocked(repo_dir, &path).await {
+                Ok(_) => gc.removed.push(path_str),
+                Err(error) => eprintln!("warn: worktree GC {error}"),
             }
         }
         gc
@@ -2513,19 +2561,65 @@ impl WorktreeManager {
                 format!("work preservation failed (worktree kept): recording recover refs: {error}")
             })?;
         }
-        let mut rm = self.git_cmd(repo_dir);
-        rm.args(["worktree", "remove"])
-            .arg(worktree_dir)
-            .arg("--force");
-        let out = run_git(rm, self.local_timeout, "git worktree remove").await?;
-        if out.status.success() {
-            Ok(created)
-        } else {
-            Err(format!(
-                "git worktree remove failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ))
+        self.retire_worktree_unlocked(repo_dir, worktree_dir)
+            .await?;
+        Ok(created)
+    }
+
+    /// Retire a worktree: move `worktree_dir` aside to
+    /// `<parent>/.retired/<name>-<unix millis>` (no-replace, never deleting
+    /// it and never running git inside it), then `git worktree prune` in
+    /// `repo_dir` and prove the registration is gone. Returns the retired
+    /// path, or `None` when nothing was at `worktree_dir` (the prune still
+    /// runs). A registration that survives the prune (e.g. a locked
+    /// worktree) is an error; the directory stays retired. Caller MUST hold
+    /// `self.lock`.
+    async fn retire_worktree_unlocked(
+        &self,
+        repo_dir: &Path,
+        worktree_dir: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let (Some(parent), Some(name)) = (worktree_dir.parent(), worktree_dir.file_name()) else {
+            return Err(format!(
+                "cannot retire {}: no parent directory or name",
+                worktree_dir.display()
+            ));
+        };
+        let expected = std::fs::canonicalize(parent)
+            .map(|parent| parent.join(name))
+            .unwrap_or_else(|_| worktree_dir.to_path_buf());
+        let retired = match std::fs::symlink_metadata(worktree_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect {}: {error}",
+                    worktree_dir.display()
+                ))
+            }
+            Ok(_) => Some(retire_dir(parent, name, worktree_dir)?),
+        };
+
+        let mut prune = self.git_cmd(repo_dir);
+        prune.args(["worktree", "prune"]);
+        let out = run_git(prune, self.local_timeout, "git worktree prune").await?;
+        if !out.status.success() {
+            return Err(format!(
+                "git worktree prune failed: {}",
+                git_diagnostic(&out.stderr)
+            ));
         }
+        if self
+            .list_worktrees_unlocked(repo_dir)
+            .await?
+            .iter()
+            .any(|registration| registration.path == worktree_dir || registration.path == expected)
+        {
+            return Err(format!(
+                "registration of {} survived git worktree prune",
+                worktree_dir.display()
+            ));
+        }
+        Ok(retired)
     }
 
     /// Delete an exact local branch object. Missing is success; moved refs fail.
