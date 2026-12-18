@@ -6,11 +6,11 @@
 //! 2. max-turn-tokens: worker killed when single-turn tokens exceed ceiling
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -47,7 +47,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -61,7 +61,7 @@ fn create_gh_shim() -> (tempfile::TempDir, std::path::PathBuf, String) {
     let state = shim.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let path = shim.path().join("gh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &path,
         r#"#!/bin/sh
 set -eu
@@ -86,6 +86,8 @@ elif [ "$cmd" = "pr list" ]; then
   if [ -f "$QUORUM_TEST_GH_STATE/$pr" ]; then printf '[{"number":%s,"state":"OPEN"}]\n' "$pr"; else printf '[]\n'; fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   if [ -f "$QUORUM_TEST_GH_STATE/$pr" ]; then
     branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   else
@@ -103,9 +105,7 @@ else
   exit 1
 fi
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let search_path = format!(
         "{}:{}",
         shim.path().display(),
@@ -148,7 +148,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -181,6 +181,8 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   sha="$(git -C "$QUORUM_TEST_REPO" rev-parse "refs/heads/$branch")"
   printf '{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false,"baseRefName":"main","state":"OPEN"}\n' "$branch" "$sha"
@@ -195,9 +197,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -230,7 +230,7 @@ fi
             args.push(a.to_string());
         }
 
-        let mut child = common::test_daemon_command(cargo_bin("quorum"))
+        let mut child = common::test_daemon_command(cargo_bin("quorum"), home)
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .env("PATH", path)
@@ -300,7 +300,7 @@ fi
             args.push(a.to_string());
         }
 
-        let mut cmd = common::test_daemon_command(cargo_bin("quorum"));
+        let mut cmd = common::test_daemon_command(cargo_bin("quorum"), home);
         cmd.env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .env("PATH", path)
@@ -605,15 +605,10 @@ fn resolve_run_id(home: &std::path::Path, agent: &str, role: &str) -> String {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&db, &mut hasher);
-    std::env::temp_dir()
-        .join(format!(
-            "quorum-agent-{:016x}",
-            std::hash::Hasher::finish(&hasher)
-        ))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn quorum_done(home: &std::path::Path, args: &[&str]) {
@@ -1774,7 +1769,7 @@ fn reviewer_ceiling_kills_reviewer_and_respawns() {
     // setup consuming the test's timing budget.
     let fake_agent = cargo_bin("fake-agent");
     let wrapper = wrapper_dir.path().join("agent-wrapper.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &wrapper,
         format!(
             "#!/bin/bash\n\
@@ -1782,19 +1777,13 @@ fn reviewer_ceiling_kills_reviewer_and_respawns() {
              exec \"{fake_agent}\" \"$@\"\n",
             fake_agent = fake_agent.display(),
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let sentinel = tempfile::tempdir().unwrap();
     let sentinel_path = sentinel.path().to_string_lossy().to_string();
     let (gh_shim, gh_state, path) = create_gh_shim();
     std::fs::write(gh_state.join("1"), "review-pr-1").unwrap();
-    let mut child = common::test_daemon_command(cargo_bin("quorum"))
+    let mut child = common::test_daemon_command(cargo_bin("quorum"), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .env("PATH", path)

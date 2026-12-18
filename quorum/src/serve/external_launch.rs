@@ -216,7 +216,9 @@ fn refused_env_name(name: &str) -> bool {
 }
 
 /// Spec "Launch": today's managed run environment (as given by the launch
-/// request), followed by the declared `env` mappings. A mapping whose run
+/// request), followed by the declared `env` mappings, then the workspace's
+/// environment (`RunWorkspace::environment`, empty for a linked-worktree
+/// run). A mapping whose run
 /// field is absent from this run (for example the run capability of an
 /// unmanaged launch) is omitted. [`SESSION_DIR_ENV`] is kept only for a slot
 /// run with sessions enabled. [`configure_environment`] applies
@@ -248,6 +250,13 @@ pub fn environment(
             out.push((name.clone(), value.to_string()));
         }
     }
+    // The workspace's discovery boundary and repository identity come after
+    // the declared mappings, so no mapping can replace them.
+    let workspace = request
+        .workspace
+        .environment(request.worktree)
+        .map_err(|error| launch_failure(error.to_string()))?;
+    out.extend(workspace);
     Ok(out)
 }
 
@@ -315,6 +324,7 @@ mod tests {
         environment: &'a [(String, String)],
     ) -> LaunchRequest<'a> {
         LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner: AgentKind::External,
             model: "m-1",
             effort: "high",
@@ -743,5 +753,46 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// A clone-mode read-only external run gets the workspace layer after
+    /// the declared mappings; a linked-worktree run gets nothing added.
+    #[test]
+    fn workspace_layer_follows_declared_mappings() {
+        use crate::serve::runner::{discovery_probe::Scene, RunWorkspace};
+        let scene = Scene::new();
+        let spec = edited(
+            "FAKE_MCP_TOKEN = \"run_capability\"",
+            "FAKE_MCP_TOKEN = \"run_capability\"\nGH_REPO = \"agent\"",
+        );
+        let env = managed_env();
+        let mut req = request(Some(AgentMcpRole::Reviewer), &env);
+        let ws = scene.worktree_base.join("review");
+        req.worktree = &ws;
+        let linked = environment(&spec, &req).unwrap();
+        assert!(!linked.iter().any(|(k, _)| k.starts_with("GIT_")));
+        req.workspace = RunWorkspace::clone_read_only(scene.identity(), None);
+        let got = environment(&spec, &req).unwrap();
+        assert_eq!(&got[..linked.len()], &linked[..]);
+        let added: Vec<(&str, String)> = got[linked.len()..]
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        assert_eq!(
+            added,
+            vec![
+                (
+                    "GIT_CEILING_DIRECTORIES",
+                    scene.worktree_base.display().to_string()
+                ),
+                ("QUORUM_REPO", "owner/name".to_string()),
+                ("GH_REPO", "owner/name".to_string()),
+                ("GIT_DIR", scene.empty.git_dir().display().to_string()),
+            ]
+        );
+        // The declared `GH_REPO` mapping is overridden by the workspace's.
+        let effective: HashMap<&str, &str> =
+            got.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(effective["GH_REPO"], "owner/name");
     }
 }

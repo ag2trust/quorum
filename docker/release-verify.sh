@@ -290,6 +290,7 @@ bounded "$STEP_SECS" docker run --rm --pull never --platform "$PLATFORM" \
   git -C /data/repos/project init -q
   git -C /data/repos/project -c user.email=verify@example.invalid \
     -c user.name=verify commit -q --allow-empty -m init
+  git -C /data/repos/project remote add origin file:///data/repos/project
   chown -R 10001:10001 /data
 ' >/dev/null || fail 'cannot prepare service-check volume'
 bounded "$STEP_SECS" docker run -d --pull never --platform "$PLATFORM" \

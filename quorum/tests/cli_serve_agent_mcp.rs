@@ -6,9 +6,10 @@
 //! listener cannot bind.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -39,7 +40,7 @@ fn init_git_repo(dir: &Path) {
         let mut command = Command::new("git");
         command.arg("-C").arg(dir).args(&args);
         if args[0] == "remote" {
-            command.arg(dir);
+            command.arg(format!("file://{}", dir.display()));
         }
         assert!(command.status().unwrap().success());
     }
@@ -91,7 +92,7 @@ fn seed_task(home: &Path, title: &str) -> i64 {
 }
 
 fn serve_command(home: &Path, repo: &Path, worktrees: &Path, agent_bin: &Path) -> Command {
-    let mut command = common::test_daemon_command(quorum_bin());
+    let mut command = common::test_daemon_command(quorum_bin(), home);
     command
         .env("QUORUM_HOME", home)
         .env("QUORUM_REPO", REPO)
@@ -183,8 +184,7 @@ exec sleep 30
         capture = capture.display(),
         response = response.display(),
     );
-    std::fs::write(&stub, script).unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable::write_executable(&stub, script);
     (stub, capture, response)
 }
 
@@ -329,12 +329,10 @@ fn a_taken_agent_mcp_port_launches_no_managed_run_and_is_recorded_loudly() {
     common::classify_open_tasks(home.path());
     let marker = scratch.path().join("launched");
     let stub = scratch.path().join("agent-bin");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &stub,
         format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let output = serve_command(home.path(), repo.path(), worktrees.path(), &stub)
         .output()

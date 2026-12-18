@@ -14,10 +14,11 @@
 //! `serve/agent.rs`.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -59,7 +60,7 @@ fn init_git_repo(dir: &Path) {
         let mut command = Command::new("git");
         command.arg("-C").arg(dir).args(&args);
         if args[0] == "remote" {
-            command.arg(dir);
+            command.arg(format!("file://{}", dir.display()));
         }
         assert!(command.status().unwrap().success());
     }
@@ -109,7 +110,7 @@ fn seed_task(home: &Path, title: &str) -> i64 {
 }
 
 fn serve_command(home: &Path, repo: &Path, worktrees: &Path, agent_bin: &Path) -> Command {
-    let mut command = common::test_daemon_command(quorum_bin());
+    let mut command = common::test_daemon_command(quorum_bin(), home);
     command
         .env("QUORUM_HOME", home)
         .env("QUORUM_REPO", REPO)
@@ -319,15 +320,13 @@ fn serve_launches_claude_worker_with_http_mcp_and_no_capability_in_argv() {
     seed_task(home.path(), "record the managed Claude argv");
     common::classify_open_tasks(home.path());
     let stub = scratch.path().join("agent-bin");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\n{}while IFS= read -r _line; do :; done\n",
             recording_prelude(&captures)
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let serve = Serve::spawn(serve_command(
         home.path(),
@@ -554,7 +553,7 @@ fn real_claude_worker_submits_work_over_http_agent_mcp() {
     // Tool-search deferral is disabled so the scripted model sees the quorum
     // tools directly instead of behind `ToolSearch`.
     let wrapper = scratch.path().join("agent-bin");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n{prelude}exec env CLAUDE_CONFIG_DIR='{config}' \
@@ -564,9 +563,7 @@ fn real_claude_worker_submits_work_over_http_agent_mcp() {
             config = claude_config.display(),
             base = api.base_url,
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let serve = Serve::spawn(serve_command(
         home.path(),
@@ -637,16 +634,6 @@ fn real_claude_worker_submits_work_over_http_agent_mcp() {
     assert_eq!(agent, worker);
 }
 
-/// The daemon's agent endpoint socket for `db`, as `quorum serve` derives it.
-fn endpoint_path(db: &Path) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    db.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("quorum-agent-{:016x}", hasher.finish()))
-        .join("endpoint.sock")
-}
-
 /// A `gh` stand-in for the daemon executor: the credential lookup and one
 /// failed CI check on PR 77's head.
 fn install_check_runs_gh(dir: &Path) {
@@ -663,8 +650,7 @@ exit 1
         head = "c".repeat(40)
     );
     let path = dir.join("gh");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable::write_executable(&path, script);
 }
 
 /// One live initial-worker run: task 200 `working` without a PR, assigned to
@@ -914,7 +900,7 @@ fn real_claude_worker_continued_into_rework_reads_check_runs_over_http_agent_mcp
     );
     let serve = Serve::spawn(command);
     let db = db_path(home.path());
-    let endpoint = endpoint_path(&db);
+    let endpoint = common::daemon_agent_endpoint(home.path(), &db);
     // Startup recovery reaps a `working` task no daemon slot owns, so the
     // run is installed only once the daemon reports it is serving.
     let mut seen = Vec::new();

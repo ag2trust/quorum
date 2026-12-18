@@ -229,6 +229,19 @@ pub(crate) async fn release_worker_worktree(
         ));
         return Ok(());
     }
+    // Clone mode (plan §12): a worker workspace is the task's own clone, not
+    // a linked worktree of `repo_dir`, and the daemon runs no git in it. It
+    // stays for the task's rework or retry run to reuse; an unusable one is
+    // retired when the task is next provisioned.
+    if config.clone_read_only.is_some() {
+        log(&format!(
+            "keeping clone workspace {} for task #{} ({})",
+            worktree.display(),
+            identity.task_id.unwrap_or(0),
+            identity.reason
+        ));
+        return Ok(());
+    }
     let mut identity = identity.clone();
     if let Some(task_id) = identity.task_id {
         match trusted_recover_refs(&config.db_path, task_id).await {

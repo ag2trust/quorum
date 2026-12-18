@@ -4,7 +4,7 @@
 //! destructive process/GitHub/git/filesystem work happen between them.
 
 use super::{names::Pool, ServeConfig, SlotState};
-use crate::github_credentials::GithubCredentialSource;
+use crate::github_credentials::{GhCommand, GithubCredentialSource};
 use crate::serve::worktree::WorktreeManager;
 use quorum_core::decomposition_cleanup::{self, CleanupWork};
 use quorum_core::error::{QuorumError, Result};
@@ -408,29 +408,29 @@ async fn close_cleanup_pr(config: &ServeConfig, pr: i64) -> std::result::Result<
     .await
 }
 
+/// `repo_dir` is unused: [`GhCommand`] runs `gh pr close` from the empty
+/// directory with `--repo`/`GH_REPO` for `repo`, so no checkout remote can
+/// redirect it.
 async fn close_cleanup_pr_with_program(
-    repo_dir: &Path,
+    _repo_dir: &Path,
     repo: &str,
     pr: i64,
     credentials: &Arc<dyn GithubCredentialSource>,
     program: &Path,
 ) -> std::result::Result<(), String> {
-    let args = vec![
-        "pr".to_string(),
-        "close".to_string(),
-        pr.to_string(),
-        "--repo".to_string(),
-        repo.to_string(),
-    ];
-    let mut command = tokio::process::Command::new(program);
-    command.args(&args).current_dir(repo_dir);
-    let out = super::run_credentialed_gh_command(
-        command,
-        credentials,
-        super::PUBLICATION_GH_TIMEOUT,
-        "gh pr close cleanup",
-    )
-    .await?;
+    const LABEL: &str = "gh pr close cleanup";
+    let gh = GhCommand::new(Some(repo), Arc::clone(credentials))
+        .map_err(|error| format!("{LABEL}: {error}"))?
+        .with_program(program);
+    let args = ["pr".to_string(), "close".to_string(), pr.to_string()];
+    // Building the child fetches the token (credential fetch → spawn), which
+    // may block, so it runs off the async workers.
+    let command = tokio::task::spawn_blocking(move || gh.tokio_command(&args))
+        .await
+        .map_err(|error| format!("{LABEL}: gh build join: {error}"))?
+        .map_err(|error| format!("{LABEL}: {error}"))?;
+    let out =
+        super::run_publication_gh_command(command, super::PUBLICATION_GH_TIMEOUT, LABEL).await?;
     if out.status.success() {
         Ok(())
     } else {
@@ -481,7 +481,15 @@ async fn resolve_cleanup_pr(
     pr: i64,
 ) -> std::result::Result<Option<CleanupPrTarget>, String> {
     let endpoint = format!("repos/{}/pulls/{pr}", config.repo);
-    let args = vec!["api".to_string(), "--include".to_string(), endpoint];
+    // `--repo` names the repository for the GhCommand child (as `GH_REPO`;
+    // `gh api` takes the repository from the endpoint).
+    let args = vec![
+        "api".to_string(),
+        "--include".to_string(),
+        endpoint,
+        "--repo".to_string(),
+        config.repo.clone(),
+    ];
     let out = super::run_publication_gh(
         &args,
         &config.repo_dir,
@@ -926,6 +934,9 @@ mod tests {
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
+            clone_read_only: None,
+            transport_credentials: None,
         }
     }
 
@@ -1186,22 +1197,17 @@ mod tests {
 
     #[tokio::test]
     async fn exact_open_pr_close_uses_bounded_cli_boundary() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("fake-gh");
         let log = dir.path().join("args");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$GH_TOKEN\" > '{}'\n",
                 log.display(),
                 dir.path().join("token").display()
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        );
         let source = Arc::new(crate::github_credentials::FakeCredentialSource::token(
             "cleanup-secret",
         ));
@@ -1211,7 +1217,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(log).unwrap(),
-            "pr\nclose\n42\n--repo\nowner/repo\n"
+            "pr\nclose\n--repo\nowner/repo\n42\n"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("token")).unwrap(),
@@ -1220,20 +1226,45 @@ mod tests {
         assert_eq!(source.calls(), 1);
     }
 
+    /// E8: `gh pr close` runs from the empty directory with `--repo` and
+    /// `GH_REPO` for the configured repository and the nonexistent `GIT_DIR`,
+    /// even when `repo_dir` carries a decoy remote.
+    #[tokio::test]
+    async fn cleanup_pr_close_is_hardened_and_ignores_decoy_remotes() {
+        use crate::serve::gh_port_support::{assert_hardened_call, decoy_repo, probing_recorder};
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tripwire = crate::serve::hostile_git::Tripwire::new(&root);
+        let repo_dir = decoy_repo(&root, "repo", &tripwire);
+        let recorder = probing_recorder("exit 0");
+        let program = recorder.script().to_path_buf();
+        let body = std::fs::read_to_string(&program).unwrap();
+        crate::test_exec::write_executable(&program, format!("#!/bin/sh\n{body}"));
+        let credentials: Arc<dyn GithubCredentialSource> = Arc::new(
+            crate::github_credentials::FakeCredentialSource::token("cleanup-e8"),
+        );
+        close_cleanup_pr_with_program(&repo_dir, "configured/repo", 42, &credentials, &program)
+            .await
+            .unwrap();
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].argv,
+            ["pr", "close", "--repo", "configured/repo", "42"]
+        );
+        assert_hardened_call(&calls[0], "configured/repo", "cleanup-e8");
+        tripwire.assert_empty();
+    }
+
     #[tokio::test]
     async fn cleanup_pr_close_credential_failure_spawns_no_gh() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("fake-gh");
         let marker = dir.path().join("invoked");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &program,
             format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        );
         let credentials: Arc<dyn GithubCredentialSource> =
             Arc::new(crate::github_credentials::FakeCredentialSource::failing(
                 crate::github_credentials::GithubCredentialError::LookupFailed {

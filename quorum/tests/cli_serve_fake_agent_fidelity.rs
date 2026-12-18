@@ -41,7 +41,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -101,7 +101,7 @@ impl ServeHandle {
         let sentinel = tempfile::tempdir().unwrap();
         let sentinel_path = sentinel.path().to_string_lossy().to_string();
         let fake_agent = cargo_bin("fake-agent");
-        let mut cmd = common::test_daemon_command(cargo_bin("quorum"));
+        let mut cmd = common::test_daemon_command(cargo_bin("quorum"), home);
         cmd.env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .args([

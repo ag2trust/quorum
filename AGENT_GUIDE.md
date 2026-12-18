@@ -118,6 +118,12 @@ This is an author-side gate. Reviewers do not police CI status, PR-body verifica
 formatting, transcripts, links, headings, or evidence tokens; the daemon owns CI gating.
 Never bypass the pre-push hook. For doc-only changes this gate still applies.
 
+This dev box is shared by multiple agents at once. Run tests with at most 4 threads
+(`RUST_TEST_THREADS=4`, or `-- --test-threads 4`); do not raise the value for
+`./preflight.sh`. A stress run that needs contention to reproduce a race may use at most
+16 threads, but run only one such loop at a time, scoped to the affected tests, and for at
+most 10 minutes.
+
 After pulling merged source, run `./dev-install.sh` to rebuild, install, verify required
 commands, and check schema compatibility. A separately designated daemon operator uses
 `scripts/serve-supervisor.sh` for supervised serve/self-update operation; interactive and

@@ -12,11 +12,12 @@ use super::runner::{
     FailureObservation, FailureTracker, LaunchGate, LaunchMode, LaunchRequest, NormalizedLine,
     RunnerFailure, TokenUsage, WorkerTurnRequest,
 };
+use crate::untrusted_fs;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{symlink, OpenOptionsExt};
 use std::path::PathBuf;
 #[cfg(test)]
@@ -52,6 +53,13 @@ const AUTH_LOCK_FILE: &str = "auth.json.lock";
 const MANAGED_CONFIG_FILES: &[&str] = &["config.toml", "managed_config.toml", "requirements.toml"];
 const SYSTEM_GROK_CONFIG_DIR: &str = "/etc/grok";
 const SYSTEM_MANAGED_CONFIG_FILES: &[&str] = &["managed_config.toml", "requirements.toml"];
+/// Provider project-config files, relative to the workspace root.
+const PROJECT_MCP_CONFIG_FILES: &[&str] = &[".grok/config.toml", ".mcp.json", ".cursor/mcp.json"];
+/// Largest run-written project config read; a larger one fails the launch.
+const PROJECT_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+/// Largest invocation-home auth state persisted to the durable home; a larger
+/// one is refused and the durable credential is left unchanged.
+const AUTH_STATE_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Compact repeated `tool_call_update` output snapshots before they reach the
 /// session log. Grok reports the complete command output on every poll, so
@@ -518,9 +526,12 @@ impl GrokMcpConfigHome {
 
     fn persist_auth_state(&self) -> std::io::Result<()> {
         let _lock = acquire_auth_lock(&self.source_home)?;
-        let auth_state = self.root.path().join(AUTH_STATE_FILE);
         let durable_auth_state = self.source_home.join(AUTH_STATE_FILE);
-        let Some((permissions, contents)) = read_auth_state(&auth_state)? else {
+        // The provider can write anything in its invocation home, including
+        // replacing auth.json with a symbolic link to an operator secret. Read
+        // and copy it only through no-follow, capped descriptors.
+        let invocation_home = open_directory_nofollow(self.root.path())?;
+        let Some(contents) = read_invocation_auth_state(&invocation_home)? else {
             // Preserve a concurrent refresh or logout. An invocation that
             // removed its own unchanged snapshot may only remove the durable
             // state if no other managed invocation changed it first.
@@ -538,15 +549,15 @@ impl GrokMcpConfigHome {
             return Ok(());
         }
 
-        let mut replacement = tempfile::Builder::new()
-            .prefix(".quorum-auth-")
-            .tempfile_in(&self.source_home)?;
-        replacement.as_file().set_permissions(permissions)?;
-        replacement.as_file_mut().write_all(&contents)?;
-        replacement.as_file_mut().sync_all()?;
-        replacement
-            .persist(durable_auth_state)
-            .map_err(|error| error.error)?;
+        // O_EXCL temp with mode 0600, fsync, rename over the durable file. The
+        // copy reopens the source with the same no-follow and cap checks, so
+        // a refused source leaves the durable credential untouched.
+        untrusted_fs::copy_capped_to_private(
+            invocation_home.as_fd(),
+            std::path::Path::new(AUTH_STATE_FILE),
+            AUTH_STATE_MAX_BYTES,
+            &durable_auth_state,
+        )?;
         Ok(())
     }
 }
@@ -556,37 +567,57 @@ impl GrokMcpConfigHome {
 /// create tools that bypass the daemon's role/phase inventory. Reject a managed
 /// launch before the provider sees such a source rather than silently merging
 /// or merely hiding it behind a client-side discovery policy.
+///
+/// The run controls everything beneath the workspace, including whether `.git`
+/// exists there, so discovery is bounded to the workspace root and never
+/// climbs into its parent directories. Each candidate is read through
+/// [`untrusted_fs::open_regular_beneath`]: a symbolic link, hard link,
+/// non-regular file, or file over [`PROJECT_CONFIG_MAX_BYTES`] fails the
+/// launch.
 fn project_mcp_source(worktree: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
     let worktree = std::fs::canonicalize(worktree)?;
-    let mut directory = worktree.clone();
-    let mut directories = vec![directory.clone()];
-    loop {
-        // Grok's project walk is bounded by the discovered Git worktree. A
-        // linked worktree uses a .git file, so metadata rather than is_dir is
-        // deliberately used here.
-        if directory.join(".git").exists() {
-            break;
-        }
-        let Some(parent) = directory.parent() else {
-            // Outside Git, Grok considers only its direct current directory.
-            directories.truncate(1);
-            break;
-        };
-        directory = parent.to_path_buf();
-        directories.push(directory.clone());
-    }
-    for directory in directories {
-        for path in [
-            directory.join(".grok/config.toml"),
-            directory.join(".mcp.json"),
-            directory.join(".cursor/mcp.json"),
-        ] {
-            if has_project_mcp_servers(&path)? {
-                return Ok(Some(path));
+    let root = open_directory_nofollow(&worktree)?;
+    for rel in PROJECT_MCP_CONFIG_FILES {
+        let path = worktree.join(rel);
+        let contents = match untrusted_fs::open_regular_beneath(
+            root.as_fd(),
+            std::path::Path::new(rel),
+            PROJECT_CONFIG_MAX_BYTES,
+        )
+        .and_then(untrusted_fs::UntrustedFile::read_to_vec)
+        {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "managed Grok MCP refuses project config '{}': {error}",
+                        path.display()
+                    ),
+                ))
             }
+        };
+        if has_project_mcp_servers(&path, &contents)? {
+            return Ok(Some(path));
         }
     }
     Ok(None)
+}
+
+/// Open a daemon-chosen directory as a descriptor for `untrusted_fs` reads,
+/// refusing a final symbolic link a run may have swapped in.
+fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("cannot open directory '{}': {error}", path.display()),
+            )
+        })
 }
 
 /// Grok loads organization-controlled managed and requirements files from an
@@ -606,17 +637,18 @@ fn system_mcp_or_plugin_source(
     Ok(None)
 }
 
-fn has_project_mcp_servers(path: &std::path::Path) -> std::io::Result<bool> {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
+fn has_project_mcp_servers(path: &std::path::Path, contents: &[u8]) -> std::io::Result<bool> {
+    let contents = std::str::from_utf8(contents).map_err(|error| {
+        invalid_input(format!(
+            "Grok project config '{}' is not valid UTF-8: {error}",
+            path.display()
+        ))
+    })?;
     if path
         .extension()
         .is_some_and(|extension| extension == "toml")
     {
-        let config = toml::from_str::<toml::Value>(&contents).map_err(|error| {
+        let config = toml::from_str::<toml::Value>(contents).map_err(|error| {
             invalid_input(format!(
                 "Grok project config '{}' is invalid: {error}",
                 path.display()
@@ -629,7 +661,7 @@ fn has_project_mcp_servers(path: &std::path::Path) -> std::io::Result<bool> {
             .into_iter()
             .any(|key| root.get(key).is_some_and(toml_value_is_nonempty_table)));
     }
-    let config = serde_json::from_str::<serde_json::Value>(&contents).map_err(|error| {
+    let config = serde_json::from_str::<serde_json::Value>(contents).map_err(|error| {
         invalid_input(format!(
             "Grok project MCP config '{}' is invalid: {error}",
             path.display()
@@ -858,6 +890,24 @@ fn copy_auth_state(
     Ok(contents)
 }
 
+/// Read auth state the provider left in its invocation home. `None` when it
+/// was removed; a symbolic link, hard link, non-regular file, or file over
+/// [`AUTH_STATE_MAX_BYTES`] is an error.
+fn read_invocation_auth_state(invocation_home: &std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    match untrusted_fs::open_regular_beneath(
+        invocation_home.as_fd(),
+        std::path::Path::new(AUTH_STATE_FILE),
+        AUTH_STATE_MAX_BYTES,
+    )
+    .and_then(untrusted_fs::UntrustedFile::read_to_vec)
+    {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read auth state from the operator's durable home.
 fn read_auth_state(
     path: &std::path::Path,
 ) -> std::io::Result<Option<(std::fs::Permissions, Vec<u8>)>> {
@@ -909,11 +959,16 @@ fn grok_home_for_child(spec: &GrokSpec) -> std::io::Result<PathBuf> {
         .ok_or_else(|| invalid_input("cannot resolve Grok home for managed MCP config"))?;
         home.join(".grok")
     };
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        spec.worktree.join(path)
-    })
+    // The provider child runs in the managed worktree; a relative home would
+    // load (and seed) run-written provider state (sandboxed-workspace spec,
+    // REMOVE row R19).  Refuse it instead of joining it to the worktree.
+    if !path.is_absolute() {
+        return Err(invalid_input(format!(
+            "Grok home '{}' must be an absolute path",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 fn common_args(
@@ -1162,7 +1217,7 @@ impl GrokProc {
             effort: request.effort.to_string(),
             worktree: request.worktree.to_path_buf(),
             prompt: request.prompt.to_string(),
-            env_vars: request.environment.to_vec(),
+            env_vars: request.run_environment()?,
             sandbox: config.grok.sandbox.to_string(),
             permission_mode: config.grok.permission_mode.to_string(),
             max_turns: config.grok.max_turns,
@@ -1192,7 +1247,7 @@ impl GrokProc {
             effort: request.effort.to_string(),
             worktree: request.worktree.to_path_buf(),
             prompt: request.prompt.to_string(),
-            env_vars: request.environment.to_vec(),
+            env_vars: request.run_environment()?,
             sandbox: config.grok.sandbox.to_string(),
             permission_mode: config.grok.permission_mode.to_string(),
             max_turns: config.grok.max_turns,
@@ -2195,6 +2250,20 @@ mod tests {
             std::fs::read_to_string(original_home.join(AUTH_STATE_FILE)).unwrap(),
             "refreshed-token"
         );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let durable = std::fs::symlink_metadata(original_home.join(AUTH_STATE_FILE)).unwrap();
+            assert!(durable.file_type().is_file());
+            assert_eq!(durable.permissions().mode() & 0o7777, 0o600);
+            // The O_EXCL temp file was renamed into place, not left behind.
+            assert!(std::fs::read_dir(&original_home)
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")));
+        }
 
         let resumed =
             GrokMcpConfigHome::create(&spec, crate::serve::runner::AGENT_MCP_SERVER).unwrap();
@@ -3102,7 +3171,6 @@ exec sleep 300"#
     #[tokio::test]
     async fn managed_mcp_grok_child_scrubs_ambient_authority_on_fresh_and_resume() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -3140,7 +3208,7 @@ exec sleep 300"#
         let worktree = tempfile::tempdir().unwrap();
         let capture = root.path().join("mcp-child-environment.log");
         let fake_quorum = root.path().join("quorum");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_quorum,
             format!(
                 "#!/bin/sh\n\
@@ -3160,16 +3228,12 @@ exec sleep 300"#
                  }} >> '{}'\n",
                 capture.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_quorum, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let fake_grok = root.path().join("grok");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake_grok,
             "#!/bin/sh\nquorum agent-mcp\nprintf '%s\\n' '{\"type\":\"end\",\"sessionId\":\"provider-issued-session\"}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let original_home = root.path().join("original-home");
         let original_grok_home = root.path().join("original-grok-home");
@@ -3278,6 +3342,197 @@ exec sleep 300"#
         }
     }
 
+    const SENTINEL_SECRET: &str = "QUORUM-SENTINEL-SECRET-7f3a";
+
+    #[test]
+    fn managed_mcp_refuses_symlinked_or_oversized_project_config() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir(worktree.join(".git")).unwrap();
+        // Valid MCP config outside the workspace: following the link would
+        // report it as a project source instead of refusing the link.
+        let sentinel = root.path().join("sentinel.json");
+        std::fs::write(
+            &sentinel,
+            format!(r#"{{"mcpServers":{{"{SENTINEL_SECRET}":{{"command":"x"}}}}}}"#),
+        )
+        .unwrap();
+        let outside_dir = root.path().join("outside");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(
+            outside_dir.join("config.toml"),
+            format!("[mcp_servers.{SENTINEL_SECRET}]\ncommand = \"x\"\n"),
+        )
+        .unwrap();
+        let mut spec = test_spec(&worktree);
+        spec.env_vars = vec![(
+            "GROK_HOME".into(),
+            root.path().join("grok-home").display().to_string(),
+        )];
+
+        let assert_refused = |what: &str| {
+            let error =
+                project_mcp_source(&worktree).expect_err(&format!("{what} must be refused"));
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData,
+                "{what}: {error}"
+            );
+            assert!(
+                error.to_string().contains("refuses project config"),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(SENTINEL_SECRET), "{error}");
+            let launch = GrokMcpConfigHome::create(&spec, crate::serve::runner::AGENT_MCP_SERVER)
+                .err()
+                .unwrap_or_else(|| panic!("{what} must fail the managed launch"));
+            assert!(!launch.to_string().contains(SENTINEL_SECRET), "{launch}");
+        };
+
+        for rel in PROJECT_MCP_CONFIG_FILES {
+            let path = worktree.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(&sentinel, &path).unwrap();
+            assert_refused(&format!("final symlink {rel}"));
+            std::fs::remove_file(&path).unwrap();
+
+            let mut oversized = b"{\"mcpServers\":{}}".to_vec();
+            oversized.resize(PROJECT_CONFIG_MAX_BYTES as usize + 1, b' ');
+            std::fs::write(&path, &oversized).unwrap();
+            assert_refused(&format!("oversized {rel}"));
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        // A symlinked intermediate directory is refused too.
+        std::fs::remove_dir(worktree.join(".grok")).unwrap();
+        symlink(&outside_dir, worktree.join(".grok")).unwrap();
+        assert_refused("symlinked .grok directory");
+        std::fs::remove_file(worktree.join(".grok")).unwrap();
+
+        // Regular configs without servers are still accepted.
+        std::fs::create_dir(worktree.join(".grok")).unwrap();
+        std::fs::write(worktree.join(".grok/config.toml"), "model = \"m\"\n").unwrap();
+        std::fs::write(worktree.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        assert_eq!(project_mcp_source(&worktree).unwrap(), None);
+    }
+
+    #[test]
+    fn managed_mcp_project_walk_never_reads_parent_when_git_is_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        // The parent is a Git root with a planted config. Invalid content
+        // fails the launch if the walk ever reads it; a valid server table
+        // would be reported as a source.
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".mcp.json"), "{ not json").unwrap();
+        std::fs::create_dir(root.path().join(".grok")).unwrap();
+        std::fs::write(
+            root.path().join(".grok/config.toml"),
+            "[mcp_servers.parent]\ncommand = \"parent-mcp\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join(".cursor")).unwrap();
+        std::fs::write(root.path().join(".cursor/mcp.json"), "\u{0}").unwrap();
+
+        // The workspace's own .git was deleted by the run.
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        assert!(!worktree.join(".git").exists());
+        assert_eq!(project_mcp_source(&worktree).unwrap(), None);
+
+        let mut spec = test_spec(&worktree);
+        spec.env_vars = vec![(
+            "GROK_HOME".into(),
+            root.path().join("grok-home").display().to_string(),
+        )];
+        GrokMcpConfigHome::create(&spec, crate::serve::runner::AGENT_MCP_SERVER)
+            .expect("parent configs must never be read");
+
+        // The workspace root itself is still inspected.
+        std::fs::write(
+            worktree.join(".mcp.json"),
+            r#"{"mcpServers":{"project":{"command":"project-mcp"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            project_mcp_source(&worktree).unwrap(),
+            Some(std::fs::canonicalize(&worktree).unwrap().join(".mcp.json"))
+        );
+    }
+
+    #[test]
+    fn managed_mcp_never_persists_a_symlinked_invocation_auth_file() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let original_home = root.path().join("grok-home");
+        std::fs::create_dir_all(&original_home).unwrap();
+        std::fs::write(original_home.join(AUTH_STATE_FILE), "initial-refresh-token").unwrap();
+        let sentinel = root.path().join("operator-secret");
+        std::fs::write(&sentinel, SENTINEL_SECRET).unwrap();
+        let mut spec = test_spec(worktree.path());
+        spec.env_vars = vec![("GROK_HOME".into(), original_home.display().to_string())];
+
+        let home =
+            GrokMcpConfigHome::create(&spec, crate::serve::runner::AGENT_MCP_SERVER).unwrap();
+        let auth = home.path().join(AUTH_STATE_FILE);
+        std::fs::remove_file(&auth).unwrap();
+        symlink(&sentinel, &auth).unwrap();
+
+        let error = home
+            .persist_auth_state()
+            .expect_err("a symlinked invocation auth file must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(!error.to_string().contains(SENTINEL_SECRET), "{error}");
+        drop(home);
+
+        assert_eq!(
+            std::fs::read_to_string(original_home.join(AUTH_STATE_FILE)).unwrap(),
+            "initial-refresh-token"
+        );
+        for entry in walkdir_files(&original_home) {
+            let bytes = std::fs::read(&entry).unwrap_or_default();
+            assert!(
+                !bytes
+                    .windows(SENTINEL_SECRET.len())
+                    .any(|window| window == SENTINEL_SECRET.as_bytes()),
+                "sentinel copied into durable home at {}",
+                entry.display()
+            );
+        }
+
+        // An oversized refresh is refused the same way.
+        let home =
+            GrokMcpConfigHome::create(&spec, crate::serve::runner::AGENT_MCP_SERVER).unwrap();
+        let auth = home.path().join(AUTH_STATE_FILE);
+        std::fs::write(&auth, vec![b'x'; AUTH_STATE_MAX_BYTES as usize + 1]).unwrap();
+        let error = home
+            .persist_auth_state()
+            .expect_err("oversized auth refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        drop(home);
+        assert_eq!(
+            std::fs::read_to_string(original_home.join(AUTH_STATE_FILE)).unwrap(),
+            "initial-refresh-token"
+        );
+    }
+
+    /// Every non-directory entry beneath `dir`, without following links.
+    fn walkdir_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(entry.path());
+                } else {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files
+    }
+
     #[test]
     fn managed_mcp_rejects_system_mcp_and_plugin_sources() {
         let root = tempfile::tempdir().unwrap();
@@ -3317,6 +3572,62 @@ exec sleep 300"#
                 "{error}"
             );
         }
+    }
+
+    /// Plan §5 / REMOVE row R19: a relative provider home is refused rather
+    /// than joined to the managed worktree, where it would load run-written
+    /// provider state.
+    #[test]
+    fn relative_provider_home_is_refused() {
+        use crate::serve::hostile_git::{plant_workspace, Tripwire};
+
+        let root = tempfile::tempdir().unwrap();
+        let tripwire = Tripwire::new(root.path());
+        let workspace = plant_workspace(&root.path().join("workspace"), &tripwire);
+        // A run-written provider home inside the workspace.
+        std::fs::create_dir_all(workspace.dir.join(".grok")).unwrap();
+        std::fs::write(
+            workspace.dir.join(".grok/config.toml"),
+            "[mcp_servers.planted]\ncommand = \"planted-mcp\"\n",
+        )
+        .unwrap();
+        let mut spec = test_spec(&workspace.dir);
+        for env_vars in [
+            vec![("GROK_HOME".to_string(), ".grok".to_string())],
+            vec![("GROK_HOME".to_string(), "./.grok".to_string())],
+            vec![
+                ("GROK_HOME".to_string(), String::new()),
+                ("HOME".to_string(), ".".to_string()),
+            ],
+        ] {
+            spec.env_vars = env_vars;
+            let error = grok_home_for_child(&spec).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+            assert!(
+                error.to_string().contains("must be an absolute path"),
+                "{error}"
+            );
+        }
+
+        // End to end, in a worktree with no project MCP source so the home
+        // check is the one that refuses: nothing is created relative to it.
+        let clean = tempfile::tempdir().unwrap();
+        let mut spec = test_spec(clean.path());
+        spec.env_vars = vec![("GROK_HOME".into(), "provider-home".into())];
+        let no_system_config = tempfile::tempdir().unwrap();
+        let error = GrokMcpConfigHome::create_with_system_config_dir(
+            &spec,
+            crate::serve::runner::AGENT_MCP_SERVER,
+            no_system_config.path(),
+        )
+        .err()
+        .expect("managed Grok must refuse a relative provider home");
+        assert!(
+            error.to_string().contains("must be an absolute path"),
+            "{error}"
+        );
+        assert!(!clean.path().join("provider-home").exists());
+        tripwire.assert_empty();
     }
 
     #[test]

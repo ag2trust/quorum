@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::github_credentials::{
-    GithubCredentialError, GithubCredentialSource, LocalDefaultCredentialSource,
+    GhCommand, GhCommandError, GhRepo, GithubCredentialSource, LocalDefaultCredentialSource,
 };
 
 /// Reviewer lineage passed to the merge executor so the formal GitHub approval
@@ -451,13 +451,15 @@ pub trait MergeExecutor: Send + Sync {
     }
 }
 
-/// Merge failure for a credential source that produced no token. No `gh`
-/// child was spawned; the failure classifies like any other GitHub failure
-/// that is not worker-fixable.
-fn credential_failure(error: &GithubCredentialError) -> MergeResult {
+/// Merge failure for a `gh` child [`GhCommand`] refused to build (no token,
+/// no valid configured repository, or no empty directory). No `gh` child was
+/// spawned; the failure classifies like any other GitHub failure that is not
+/// worker-fixable. A credential failure renders as
+/// `GitHub credential unavailable (gh not run): ...`.
+fn gh_not_run_failure(error: &GhCommandError) -> MergeResult {
     MergeResult {
         success: false,
-        message: format!("GitHub credential unavailable (gh not run): {error}"),
+        message: error.to_string(),
         failure_kind: Some(MergeFailureKind::PolicyBlocked),
     }
 }
@@ -518,8 +520,9 @@ pub struct FailedJobDigest {
 pub enum CiDigestFetchError {
     /// The executor has no GitHub log access (test/mock executors).
     Unsupported,
-    /// The credential source produced no token; no `gh` child was spawned.
-    Credentials(GithubCredentialError),
+    /// [`GhCommand`] built no child (no token, no valid configured
+    /// repository, or no empty directory); no `gh` child was spawned.
+    GhNotRun(GhCommandError),
     /// The `gh` binary could not be spawned.
     SpawnFailed,
     /// `gh pr view` for the rollup exited non-zero.
@@ -558,9 +561,7 @@ impl std::fmt::Display for CiDigestFetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported => write!(f, "CI log fetch is not supported by this executor"),
-            Self::Credentials(error) => {
-                write!(f, "GitHub credential unavailable (gh not run): {error}")
-            }
+            Self::GhNotRun(error) => write!(f, "{error}"),
             Self::SpawnFailed => write!(f, "failed to run gh"),
             Self::RollupQueryFailed { exit_code } => {
                 write!(
@@ -1095,46 +1096,38 @@ pub struct GhMergeExecutor {
 }
 
 impl GhMergeExecutor {
-    /// Build one `gh` child with `GH_TOKEN` from the credential source. The
-    /// token is fetched first, so a source failure spawns nothing.
-    fn build_gh_cmd(
-        &self,
-        args: &[&str],
-        repo_dir: &Path,
-    ) -> std::result::Result<Command, GithubCredentialError> {
-        let token = self.credentials.token()?;
-        let mut cmd = Command::new(&self.gh_program);
-        cmd.args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0");
-        if let Some(ref nwo) = self.gh_repo {
-            cmd.args(["-R", nwo]);
-        } else {
-            cmd.current_dir(repo_dir);
-        }
-        token.apply_to_command(&mut cmd);
+    /// Build one `gh` child through [`GhCommand`]: cwd is the process empty
+    /// directory, the configured `gh_repo` travels as `--repo` (positionally
+    /// for `repo`, omitted for `api`) and `GH_REPO`, and `GH_TOKEN` comes from
+    /// `credentials`, fetched last, so any failure spawns nothing. There is no
+    /// fallback to `repo_dir` when `gh_repo` is unset: that is an error.
+    fn gh_command(&self, args: &[&str]) -> std::result::Result<Command, GhCommandError> {
+        let mut cmd = GhCommand::new(self.gh_repo.as_deref(), self.credentials.clone())?
+            .with_program(&self.gh_program)
+            .std_command(args)?;
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
         Ok(cmd)
     }
 
-    /// Build one `gh api` child. `gh api` rejects `-R`, so the repo travels
-    /// via `GH_REPO` ([`crate::serve::collector::gh_env`]); the token comes
-    /// from the same per-call credential source as [`Self::build_gh_cmd`].
+    /// Build one `gh <group> <subcommand>` child; see [`Self::gh_command`].
+    /// `repo_dir` is never consulted.
+    fn build_gh_cmd(
+        &self,
+        args: &[&str],
+        _repo_dir: &Path,
+    ) -> std::result::Result<Command, GhCommandError> {
+        self.gh_command(args)
+    }
+
+    /// Build one `gh api` child. `gh api` rejects `--repo`, so the repository
+    /// travels via `GH_REPO` only; see [`Self::gh_command`].
     fn build_gh_api_cmd(
         &self,
         args: &[&str],
-        repo_dir: &Path,
-    ) -> std::result::Result<Command, GithubCredentialError> {
-        let token = self.credentials.token()?;
-        let mut cmd = Command::new(&self.gh_program);
-        cmd.args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .current_dir(repo_dir);
-        for (key, value) in crate::serve::collector::gh_env(&self.gh_repo) {
-            cmd.env(key, value);
-        }
-        token.apply_to_command(&mut cmd);
-        Ok(cmd)
+        _repo_dir: &Path,
+    ) -> std::result::Result<Command, GhCommandError> {
+        debug_assert_eq!(args.first(), Some(&"api"));
+        self.gh_command(args)
     }
 
     /// [`MergeExecutor::fetch_failed_job_digest`] with an explicit wall-clock
@@ -1163,7 +1156,7 @@ impl GhMergeExecutor {
                 ],
                 repo_dir,
             )
-            .map_err(CiDigestFetchError::Credentials)?;
+            .map_err(CiDigestFetchError::GhNotRun)?;
         let rollup = run_gh_bounded(rollup_cmd, deadline, timeout, |stdout| {
             let mut buf = Vec::new();
             stdout
@@ -1184,9 +1177,13 @@ impl GhMergeExecutor {
         let (run_id, job_id) = resolve_failed_job_ids(&json, head_sha, job_name)?;
 
         let endpoint = format!("repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs");
+        // `--allow-escape-sequences` is required: `gh` otherwise refuses to
+        // print a log containing ANSI/terminal escape sequences (common in
+        // colored CI output), and `quorum_core::ci_digest::digest_job_log`
+        // is the sanitizer that strips them before the digest is built.
         let log_cmd = self
-            .build_gh_api_cmd(&["api", &endpoint], repo_dir)
-            .map_err(CiDigestFetchError::Credentials)?;
+            .build_gh_api_cmd(&["api", &endpoint, "--allow-escape-sequences"], repo_dir)
+            .map_err(CiDigestFetchError::GhNotRun)?;
         let log = run_gh_bounded(log_cmd, deadline, timeout, |stdout| {
             quorum_core::ci_digest::digest_job_log(std::io::BufReader::new(stdout))
         })?;
@@ -1207,7 +1204,7 @@ impl GhMergeExecutor {
     fn run_gh(&self, args: &[&str], repo_dir: &Path) -> MergeResult {
         match self.build_gh_cmd(args, repo_dir) {
             Ok(cmd) => run_merge_command(cmd),
-            Err(error) => credential_failure(&error),
+            Err(error) => gh_not_run_failure(&error),
         }
     }
 
@@ -1241,7 +1238,7 @@ impl GhMergeExecutor {
             repo_dir,
         ) {
             Ok(cmd) => run_merge_command(cmd),
-            Err(error) => credential_failure(&error),
+            Err(error) => gh_not_run_failure(&error),
         }
     }
 
@@ -1295,27 +1292,15 @@ impl GhMergeExecutor {
 
     /// Build the `gh repo view` command for the repository default-branch lookup.
     ///
-    /// `gh repo view` takes the repo *positionally* and has no `-R` flag, so it
-    /// cannot route through `build_gh_cmd` (which appends `-R <nwo>` and fails with
-    /// `unknown shorthand flag: 'R' in -R`). This replicates `build_gh_cmd`'s token +
-    /// cwd behavior, with the only difference being the slug is passed positionally.
+    /// `gh repo view` takes the repo *positionally* and has no `-R` flag;
+    /// [`GhCommand`] inserts the configured slug positionally for the `repo`
+    /// group (`gh repo view owner/name --json defaultBranchRef`). `repo_dir` is
+    /// never consulted.
     fn repo_view_default_branch_cmd(
         &self,
-        repo_dir: &Path,
-    ) -> std::result::Result<Command, GithubCredentialError> {
-        let token = self.credentials.token()?;
-        let mut cmd = Command::new(&self.gh_program);
-        cmd.args(["repo", "view"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0");
-        if let Some(ref nwo) = self.gh_repo {
-            cmd.arg(nwo);
-        } else {
-            cmd.current_dir(repo_dir);
-        }
-        cmd.args(["--json", "defaultBranchRef"]);
-        token.apply_to_command(&mut cmd);
-        Ok(cmd)
+        _repo_dir: &Path,
+    ) -> std::result::Result<Command, GhCommandError> {
+        self.gh_command(&["repo", "view", "--json", "defaultBranchRef"])
     }
 
     fn repository_default_branch(&self, repo_dir: &Path) -> Option<String> {
@@ -1384,38 +1369,26 @@ impl GhMergeExecutor {
 
     /// Build the identity probe: `gh api graphql` with the constant
     /// [`PR_IDENTITY_QUERY`] and only daemon-derived owner, name, and number
-    /// as variables. `gh api` rejects `-R`, so a configured slug travels as
-    /// raw `-f` strings; without one, `-F` expands gh's `{owner}`/`{repo}`
-    /// placeholders from `repo_dir`. The token is fetched first, so a source
-    /// failure spawns nothing.
+    /// as variables. `gh api` rejects `-R`, so the configured slug travels as
+    /// raw `-f` strings (and `GH_REPO`). A missing or malformed slug is an
+    /// error; `repo_dir` is never consulted. Any failure spawns nothing.
     fn identity_probe_cmd(
         &self,
         pr: i64,
         repo_dir: &Path,
-    ) -> std::result::Result<Command, GithubCredentialError> {
-        let token = self.credentials.token()?;
-        let mut cmd = Command::new(&self.gh_program);
-        cmd.args(["api", "graphql", "-f"])
-            .arg(format!("query={PR_IDENTITY_QUERY}"))
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0");
-        match self
-            .gh_repo
-            .as_deref()
-            .and_then(|slug| slug.split_once('/'))
-        {
-            Some((owner, name)) => {
-                cmd.args(["-f", &format!("owner={owner}")])
-                    .args(["-f", &format!("name={name}")]);
-            }
-            None => {
-                cmd.args(["-F", "owner={owner}", "-F", "name={repo}"])
-                    .current_dir(repo_dir);
-            }
-        }
-        cmd.args(["-F", &format!("number={pr}")]);
-        token.apply_to_command(&mut cmd);
-        Ok(cmd)
+    ) -> std::result::Result<Command, GhCommandError> {
+        let repo = GhRepo::parse(self.gh_repo.as_deref().ok_or(GhCommandError::MissingRepo)?)?;
+        let (owner, name) = repo.as_str().split_once('/').expect("GhRepo is owner/name");
+        let query = format!("query={PR_IDENTITY_QUERY}");
+        let owner = format!("owner={owner}");
+        let name = format!("name={name}");
+        let number = format!("number={pr}");
+        self.build_gh_api_cmd(
+            &[
+                "api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-F", &number,
+            ],
+            repo_dir,
+        )
     }
 
     /// Ask GitHub, with the merge credential, whether that credential's
@@ -2669,13 +2642,16 @@ impl MergeExecutor for CommandMergeExecutor {
         // query, so use the immutable repository object the fixture exposes
         // as its simulated merge witness. Production uses GhMergeExecutor and
         // must still obtain GitHub's real mergeCommit above.
-        let output = quorum_core::git::git_command("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(repo_dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()?;
+        let output = super::worktree::git_non_checkout_command(
+            "git",
+            super::worktree::repository_object_format(Some(repo_dir)),
+        )
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -2706,13 +2682,16 @@ impl MergeExecutor for CommandMergeExecutor {
     }
 
     fn head_sha(&self, _pr: i64, repo_dir: &Path) -> Option<String> {
-        let output = quorum_core::git::git_command("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(repo_dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()?;
+        let output = super::worktree::git_non_checkout_command(
+            "git",
+            super::worktree::repository_object_format(Some(repo_dir)),
+        )
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()?;
         if output.status.success() {
             Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
         } else {
@@ -2746,7 +2725,9 @@ impl MergeExecutor for CommandMergeExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github_credentials::{FakeCredentialSource, GithubToken};
+    use crate::github_credentials::{
+        FakeCredentialSource, GithubCredentialError, GithubOperation, GithubToken,
+    };
 
     fn checks_snapshot(head: &str, conclusion: &str) -> String {
         format!(
@@ -3058,7 +3039,7 @@ mod tests {
             Arc::new(LocalDefaultCredentialSource::new(Some(
                 std::path::PathBuf::from("/nonexistent/token"),
             ))),
-            None,
+            Some("owner/repo".into()),
         );
         let result = exec.merge(1, Path::new("/tmp"), &ctx);
         assert!(!result.success);
@@ -3550,7 +3531,7 @@ mod tests {
 
     fn fake_exec(secret: &str) -> (Arc<FakeCredentialSource>, GhMergeExecutor) {
         let source = Arc::new(FakeCredentialSource::token(secret));
-        let exec = gh_exec(source.clone(), None);
+        let exec = gh_exec(source.clone(), Some("owner/repo".into()));
         (source, exec)
     }
 
@@ -3573,15 +3554,19 @@ mod tests {
             Arc::new(LocalDefaultCredentialSource::new(Some(
                 std::path::PathBuf::from("/nonexistent/path/token"),
             ))),
-            None,
+            Some("owner/repo".into()),
         );
         assert!(matches!(
             exec.build_gh_cmd(&["pr", "view", "1"], Path::new("/tmp")),
-            Err(GithubCredentialError::TokenFileUnreadable { .. })
+            Err(GhCommandError::Credential(
+                GithubCredentialError::TokenFileUnreadable { .. }
+            ))
         ));
         assert!(matches!(
             exec.repo_view_default_branch_cmd(Path::new("/tmp")),
-            Err(GithubCredentialError::TokenFileUnreadable { .. })
+            Err(GhCommandError::Credential(
+                GithubCredentialError::TokenFileUnreadable { .. }
+            ))
         ));
     }
 
@@ -3592,7 +3577,7 @@ mod tests {
         std::fs::write(&token_path, "  my-secret-token \n").unwrap();
         let exec = gh_exec(
             Arc::new(LocalDefaultCredentialSource::new(Some(token_path.clone()))),
-            None,
+            Some("owner/repo".into()),
         );
         let cmd = exec
             .build_gh_cmd(&["pr", "view", "1"], Path::new("/tmp"))
@@ -3639,11 +3624,15 @@ mod tests {
         let exec = gh_exec(source.clone(), Some("owner/repo".into()));
         assert!(matches!(
             exec.build_gh_cmd(&["pr", "view", "1"], Path::new("/tmp")),
-            Err(GithubCredentialError::LookupTimedOut { .. })
+            Err(GhCommandError::Credential(
+                GithubCredentialError::LookupTimedOut { .. }
+            ))
         ));
         assert!(matches!(
             exec.repo_view_default_branch_cmd(Path::new("/tmp")),
-            Err(GithubCredentialError::LookupTimedOut { .. })
+            Err(GhCommandError::Credential(
+                GithubCredentialError::LookupTimedOut { .. }
+            ))
         ));
 
         let run = exec.run_gh(&["pr", "ready", "1"], Path::new("/tmp"));
@@ -3707,7 +3696,7 @@ mod tests {
         let error = GithubCredentialError::LookupFailed {
             reason: "gh exited with exit status: 1".into(),
         };
-        let rendered = credential_failure(&error);
+        let rendered = gh_not_run_failure(&GhCommandError::Credential(error));
         assert!(!rendered.message.contains(SECRET));
         assert!(!format!("{rendered:?}").contains(SECRET));
     }
@@ -3717,7 +3706,10 @@ mod tests {
         const SECRET: &str = "ghs_shared_source";
         let (source, exec) = fake_exec(SECRET);
         let shared = MergeExecutor::github_credentials(&exec);
-        assert_eq!(shared.token().unwrap().expose_secret(), SECRET);
+        assert_eq!(
+            shared.token(GithubOperation::Api).unwrap().expose_secret(),
+            SECRET
+        );
         assert_eq!(
             source.calls(),
             1,
@@ -3733,7 +3725,7 @@ mod tests {
         };
         let default: Arc<dyn GithubCredentialSource> = command.github_credentials();
         assert_eq!(
-            default.token().unwrap().expose_secret(),
+            default.token(GithubOperation::Api).unwrap().expose_secret(),
             "test-fixture-token"
         );
     }
@@ -3769,22 +3761,136 @@ mod tests {
         );
     }
 
-    /// With no configured slug the command falls back to running in `repo_dir`
-    /// (no positional slug), matching `build_gh_cmd`'s cwd fallback.
+    /// With no (or a malformed) configured slug every builder is an error:
+    /// there is no fallback to running `gh` in `repo_dir`, and no token is
+    /// fetched for a child that is never built.
     #[test]
-    fn repo_view_default_branch_falls_back_to_cwd_without_slug() {
-        let (_, exec) = fake_exec("t");
+    fn gh_builders_refuse_missing_or_malformed_slug_without_repo_dir_fallback() {
         let repo_dir = Path::new("/tmp/some-repo");
-        let cmd = exec.repo_view_default_branch_cmd(repo_dir).unwrap();
-        assert_eq!(
-            cmd.get_current_dir(),
-            Some(repo_dir),
-            "no-slug lookup must run in repo_dir",
-        );
+        for (slug, missing) in [(None, true), (Some(""), true), (Some("not-a-slug"), false)] {
+            let (source, mut exec) = fake_exec("t");
+            exec.gh_repo = slug.map(str::to_owned);
+            let results = [
+                exec.build_gh_cmd(&["pr", "view", "1"], repo_dir),
+                exec.build_gh_api_cmd(&["api", "repos/{owner}/{repo}/pulls/1"], repo_dir),
+                exec.repo_view_default_branch_cmd(repo_dir),
+                exec.identity_probe_cmd(1, repo_dir),
+            ];
+            for result in results {
+                match result {
+                    Err(GhCommandError::MissingRepo) => assert!(missing, "{slug:?}"),
+                    Err(GhCommandError::InvalidRepo { .. }) => assert!(!missing, "{slug:?}"),
+                    other => panic!("{slug:?} must not build a gh child: {other:?}"),
+                }
+            }
+            assert_eq!(source.calls(), 0, "no token fetched for {slug:?}");
+            let run = exec.run_gh(&["pr", "ready", "1"], repo_dir);
+            assert!(!run.success);
+            assert_eq!(run.failure_kind, Some(MergeFailureKind::PolicyBlocked));
+            assert!(run.message.contains("repository"), "{}", run.message);
+        }
+    }
 
-        let argv = repo_view_argv(&exec, repo_dir);
-        assert_eq!(argv, vec!["repo", "view", "--json", "defaultBranchRef"]);
-        assert!(!argv.iter().any(|a| a == "-R"));
+    /// Every GhMergeExecutor `gh` child (merge, review, pr view, run list,
+    /// repo view default branch, api) runs from the process empty directory
+    /// with the configured repository, whatever `repo_dir` is passed. The
+    /// `repo_dir` passed here carries a planted decoy `remote.origin.url`; the
+    /// test process's own cwd (the daemon-cwd stand-in) is this checkout, with
+    /// a real origin remote. The fake gh then asks git, as gh would, for the
+    /// repository and its remote: neither may be found.
+    #[cfg(unix)]
+    #[test]
+    fn every_gh_child_runs_in_empty_dir_with_configured_repo_despite_decoy_remotes() {
+        use super::super::hostile_git::{git, plant_repo_dir, write_executable, Tripwire};
+        use crate::github_credentials::fake_gh::FakeGhRecorder;
+        const SECRET: &str = "ghs_recorder_secret";
+        const REPO: &str = "owner/repo";
+
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tripwire = Tripwire::new(&root);
+        let repo_dir = root.join("repo");
+        git(&root, &["init", "-q", repo_dir.to_str().unwrap()]);
+        plant_repo_dir(&repo_dir.join(".git"), &tripwire);
+
+        let recorder = FakeGhRecorder::with_tail(
+            "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n\
+             git rev-parse --git-dir > \"$call/discover\" 2>&1\n\
+             git config --get remote.origin.url > \"$call/remote\" 2>&1\n\
+             echo $? > \"$call/remote-status\"\nexit 0",
+        );
+        let wrapper = root.join("bin/gh");
+        write_executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec /bin/sh '{}' \"$@\"\n",
+                recorder.script().display()
+            ),
+        );
+        let (_, mut exec) = fake_exec(SECRET);
+        exec.gh_repo = Some(REPO.into());
+        exec.gh_program = wrapper;
+
+        let ctx = test_ctx();
+        let dir = repo_dir.as_path();
+        exec.merge(1, dir, &ctx);
+        exec.run_gh(&["pr", "merge", "1", "--merge"], dir);
+        exec.run_gh(&["pr", "review", "1", "--comment", "--body", "x"], dir);
+        exec.ensure_changes_requested(1, dir, "body");
+        exec.approve_exact_head(1, dir, "abc123", "approve");
+        let _ = exec.live_head_sha(1, dir);
+        exec.merge_commit_status(1, dir);
+        exec.repository_default_branch(dir);
+        exec.check_default_branch_ci(dir, "main");
+        exec.check_required_jobs(1, dir, &["ci".to_string()]);
+
+        let empty = quorum_core::git::process_empty_dir().unwrap();
+        let empty_cwd = std::fs::canonicalize(empty.path()).unwrap();
+        let git_dir = empty.git_dir();
+        let calls = recorder.calls();
+        let mut groups = std::collections::BTreeSet::new();
+        for call in &calls {
+            let argv = &call.argv;
+            groups.insert(format!("{} {}", argv[0], argv[1]));
+            assert_eq!(call.cwd, empty_cwd, "{argv:?}");
+            assert_eq!(call.env("GIT_DIR"), Some(git_dir.to_str().unwrap()));
+            assert!(!git_dir.exists(), "GIT_DIR must not exist");
+            assert_eq!(call.env("GH_REPO"), Some(REPO), "{argv:?}");
+            assert_eq!(call.env("GH_TOKEN"), Some(SECRET), "{argv:?}");
+            match argv[0].as_str() {
+                "api" => assert!(
+                    !argv.iter().any(|a| a == "--repo" || a.starts_with("-R")),
+                    "gh api rejects --repo: {argv:?}"
+                ),
+                "repo" => assert_eq!(argv[2], REPO, "{argv:?}"),
+                _ => assert_eq!(argv[2..4], ["--repo", REPO], "{argv:?}"),
+            }
+            let discover = call.artifact("discover").unwrap();
+            assert!(
+                discover.contains("not a git repository"),
+                "git discovered a repository: {discover}"
+            );
+            let remote = call.artifact("remote").unwrap();
+            assert_ne!(call.artifact("remote-status").unwrap().trim(), "0");
+            assert!(!remote.contains("ext::"), "decoy remote reached: {remote}");
+        }
+        for group in [
+            "pr merge",
+            "pr review",
+            "pr view",
+            "run list",
+            "repo view",
+            "api graphql",
+        ] {
+            assert!(groups.contains(group), "{group} not exercised: {groups:?}");
+        }
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.argv[0] == "api" && c.argv[1].ends_with("/reviews")),
+            "REST api child not exercised"
+        );
+        tripwire.assert_empty();
     }
 
     #[test]
@@ -4079,7 +4185,6 @@ mod tests {
     #[cfg(unix)]
     impl FakeGh {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().display().to_string();
             let script = format!(
@@ -4119,8 +4224,7 @@ exit "$code"
 "#
             );
             let program = dir.path().join("fake-gh");
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_executable(&program, script);
             Self { dir, program }
         }
 
@@ -4233,20 +4337,17 @@ exit "$code"
 
     #[cfg(unix)]
     #[test]
-    fn identity_probe_without_slug_uses_placeholders_in_repo_dir() {
+    fn identity_probe_without_slug_spawns_nothing() {
         let gh = FakeGh::new();
-        gh.respond("probe", &probe_json("false", "null"), 0);
+        gh.respond("probe", &probe_json("true", "null"), 0);
         let exec = gh.exec(Arc::new(FakeCredentialSource::token("t")), None);
         let repo_dir = tempfile::tempdir().unwrap();
-        let cmd = exec.identity_probe_cmd(7, repo_dir.path()).unwrap();
-        assert_eq!(cmd.get_current_dir(), Some(repo_dir.path()));
-
-        let identity = exec.probe_pr_identity(7, repo_dir.path());
-        assert!(!is_one_identity(identity.as_ref()), "{identity:?}");
-        assert_eq!(
-            gh.calls()[0].argv[4..],
-            ["-F", "owner={owner}", "-F", "name={repo}", "-F", "number=7"]
-        );
+        assert!(matches!(
+            exec.identity_probe_cmd(7, repo_dir.path()),
+            Err(GhCommandError::MissingRepo)
+        ));
+        assert_eq!(exec.probe_pr_identity(7, repo_dir.path()), None);
+        assert!(gh.calls().is_empty(), "no gh child may spawn");
     }
 
     #[cfg(unix)]
@@ -4296,7 +4397,9 @@ exit "$code"
         );
         assert!(matches!(
             exec.identity_probe_cmd(1, Path::new("/tmp")),
-            Err(GithubCredentialError::TokenFileUnreadable { .. })
+            Err(GhCommandError::Credential(
+                GithubCredentialError::TokenFileUnreadable { .. }
+            ))
         ));
         assert_eq!(exec.probe_pr_identity(1, Path::new("/tmp")), None);
         assert_eq!(exec.live_review_decision(1, Path::new("/tmp")), None);
@@ -4351,18 +4454,26 @@ exit "$code"
         }
         assert_eq!(
             calls[0].argv,
-            ["pr", "view", "5", "--json", "reviewDecision", "-R", "o/r"]
+            [
+                "pr",
+                "view",
+                "--repo",
+                "o/r",
+                "5",
+                "--json",
+                "reviewDecision"
+            ]
         );
         assert_eq!(
             calls[2].argv,
             [
                 "pr",
                 "view",
+                "--repo",
+                "o/r",
                 "5",
                 "--json",
-                "reviews,headRefOid",
-                "-R",
-                "o/r"
+                "reviews,headRefOid"
             ]
         );
         assert_eq!(calls[3].argv[..2], ["pr", "review"]);
@@ -4476,19 +4587,63 @@ exit "$code"
             [
                 "pr",
                 "view",
+                "--repo",
+                "owner/repo",
                 "9",
                 "--json",
-                "statusCheckRollup,headRefOid",
-                "-R",
-                "owner/repo"
+                "statusCheckRollup,headRefOid"
             ]
         );
         assert_eq!(
             calls[1].argv,
-            ["api", "repos/{owner}/{repo}/actions/jobs/888/logs"]
+            [
+                "api",
+                "repos/{owner}/{repo}/actions/jobs/888/logs",
+                "--allow-escape-sequences"
+            ]
         );
         assert_eq!(calls[1].gh_repo_env, "owner/repo", "repo via GH_REPO");
         assert_no_repo_flag_or_secret(&calls);
+    }
+
+    /// `gh api` with `--allow-escape-sequences` can print a raw log with
+    /// CSI/OSC sequences (real colored CI output); the digest built from it
+    /// must carry the log's error lines and no ESC (0x1b) byte.
+    #[cfg(unix)]
+    #[test]
+    fn fetch_failed_job_digest_strips_escape_sequences_from_colored_logs() {
+        let (gh, exec) = digest_fixture(Some("owner/repo"));
+        gh.respond(
+            "rollup",
+            &rollup_json(
+                DIGEST_HEAD,
+                Some("https://github.com/owner/repo/actions/runs/777/job/888"),
+            ),
+            0,
+        );
+        gh.respond(
+            "logs",
+            "2026-01-01T00:00:00.0000000Z \x1b[31merror[E0308]: mismatched types\x1b[0m\n\
+             2026-01-01T00:00:00.0000000Z \x1b]8;;https://x\x07##[error]Process completed with exit code 1.\x1b]8;;\x1b\\\n",
+            0,
+        );
+
+        let fetched = exec
+            .fetch_failed_job_digest(9, Path::new("/tmp"), DIGEST_HEAD, "container")
+            .unwrap();
+        let rendered = quorum_core::ci_digest::render_digest(
+            &fetched.digest,
+            "container",
+            fetched.run_id,
+            fetched.job_id,
+        );
+        assert!(rendered.contains("mismatched types"), "{rendered}");
+        assert!(
+            rendered.contains("Process completed with exit code 1."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('\u{1b}'), "{rendered}");
+        assert!(!rendered.contains('\u{9b}'), "{rendered}");
     }
 
     #[cfg(unix)]
@@ -4514,7 +4669,7 @@ exit "$code"
             ),
         ];
         for (stderr, expected) in cases {
-            let (gh, exec) = digest_fixture(None);
+            let (gh, exec) = digest_fixture(Some("o/r"));
             gh.respond(
                 "rollup",
                 &rollup_json(
@@ -4534,7 +4689,7 @@ exit "$code"
             }
             let calls = gh.calls();
             assert_eq!(calls.len(), 2);
-            assert_eq!(calls[1].gh_repo_env, "", "no GH_REPO without a slug");
+            assert_eq!(calls[1].gh_repo_env, "o/r", "gh api takes GH_REPO");
             assert_no_repo_flag_or_secret(&calls);
         }
     }
@@ -4732,12 +4887,12 @@ exit "$code"
         [
             "pr",
             "review",
+            "--repo",
+            "o/r",
             "9",
             "--request-changes",
             "--body",
             body,
-            "-R",
-            "o/r",
         ]
         .map(str::to_owned)
         .to_vec()
@@ -4808,12 +4963,12 @@ exit "$code"
             vec![[
                 "pr",
                 "review",
+                "--repo",
+                "o/r",
                 "9",
                 "--comment",
                 "--body",
-                &marked,
-                "-R",
-                "o/r"
+                &marked
             ]
             .map(str::to_owned)
             .to_vec()]
@@ -4831,7 +4986,7 @@ exit "$code"
         assert!(!exec.ensure_changes_requested(9, Path::new("/tmp"), "fix it"));
         let reviews = review_calls(&gh);
         assert_eq!(reviews.len(), 1);
-        assert_eq!(reviews[0][3], "--comment");
+        assert_eq!(reviews[0][5], "--comment");
 
         // An unreadable head posts nothing.
         let (gh, exec) = changes_gh();
@@ -4850,7 +5005,7 @@ exit "$code"
         gh.respond("probe", &probe_json("true", "null"), 0);
         gh.respond("reviews", &reviews_at("head1", &[]), 0);
         assert!(exec.ensure_changes_requested(9, Path::new("/tmp"), "fix it"));
-        let posted = review_calls(&gh)[0][5].clone();
+        let posted = review_calls(&gh)[0][7].clone();
         gh.respond(
             "reviews",
             &reviews_at("head1", &[("COMMENTED", "head1", &posted)]),
@@ -4876,7 +5031,7 @@ exit "$code"
         assert!(exec.ensure_changes_requested(9, Path::new("/tmp"), "fix it"));
         let reviews = review_calls(&gh);
         assert_eq!(reviews.len(), 1);
-        assert!(reviews[0][5].ends_with(&verdict_marker(VerdictKind::Changes, "head2")));
+        assert!(reviews[0][7].ends_with(&verdict_marker(VerdictKind::Changes, "head2")));
     }
 
     /// Negative case 10: a current-head comment quoting another head's
@@ -4900,7 +5055,7 @@ exit "$code"
             assert!(exec.ensure_changes_requested(9, Path::new("/tmp"), "fix it"));
             let reviews = review_calls(&gh);
             assert_eq!(reviews.len(), 1, "{body}");
-            assert!(reviews[0][5].ends_with(&verdict_marker(VerdictKind::Changes, "head1")));
+            assert!(reviews[0][7].ends_with(&verdict_marker(VerdictKind::Changes, "head1")));
         }
     }
 
@@ -4970,13 +5125,13 @@ exit "$code"
         [
             "pr",
             "merge",
+            "--repo",
+            "o/r",
             "1",
             "--merge",
             "--delete-branch",
             "--match-head-commit",
             "abc123",
-            "-R",
-            "o/r",
         ]
         .map(String::from)
         .to_vec()
@@ -4991,12 +5146,12 @@ exit "$code"
         [
             "pr",
             "review",
+            "--repo",
+            "o/r",
             "1",
             "--approve",
             "--body",
             &body,
-            "-R",
-            "o/r",
         ]
         .map(String::from)
         .to_vec()
@@ -5373,10 +5528,13 @@ exit "$code"
         let reviews = calls_for(&calls, "review");
         assert_eq!(reviews.len(), 1);
         let comment = &reviews[0];
-        assert_eq!(comment[..5], ["pr", "review", "1", "--comment", "--body"]);
-        assert_eq!(comment[6..], ["-R", "o/r"]);
+        assert_eq!(
+            comment[..7],
+            ["pr", "review", "--repo", "o/r", "1", "--comment", "--body"]
+        );
+        assert_eq!(comment.len(), 8, "{comment:?}");
         assert!(!comment.iter().any(|a| a == "--approve"));
-        let body = &comment[5];
+        let body = &comment[7];
         assert!(
             body.contains("Rev-1") && body.contains("task #99"),
             "{body}"
@@ -5558,10 +5716,13 @@ exit "$code"
     }
 
     impl GithubCredentialSource for CountdownSource {
-        fn token(&self) -> std::result::Result<GithubToken, GithubCredentialError> {
+        fn token(
+            &self,
+            op: GithubOperation,
+        ) -> std::result::Result<GithubToken, GithubCredentialError> {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n < self.ok {
-                FakeCredentialSource::token(MERGE_SECRET).token()
+                FakeCredentialSource::token(MERGE_SECRET).token(op)
             } else {
                 Err(GithubCredentialError::LookupTimedOut {
                     timeout: Duration::from_secs(10),
