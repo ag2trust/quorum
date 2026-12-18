@@ -14,6 +14,7 @@ pub mod cleanup;
 pub mod clone_collect;
 #[cfg(unix)]
 pub mod clone_delivery;
+mod clone_publish;
 #[allow(dead_code)]
 pub mod codex_agent;
 #[allow(dead_code)]
