@@ -41,6 +41,12 @@ jobs:
     name: test
     needs: [fmt, clippy, shell-tests]
     runs-on: ubuntu-latest
+    # Plain logs keep failure excerpts readable by escape-rejecting tools.
+    env:
+      CARGO_TERM_COLOR: never
+      RUSTUP_TERM_COLOR: never
+      NO_COLOR: "1"
+      TERM: dumb
     steps:
       - uses: actions/checkout@v4
       # `quorum serve` resolves its merge commit identity at startup and
@@ -56,14 +62,19 @@ jobs:
       # this expensive gate from running after an early mechanical failure. A
       # merge-checks fixture exercises the minimum 30-second polling interval,
       # so its binary needs headroom for that bounded wait on CI runners.
-      - run: >-
+      # ESC and other C0 controls (except tab/newline) in test output are
+      # rendered visibly; `shell: bash` keeps pipefail, so the gate's status
+      # survives the filter.
+      - shell: bash
+        run: >-
           scripts/preflight/timing.sh
           --skip-fmt
           --skip-clippy
           --test-jobs 2
           --test-threads 2
           --test-timeout-secs 210
-          --out target/ci-test-timing
+          --out target/ci-test-timing 2>&1
+          | LC_ALL=C sed -e 's/\x1b/<ESC>/g' -e 's/[\x01-\x08\x0b-\x1a\x1c-\x1f\x7f]/<CTL>/g'
 
   # Every hostile-git suite (quorum/tests/hostile_git_*.rs, discovered by
   # convention) on the git floor. The `test` job runs the same suites on the
