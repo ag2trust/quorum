@@ -238,6 +238,11 @@ fi
             &names.to_string_lossy(),
             "--exit-when-gone",
             &sentinel_path,
+            // Every fixture in this file stands in for GitHub with a local
+            // `file://` origin; the hidden test seam keeps that compatible
+            // with the startup check that otherwise refuses a non-https push
+            // URL once github_credential_command is configured.
+            "--allow-file-credential-remote",
         ]
         .into_iter()
         .map(|s| s.to_string())
@@ -803,6 +808,65 @@ fn credential_command_config_conflicts_exit_2() {
         assert!(
             lines.iter().any(|line| line.contains(needle)),
             "{needle}: {lines:?}"
+        );
+    }
+    assert_eq!(assert_issuer_calls_end_with_pr(tools.path()), 0);
+}
+
+/// Set `remote_url` in the scaffolded serve config, overriding any prior
+/// value (top-level keys must precede its tables).
+fn configure_remote_url(home: &std::path::Path, remote_url: &str) {
+    let path = home.join("serve").join("test__repo.toml");
+    let scaffold = std::fs::read_to_string(&path).unwrap();
+    let scaffold: String = scaffold
+        .lines()
+        .filter(|line| !line.starts_with("remote_url ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(
+        &path,
+        format!("remote_url = \"{remote_url}\"\n{scaffold}\n"),
+    )
+    .unwrap();
+}
+
+/// A `github_credential_command`'s token is an HTTP bearer token: it cannot
+/// authenticate `ssh://` or scp-like (`user@host:path`) remotes, so those are
+/// a startup error (exit 2), and the hidden `--allow-file-credential-remote`
+/// test seam (every other test in this file relies on it for its `file://`
+/// fixture) does not widen to cover them.
+#[cfg(unix)]
+#[test]
+fn credential_command_with_non_https_remote_exits_2() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let names_file = init_fixture(home.path(), repo_dir.path());
+    let issuer = write_issuer(tools.path(), "issuer", "echo unused");
+    configure_credential_command(home.path(), &issuer);
+
+    for remote_url in [
+        "ssh://git@example.invalid/owner/repo.git",
+        "git@example.invalid:owner/repo.git",
+    ] {
+        configure_remote_url(home.path(), remote_url);
+        let mut handle = ServeHandle::start(
+            home.path(),
+            repo_dir.path(),
+            wt_base.path(),
+            &names_file,
+            "",
+            &["--self-update-drain", "--self-repo", "test-owner/test-repo"],
+        );
+        let status = handle.wait_exit(15).expect("serve did not exit");
+        let (lines, _) = handle.stop_and_collect();
+        assert_eq!(status.code(), Some(2), "{remote_url}: {lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("github_credential_command") && line.contains("https")),
+            "{remote_url}: {lines:?}"
         );
     }
     assert_eq!(assert_issuer_calls_end_with_pr(tools.path()), 0);

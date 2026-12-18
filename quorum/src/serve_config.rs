@@ -833,6 +833,45 @@ pub fn resolve_push_url(
     Ok(PushUrl { url, source })
 }
 
+/// Reject a push URL a `github_credential_command`'s token cannot
+/// authenticate. The command issues an HTTP bearer token, which only
+/// `https://` carries; `ssh://`, scp-like, and `file://` transports have no
+/// place for it. `file://` stays reachable when `allow_file_credential_remote`
+/// is set — the test harness's seam for fixtures that stand in for GitHub
+/// with a local bare repository, since those have no other way to exercise
+/// the command's wiring without a real GitHub remote. No seam exists for
+/// `ssh://` or scp-like: nothing in this repository needs one. A no-op when
+/// `credential_command_configured` is false, so local default behavior
+/// (no `github_credential_command`) is unchanged.
+pub fn validate_credential_command_push_url(
+    push_url: &PushUrl,
+    credential_command_configured: bool,
+    allow_file_credential_remote: bool,
+) -> Result<()> {
+    use quorum_core::private_repo::RemoteScheme;
+    if !credential_command_configured {
+        return Ok(());
+    }
+    let scheme = push_url.url.scheme();
+    if scheme == RemoteScheme::Https {
+        return Ok(());
+    }
+    if scheme == RemoteScheme::File && allow_file_credential_remote {
+        return Ok(());
+    }
+    let scheme_desc = match scheme {
+        RemoteScheme::Https => unreachable!(),
+        RemoteScheme::Ssh => "ssh://",
+        RemoteScheme::ScpLike => "scp-like (user@host:path)",
+        RemoteScheme::File => "file://",
+    };
+    Err(QuorumError::Usage(format!(
+        "github_credential_command is configured, but the push URL ({}) is {scheme_desc}, not \
+         https://; a command-issued token cannot authenticate that remote",
+        push_url.url.as_str(),
+    )))
+}
+
 /// Where the resolved daemon commit identity came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitIdentitySource {
@@ -4907,6 +4946,74 @@ worktree_base = "/tmp/wt"
         assert!(resolve_github_credential_command(&cfg, None)
             .unwrap()
             .is_none());
+    }
+
+    fn push_url_for(url: &str) -> PushUrl {
+        PushUrl {
+            url: quorum_core::private_repo::validate_remote_url(url).unwrap(),
+            source: "test",
+        }
+    }
+
+    #[test]
+    fn credential_command_push_url_check_is_a_noop_without_the_command() {
+        for url in [
+            "https://github.com/o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "file:///srv/git/r.git",
+        ] {
+            validate_credential_command_push_url(&push_url_for(url), false, false).unwrap();
+            validate_credential_command_push_url(&push_url_for(url), false, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn credential_command_push_url_check_accepts_https() {
+        validate_credential_command_push_url(
+            &push_url_for("https://github.com/o/r.git"),
+            true,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn credential_command_push_url_check_rejects_ssh_and_scp_like() {
+        for url in ["ssh://git@github.com/o/r.git", "git@github.com:o/r.git"] {
+            let err =
+                validate_credential_command_push_url(&push_url_for(url), true, false).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{url}: {err}");
+            assert!(
+                err.to_string().contains("github_credential_command"),
+                "{err}"
+            );
+            // The hidden test-only file:// seam does not widen to ssh/scp-like.
+            let err =
+                validate_credential_command_push_url(&push_url_for(url), true, true).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn credential_command_push_url_check_rejects_file_without_the_test_seam() {
+        let err = validate_credential_command_push_url(
+            &push_url_for("file:///srv/git/r.git"),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_command"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn credential_command_push_url_check_accepts_file_behind_the_test_seam() {
+        validate_credential_command_push_url(&push_url_for("file:///srv/git/r.git"), true, true)
+            .unwrap();
     }
 
     #[test]

@@ -337,7 +337,11 @@ then serves publication and merge: because the daemon authored the PR, it
 posts its verdict as a `COMMENT` review instead of a formal approval
 (one-identity mode). The command
 cannot be combined with `merge_token_file`; `quorum serve` exits 2 if both are
-set. Without `github_credential_command`, behavior is unchanged.
+set. With `github_credential_command` configured, the daemon's push URL must
+be `https://`: the issuer's token is a GitHub HTTP bearer token, which cannot
+authenticate an `ssh://`, scp-like (`user@host:path`), or `file://` remote, so
+`quorum serve` refuses one at startup (exit 2). Without
+`github_credential_command`, behavior is unchanged.
 
 ### Branch responsibilities for operators
 
