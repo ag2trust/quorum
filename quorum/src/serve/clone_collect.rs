@@ -93,8 +93,7 @@ pub(crate) fn collect_delivery(
         .join(OUTBOX_DIR_NAME)
         .join(BUNDLE_FILE_NAME);
     let dest = imports.join(format!("{run_id}.bundle"));
-    match crate::untrusted_fs::copy_capped_to_private(runs.as_fd(), &rel, max_bundle_bytes, &dest)
-    {
+    match crate::untrusted_fs::copy_capped_to_private(runs.as_fd(), &rel, max_bundle_bytes, &dest) {
         Ok(_) => CollectOutcome::Staged(dest),
         Err(e) => classify(e),
     }
