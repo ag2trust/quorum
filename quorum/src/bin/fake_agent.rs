@@ -23,6 +23,8 @@
 //!   then succeeds on subsequent turns. Used to test the daemon's error-refeed logic.
 //! - `FAKE_AGENT_REACT=<state>`: on turn 1, calls `quorum react --state <state>`
 //!   as a real subprocess before ending the turn (no submit).
+//! - `FAKE_AGENT_TMPDIR_PROBE=<path>`: on turn 1, writes a probe file in the
+//!   platform temp dir (`$TMPDIR`) and records that file's path in `<path>`.
 //! - `FAKE_AGENT_COMMIT_AND_EXIT=1`: on turn 1, appends a line to
 //!   `fake-agent.txt` in its working directory, commits it with `git` (the
 //!   repository's own identity, or `GIT_AUTHOR_*`/`GIT_COMMITTER_*`), emits the
@@ -385,6 +387,20 @@ fn commit_work(turn: u32) -> bool {
     run_git(&["add", "--", &path_str]) && run_git(&["commit", "-q", "-m", "fake-agent: commit"])
 }
 
+/// `FAKE_AGENT_TMPDIR_PROBE`: write a file through the platform temp dir
+/// (`$TMPDIR`), then publish its path to `report` by rename so a poller never
+/// reads a partial report.
+fn write_tmpdir_probe(report: &std::path::Path) {
+    let probe = std::env::temp_dir().join("fake-agent-tmpdir-probe");
+    if std::fs::write(&probe, b"probe").is_err() {
+        return;
+    }
+    let partial = report.with_extension("partial");
+    if std::fs::write(&partial, probe.as_os_str().as_encoded_bytes()).is_ok() {
+        let _ = std::fs::rename(&partial, report);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let bare = args.iter().any(|a| a == "--bare");
@@ -507,6 +523,11 @@ fn main() {
         if turn == 1 {
             if let Ok(state) = std::env::var("FAKE_AGENT_REACT") {
                 run_quorum_react(&state);
+            }
+        }
+        if turn == 1 {
+            if let Ok(report) = std::env::var("FAKE_AGENT_TMPDIR_PROBE") {
+                write_tmpdir_probe(std::path::Path::new(&report));
             }
         }
         if turn == 1 && commit_and_exit {

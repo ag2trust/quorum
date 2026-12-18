@@ -750,14 +750,55 @@ pub(crate) const MANAGED_RUN_REMOVED_ENV: &[&str] = &[
 /// global git config, so `git config --global` writes from the agent never
 /// reach the host file. Both are removed when this value drops; provider
 /// process wrappers hold it for the child's lifetime.
+///
+/// It also gives the child a run-private, owner-only scratch directory as
+/// `TMPDIR`, `TMP` and `TEMP`. Turn-oriented providers (Codex, Grok,
+/// external) respawn a process per turn within one run, each with its own
+/// `ManagedRunEnv`, so the scratch directory belongs to the run, not the
+/// process: every `ManagedRunEnv` applied to a command carrying the same run
+/// capability (`QUORUM_RUN_ID`) shares one directory, removed when the last
+/// of them drops. A command without a capability gets its own directory.
+///
+/// All three directories are created inside the daemon's registered
+/// run-scratch parent (`run_scratch::run_parent`), or the system temp dir
+/// outside `quorum serve`.
 #[derive(Debug)]
 pub(crate) struct ManagedRunEnv {
     gh_config: tempfile::TempDir,
     git_config: tempfile::TempDir,
+    /// A fresh directory until `apply` binds it to the run's shared one.
+    scratch: std::sync::Mutex<Arc<tempfile::TempDir>>,
 }
 
 /// File name of the run-private global git config inside its tempdir.
 const RUN_GIT_CONFIG_FILE: &str = "config";
+
+/// Environment names a managed child's temp-file APIs read for their scratch
+/// directory (`TMPDIR` on Unix; `TMP`/`TEMP` for tools that check those).
+const RUN_SCRATCH_ENV: &[&str] = &["TMPDIR", "TMP", "TEMP"];
+
+/// Scratch directories of live runs, keyed by run capability. Entries are
+/// weak: a directory lives exactly as long as some `ManagedRunEnv` of its run.
+/// Dead entries are pruned on every bind, so the map is bounded by live runs.
+static RUN_SCRATCH: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<std::ffi::OsString, std::sync::Weak<tempfile::TempDir>>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Create an owner-only (0700 at creation) directory inside `parent`, or the
+/// system temp dir when no run-scratch parent is registered.
+fn owner_only_tempdir(parent: Option<&Path>, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700));
+    match parent {
+        Some(parent) => builder.tempdir_in(parent),
+        None => builder.tempdir(),
+    }
+}
 
 impl ManagedRunEnv {
     pub(crate) fn create() -> std::io::Result<Self> {
@@ -769,19 +810,21 @@ impl ManagedRunEnv {
     fn create_seeded_from(
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> std::io::Result<Self> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        Self::create_in(super::run_scratch::run_parent(), env)
+    }
+
+    fn create_in(
+        parent: Option<&Path>,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         // Read the seed first: an unreadable host config fails the spawn
         // before anything run-private exists.
         let seed = host_global_git_config(&env)?;
-        // Owner-only at creation: no other local user may read or seed it.
-        let gh_config = tempfile::Builder::new()
-            .prefix("quorum-run-gh-config-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let git_config = tempfile::Builder::new()
-            .prefix("quorum-run-git-config-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+        // Owner-only at creation: no other local user may read or seed them.
+        let gh_config = owner_only_tempdir(parent, "quorum-run-gh-config-")?;
+        let git_config = owner_only_tempdir(parent, "quorum-run-git-config-")?;
+        let scratch = owner_only_tempdir(parent, "quorum-run-tmp-")?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -792,6 +835,7 @@ impl ManagedRunEnv {
         Ok(Self {
             gh_config,
             git_config,
+            scratch: std::sync::Mutex::new(Arc::new(scratch)),
         })
     }
 
@@ -804,10 +848,41 @@ impl ManagedRunEnv {
         self.git_config.path().join(RUN_GIT_CONFIG_FILE)
     }
 
+    /// Bind this value's scratch directory to the run `command` belongs to
+    /// and return its path. The first `ManagedRunEnv` of a run registers its
+    /// own directory; later ones adopt it while it is still alive, and their
+    /// unused fresh directory is removed.
+    fn bind_scratch(&self, command: &Command) -> PathBuf {
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let run = command
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == RUN_CAPABILITY_ENV)
+            .and_then(|(_, value)| value)
+            .filter(|value| !value.is_empty());
+        if let Some(run) = run {
+            let mut runs = RUN_SCRATCH
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runs.retain(|_, dir| dir.strong_count() > 0);
+            match runs.get(run).and_then(std::sync::Weak::upgrade) {
+                Some(shared) => *scratch = shared,
+                None => {
+                    runs.insert(run.to_os_string(), Arc::downgrade(&scratch));
+                }
+            }
+        }
+        scratch.path().to_path_buf()
+    }
+
     /// Apply the policy. Call this after the spec's environment and every
     /// provider-specific environment edit so nothing re-adds a removed value
-    /// or overrides the private `GH_CONFIG_DIR` / `GIT_CONFIG_GLOBAL`. The run
-    /// bearer and endpoint variables the agent MCP needs are left untouched.
+    /// or overrides the private `GH_CONFIG_DIR` / `GIT_CONFIG_GLOBAL` or the
+    /// run scratch `TMPDIR` / `TMP` / `TEMP`. The run bearer and endpoint
+    /// variables the agent MCP needs are left untouched.
     pub(crate) fn apply(&self, command: &mut Command) {
         for name in MANAGED_RUN_REMOVED_ENV {
             command.env_remove(name);
@@ -816,6 +891,10 @@ impl ManagedRunEnv {
         // Wins over any provider `HOME`/`XDG_CONFIG_HOME` remap (Grok): git
         // reads and writes only this file as its global config when set.
         command.env("GIT_CONFIG_GLOBAL", self.git_config_file());
+        let scratch = self.bind_scratch(command);
+        for name in RUN_SCRATCH_ENV {
+            command.env(name, &scratch);
+        }
     }
 }
 
@@ -3088,6 +3167,205 @@ mod tests {
             text.contains("not logged in"),
             "gh did not report not logged in: {text}"
         );
+    }
+
+    /// Run `script` under `/bin/sh` with `env` as the spec environment and
+    /// `run_env` applied last, as every provider spawn path does.
+    async fn sh_with_run_env(
+        run_env: &ManagedRunEnv,
+        env: &[(&str, &str)],
+        script: &str,
+    ) -> String {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        run_env.apply(&mut command);
+        let output = command.output().await.unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[tokio::test]
+    async fn managed_run_env_points_tmp_vars_at_private_scratch_removed_on_drop() {
+        let run = uuid::Uuid::new_v4().to_string();
+        let run_env = ManagedRunEnv::create().unwrap();
+        // Spec/provider values are overridden: `apply` runs last.
+        let stdout = sh_with_run_env(
+            &run_env,
+            &[
+                ("QUORUM_RUN_ID", &run),
+                ("TMPDIR", "/tmp"),
+                ("TMP", "/tmp"),
+                ("TEMP", "/tmp"),
+            ],
+            "printf '%s\\n%s\\n%s\\n' \"$TMPDIR\" \"$TMP\" \"$TEMP\"; \
+             printf data > \"$TMPDIR/child-file\"",
+        )
+        .await;
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "{stdout}");
+        assert!(lines.iter().all(|line| *line == lines[0]), "{stdout}");
+        let scratch = PathBuf::from(lines[0]);
+        assert_ne!(scratch, Path::new("/tmp"));
+        assert_ne!(scratch, std::env::temp_dir());
+        assert!(scratch.is_dir());
+        assert_eq!(mode_of(&scratch), 0o700, "scratch is not owner-only");
+        assert_ne!(scratch, run_env.gh_config_dir());
+        assert!(!scratch.starts_with(run_env.gh_config_dir()));
+        assert!(!run_env.git_config_file().starts_with(&scratch));
+        assert_eq!(std::fs::read(scratch.join("child-file")).unwrap(), b"data");
+
+        drop(run_env);
+        assert!(!scratch.exists(), "run scratch outlived its run");
+    }
+
+    /// Codex, Grok and external runs respawn a process (and `ManagedRunEnv`)
+    /// per turn under the same run capability; the next turn's process is
+    /// launched before the previous one is released (`feed_worker_turn`).
+    #[tokio::test]
+    async fn managed_run_env_scratch_spans_the_run_not_the_process() {
+        let run = uuid::Uuid::new_v4().to_string();
+        let other_run = uuid::Uuid::new_v4().to_string();
+        let print_and_write = "printf '%s' \"$TMPDIR\"; printf turn1 > \"$TMPDIR/carried\"";
+        let print = "printf '%s' \"$TMPDIR\"";
+
+        let first_turn = ManagedRunEnv::create().unwrap();
+        let scratch = PathBuf::from(
+            sh_with_run_env(&first_turn, &[("QUORUM_RUN_ID", &run)], print_and_write).await,
+        );
+        let second_turn = ManagedRunEnv::create().unwrap();
+        let read_back = sh_with_run_env(
+            &second_turn,
+            &[("QUORUM_RUN_ID", &run)],
+            "printf '%s|' \"$TMPDIR\"; cat \"$TMPDIR/carried\"",
+        )
+        .await;
+        assert_eq!(read_back, format!("{}|turn1", scratch.display()));
+
+        // Another run, and a launch without a capability, never share it.
+        let other = ManagedRunEnv::create().unwrap();
+        let other_scratch =
+            PathBuf::from(sh_with_run_env(&other, &[("QUORUM_RUN_ID", &other_run)], print).await);
+        let anonymous = ManagedRunEnv::create().unwrap();
+        let anonymous_scratch = PathBuf::from(sh_with_run_env(&anonymous, &[], print).await);
+        assert_ne!(other_scratch, scratch);
+        assert_ne!(anonymous_scratch, scratch);
+        assert_ne!(anonymous_scratch, other_scratch);
+
+        // Releasing the previous turn's process keeps the run's directory.
+        drop(first_turn);
+        assert!(scratch.join("carried").is_file());
+        assert_eq!(mode_of(&scratch), 0o700);
+        // The last holder of the run removes it; a later launch under the
+        // same capability starts from a fresh directory.
+        drop(second_turn);
+        assert!(!scratch.exists(), "run scratch outlived its run");
+        let later = ManagedRunEnv::create().unwrap();
+        let later_scratch =
+            PathBuf::from(sh_with_run_env(&later, &[("QUORUM_RUN_ID", &run)], print).await);
+        assert_ne!(later_scratch, scratch);
+        assert!(other_scratch.is_dir() && anonymous_scratch.is_dir());
+        drop((other, anonymous, later));
+        assert!(!other_scratch.exists() && !anonymous_scratch.exists());
+        assert!(!later_scratch.exists());
+    }
+
+    #[tokio::test]
+    async fn managed_run_env_creates_every_run_dir_inside_the_registered_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        let run_env = ManagedRunEnv::create_in(Some(parent.path()), env_map(&[])).unwrap();
+        let scratch =
+            PathBuf::from(sh_with_run_env(&run_env, &[], "printf '%s' \"$TMPDIR\"").await);
+        let gh_config = run_env.gh_config_dir().to_path_buf();
+        let git_config = run_env.git_config_file().parent().unwrap().to_path_buf();
+        for dir in [&scratch, &gh_config, &git_config] {
+            assert_eq!(dir.parent(), Some(parent.path()), "{}", dir.display());
+            assert_eq!(mode_of(dir), 0o700, "{}", dir.display());
+        }
+        drop(run_env);
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    /// Real-binary boundary: the provider child resolves its temp dir from
+    /// `TMPDIR` and writes there; ending the run removes the directory.
+    #[tokio::test]
+    async fn fake_agent_writes_into_run_scratch_removed_when_the_run_ends() {
+        let fake = crate::serve::collector::package_bin("fake-agent");
+        let fake = fake.to_str().unwrap().to_string();
+        let worktree = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let report = reports.path().join("probe-path");
+        let environment = vec![(
+            "FAKE_AGENT_TMPDIR_PROBE".to_string(),
+            report.to_str().unwrap().to_string(),
+        )];
+        let proc = RunnerProc::launch(
+            &LaunchRequest {
+                workspace: RunWorkspace::LINKED_WORKTREE,
+                runner: AgentKind::Claude,
+                model: "claude-sonnet-5",
+                effort: "high",
+                worktree: worktree.path(),
+                prompt: "write scratch",
+                environment: &environment,
+                mode: LaunchMode::Restricted,
+                continuation_id: None,
+                managed: None,
+            },
+            &AdapterConfig {
+                executable: Some(&fake),
+                claude_bare: true,
+                claude_allowed_tools: "Bash,Read",
+                codex_sandbox: "danger-full-access",
+                grok: Default::default(),
+                external: None,
+            },
+        )
+        .await
+        .unwrap();
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Ok(path) = std::fs::read_to_string(&report) {
+                    return PathBuf::from(path);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake_agent did not report its TMPDIR probe");
+        assert_eq!(std::fs::read(&probe).unwrap(), b"probe");
+        let scratch = probe.parent().unwrap().to_path_buf();
+        assert_ne!(scratch, std::env::temp_dir());
+        assert!(
+            scratch
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("quorum-run-tmp-"),
+            "{}",
+            scratch.display()
+        );
+        assert_eq!(mode_of(&scratch), 0o700);
+
+        proc.kill_and_reap().await;
+        assert!(!scratch.exists(), "run scratch outlived its run");
     }
 
     fn managed_environment() -> Vec<(String, String)> {
