@@ -145,6 +145,10 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by ManagedRunEnv run-dir creation")
+    )]
     fn get(&self) -> Option<&Path> {
         self.0.get().map(PathBuf::as_path)
     }
@@ -158,6 +162,10 @@ pub fn register(parent: PathBuf) -> Result<()> {
 }
 
 /// The registered run-scratch parent, or `None` outside `quorum serve`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by ManagedRunEnv run-dir creation")
+)]
 pub fn run_parent() -> Option<&'static Path> {
     RUN_PARENT.get()
 }
