@@ -176,7 +176,11 @@ fn bundle_symlinked_to_the_db_is_unsafe_and_the_db_never_reaches_imports() {
     // Every run's bundle was the link to the DB, and no staged file holds
     // the DB's bytes (its SQLite header included).
     for bundle in scene.tamper.applied() {
-        assert_eq!(std::fs::read_link(&bundle).ok(), None, "the run directory was not removed");
+        assert_eq!(
+            std::fs::read_link(&bundle).ok(),
+            None,
+            "the run directory was not removed"
+        );
     }
     let db_bytes = std::fs::read(&db).unwrap();
     for (path, bytes) in scene.imported_files() {
@@ -268,11 +272,13 @@ fn foreign_object_bundle_is_rejected_and_nothing_is_pushed() {
     // but unreachable from the base.
     let other = scene.serve.create_task();
     let mut guard = scene.start("");
-    let (other_branch, _) = scene.serve.wait(&mut guard, "the other task in review", |s| {
-        (s.task(other).status == "in-review")
-            .then(|| s.allocation(other))
-            .flatten()
-    });
+    let (other_branch, _) = scene
+        .serve
+        .wait(&mut guard, "the other task in review", |s| {
+            (s.task(other).status == "in-review")
+                .then(|| s.allocation(other))
+                .flatten()
+        });
     let other_head = scene.serve.remote_tip(&other_branch).unwrap();
     let foreign_blob = git(
         &scene.serve.remote,
