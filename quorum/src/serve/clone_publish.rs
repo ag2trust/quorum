@@ -65,7 +65,8 @@ fn error_text(error: QuorumError) -> String {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(unix)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::serve::hostile_git::{
