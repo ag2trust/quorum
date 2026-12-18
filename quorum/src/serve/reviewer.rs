@@ -235,6 +235,14 @@ edits to `~/.gitconfig` or similar). For tests that need a git identity, set \
 `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` env vars on \
 the command instead.";
 
+/// Scratch files must go under the environment-supplied temp directory, not a
+/// literal `/tmp/...` path the daemon cannot sweep on behalf of another agent,
+/// and must not be assumed to survive a daemon restart. `TMPDIR` cannot catch a
+/// hard-coded `/tmp` path, so this prompt sentence is the remaining lever.
+const SCRATCH_TMPDIR_RULE: &str = "\
+Put any scratch files under `$TMPDIR`, never a literal `/tmp/...` path, and do not rely on \
+them surviving a daemon restart.";
+
 /// A reviewer's terminal signal is `submit_review`; reviewers have no `react`.
 const REVIEWER_TERMINAL_SIGNAL_RULE: &str = "\
 Before the terminal `submit_review` call, finish every required review and PR record step. After \
@@ -276,6 +284,7 @@ and owns task lifecycle.\n\n\
 {tools_contract}\n\
 {verification_boundary}\n\n\
 {git_config_isolation}\n\n\
+{scratch_tmpdir}\n\n\
 Verdict must match your findings, signalled with `submit_review` only after your COMMENT \
 review is published:\n\
 - Zero BLOCKING findings: verdict `approved`, `blocking: 0`, no feedback.\n\
@@ -292,6 +301,7 @@ you.\n\n\
         tools_contract = REVIEWER_MCP_TOOLS_CONTRACT,
         verification_boundary = REVIEWER_VERIFICATION_BOUNDARY,
         git_config_isolation = GIT_CONFIG_ISOLATION_RULE,
+        scratch_tmpdir = SCRATCH_TMPDIR_RULE,
         verdict_resignal = VERDICT_RESIGNAL_CONTRACT,
         evidence_economy = EVIDENCE_ECONOMY_RULE,
         terminal_signal = REVIEWER_TERMINAL_SIGNAL_RULE,
@@ -1435,6 +1445,7 @@ pub fn build_worker_prompt(
          {note_guidance}{budget}\n\n\
          {worker_tools}\n\n\
          {git_config_isolation}\n\n\
+         {scratch_tmpdir}\n\n\
          When your work is complete:\n\
          1. Commit your work. Do NOT push or open a PR; the daemon publishes and verifies it.\n\
          2. Run the verification prescribed by the target repository's checked-in instructions \
@@ -1453,6 +1464,7 @@ pub fn build_worker_prompt(
         worker_tools = WORKER_MCP_TOOLS_CONTRACT,
         budget = budget_line(0.0, max_task_cost_usd),
         git_config_isolation = GIT_CONFIG_ISOLATION_RULE,
+        scratch_tmpdir = SCRATCH_TMPDIR_RULE,
         terminal_signal = TERMINAL_SIGNAL_RULE,
     )
 }
@@ -1579,6 +1591,7 @@ pub fn build_remediation_turn(
          {note_guidance}\n\n\
          {worker_tools}\n\n\
          {git_config_isolation}\n\n\
+         {scratch_tmpdir}\n\n\
          After fixing:\n\
          1. Commit your work. Do NOT push or name a remote/refspec.\n\
          2. Run the verification prescribed by the target repository's checked-in instructions \
@@ -1602,6 +1615,7 @@ pub fn build_remediation_turn(
         worker_tools = WORKER_MCP_TOOLS_CONTRACT,
         budget = budget_line(0.0, max_task_cost_usd),
         git_config_isolation = GIT_CONFIG_ISOLATION_RULE,
+        scratch_tmpdir = SCRATCH_TMPDIR_RULE,
         terminal_signal = TERMINAL_SIGNAL_RULE,
     )
 }
@@ -2839,22 +2853,22 @@ mod tests {
             r2_name: "Reviewer-2".into(),
         };
         let prompts = [
-            ("Claude R1", build_review_prompt(&r1, "high"), 7_800),
+            ("Claude R1", build_review_prompt(&r1, "high"), 8_000),
             (
                 "Codex R1",
                 build_review_prompt_for_kind(AgentKind::Codex, &r1, "high"),
-                7_800,
+                8_000,
             ),
-            ("Claude R2", build_r2_review_prompt(&r2, "high"), 8_400),
+            ("Claude R2", build_r2_review_prompt(&r2, "high"), 8_600),
             (
                 "Codex R2",
                 build_r2_review_prompt_for_kind(AgentKind::Codex, &r2, "high"),
-                8_400,
+                8_600,
             ),
             (
                 "re-review",
                 build_rereview_turn("Reviewer-1", 42, "Worker-1", "high"),
-                11_200,
+                11_400,
             ),
         ];
 
@@ -2865,6 +2879,7 @@ mod tests {
                 "gates reviewer provisioning and CI",
                 "owns task lifecycle",
                 "## Reviewer tools",
+                "Put any scratch files under `$TMPDIR`",
             ] {
                 assert_eq!(
                     prompt.matches(rule).count(),
@@ -3473,6 +3488,29 @@ mod tests {
             assert!(
                 turn.contains("`add_reply_to_pull_request_comment`"),
                 "{turn}"
+            );
+        }
+        for (kind, turn) in [
+            ("worker", build_worker_turn("W-1", 42, "t", "b", None)),
+            (
+                "remediation",
+                build_remediation_turn("W-1", 42, 99, "fix it", "body", None, None),
+            ),
+        ] {
+            assert_eq!(
+                turn.matches("Put any scratch files under `$TMPDIR`")
+                    .count(),
+                1,
+                "{kind} must direct scratch files to $TMPDIR exactly once: {turn}"
+            );
+            assert!(
+                turn.contains("not a literal `/tmp/...` path")
+                    || turn.contains("never a literal `/tmp/...` path"),
+                "{kind} must warn against a literal /tmp path"
+            );
+            assert!(
+                turn.contains("do not rely on") && turn.contains("surviving a daemon restart"),
+                "{kind} must warn scratch may not survive a daemon restart"
             );
         }
     }
