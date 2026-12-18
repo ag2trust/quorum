@@ -5350,6 +5350,45 @@ pub struct ServeConfig {
     /// §13), set only under `--incomplete-clone-mode`. `None` is today's
     /// linked-worktree reviewer provisioning, unchanged.
     pub clone_read_only: Option<Arc<reviewer::CloneReadOnly>>,
+    /// Credentials for every daemon git transport child against the managed
+    /// remote: the worktree manager's fetch/ls-remote/push and the sync-branch
+    /// deletion. Set only when `github_credential_command` is configured
+    /// ([`managed_remote_transport_credentials`]); `None` (the local default)
+    /// leaves those children on ambient credentials, unchanged.
+    pub transport_credentials: Option<crate::github_credentials::TransportCredentials>,
+}
+
+/// Resolve the daemon's transport credentials for the managed remote at
+/// startup. `command_source` is the shared `github_credential_command` source,
+/// `None` when no command is configured: the local default attaches nothing.
+///
+/// With a command, the credentials are scoped to the `https` origin of
+/// `push_url`. A `file://` push URL (reachable only through the hidden
+/// `--allow-file-credential-remote` test seam, after
+/// `serve_config::validate_credential_command_push_url`) has no HTTP transport
+/// to authenticate, so nothing is attached. Clone workspace mode is refused
+/// (exit 2): its startup-built fetch source can only carry a token fixed at
+/// construction, not one asked of the source before every fetch, and it must
+/// never fall back to ambient credentials.
+pub fn managed_remote_transport_credentials(
+    command_source: Option<Arc<dyn GithubCredentialSource>>,
+    push_url: &str,
+    clone_mode: bool,
+) -> Result<Option<crate::github_credentials::TransportCredentials>> {
+    let Some(source) = command_source else {
+        return Ok(None);
+    };
+    if quorum_core::git::remote_url_scheme(push_url)? == "file" {
+        return Ok(None);
+    }
+    if clone_mode {
+        return Err(QuorumError::Usage(
+            "github_credential_command is not supported with clone workspace mode: its \
+             fetch source cannot take a fresh token for every fetch"
+                .into(),
+        ));
+    }
+    crate::github_credentials::TransportCredentials::new(source, push_url).map(Some)
 }
 
 /// Fixed identity for test `ServeConfig` fixtures.
@@ -5366,15 +5405,19 @@ impl ServeConfig {
     /// here so branch-sync and remediation/continuation base merges carry the
     /// identity resolved at startup instead of ambient git config, and the
     /// repository's object format, which selects the `GIT_ATTR_SOURCE` empty
-    /// tree of every non-checkout command.
+    /// tree of every non-checkout command. Transport credentials are
+    /// attached only when `github_credential_command` configured them.
     pub fn worktree_manager(&self) -> WorktreeManager {
-        let manager = WorktreeManager::new()
+        let mut manager = WorktreeManager::new()
             .with_commit_identity(self.commit_identity.clone())
             .with_object_format(worktree::repository_object_format(Some(&self.repo_dir)));
-        match &self.push_url {
-            Some(url) => manager.with_push_url(url.clone()),
-            None => manager,
+        if let Some(url) = &self.push_url {
+            manager = manager.with_push_url(url.clone());
         }
+        if let Some(credentials) = &self.transport_credentials {
+            manager = manager.with_transport_credentials(credentials.clone());
+        }
+        manager
     }
 
     /// Per-graph working-children limit bound by both the dispatch listing
@@ -6933,6 +6976,14 @@ fn self_update_ls_remote_command(
 /// Snapshot the sha of the self-update branch at `remote_url` via a bounded
 /// `git ls-remote`. This runs outside DB work; inability to reach the remote
 /// is an operational warning, not a daemon failure.
+///
+/// Deliberately unauthenticated by `ServeConfig::transport_credentials`:
+/// `remote_url` is Quorum's own self-update source (from `gh repo view` of
+/// `self_repo`, or the build checkout's `remote.origin.url`), not the managed
+/// repository's configured remote. Attaching the managed-repository token
+/// here would send it outside the configured origin, so this child keeps
+/// ambient (`TransportConfig::Inherit`) behavior and never consults the
+/// credential source.
 fn poll_origin_self_update_sha(remote_url: &str, self_update_branch: &str) -> Result<String> {
     let output = self_update_ls_remote_command(remote_url, self_update_branch)?.output_bounded(
         None,
@@ -29230,6 +29281,40 @@ async fn reclaim_finished_branch_sync_checkouts(
     }
 }
 
+/// One sync-branch transport child (`ls-remote` with `Read`, `push` with
+/// `Push`) against `origin` of the managed repository. With configured
+/// transport credentials, the source is asked for a token right before the
+/// spawn and the token reaches this child only as `GIT_CONFIG_*` environment,
+/// exactly as the worktree manager's transport children carry it. A source
+/// failure is returned and no git is spawned; nothing retries ambiently.
+async fn branch_sync_remote_git(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    args: &[&str],
+    op: GithubOperation,
+    label: &str,
+) -> std::result::Result<tokio::process::Command, String> {
+    let mut command = tokio::process::Command::from(worktree::git_non_checkout_command(
+        "git",
+        wt_mgr.object_format(),
+    ));
+    command
+        .arg("-C")
+        .arg(&config.repo_dir)
+        .args(args)
+        .stdin(Stdio::null());
+    if let Some(credentials) = config.transport_credentials.clone() {
+        // A source may run a bounded external command: keep it off the async
+        // workers.
+        let env = tokio::task::spawn_blocking(move || credentials.git_env(op))
+            .await
+            .map_err(|error| format!("{label}: credential join: {error}"))?
+            .map_err(|error| format!("{label}: {error}"))?;
+        command.envs(env);
+    }
+    Ok(command)
+}
+
 /// Remove a cancelled judgment's kept worktree and its `sync/<id>` branch,
 /// locally and on `origin`. The branch name is re-derived from the row id and
 /// must match the durable binding; the sync `from` and `to` are never touched.
@@ -29242,22 +29327,18 @@ async fn remove_branch_sync_branch(
     let branch = remove_branch_sync_checkout(config, wt_mgr, sync).await?;
     let local_ref = format!("refs/heads/{branch}");
 
-    let git = |args: &[&str]| {
-        let mut command = tokio::process::Command::from(worktree::git_non_checkout_command(
-            "git",
-            wt_mgr.object_format(),
-        ));
-        command
-            .arg("-C")
-            .arg(&config.repo_dir)
-            .args(args)
-            .stdin(Stdio::null());
-        command
-    };
+    let label = "git ls-remote sync branch";
     let listed = run_publication_gh_command(
-        git(&["ls-remote", "origin", &local_ref]),
+        branch_sync_remote_git(
+            config,
+            wt_mgr,
+            &["ls-remote", "origin", &local_ref],
+            GithubOperation::Read,
+            label,
+        )
+        .await?,
         PUBLICATION_GH_TIMEOUT,
-        "git ls-remote sync branch",
+        label,
     )
     .await?;
     if !listed.status.success() {
@@ -29276,10 +29357,18 @@ async fn remove_branch_sync_branch(
     };
     let lease = format!("--force-with-lease={local_ref}:{remote_sha}");
     let refspec = format!(":{local_ref}");
+    let label = "git push delete sync branch";
     let deleted = run_publication_gh_command(
-        git(&["push", "origin", &lease, &refspec]),
+        branch_sync_remote_git(
+            config,
+            wt_mgr,
+            &["push", "origin", &lease, &refspec],
+            GithubOperation::Push,
+            label,
+        )
+        .await?,
         PUBLICATION_GH_TIMEOUT,
-        "git push delete sync branch",
+        label,
     )
     .await?;
     if !deleted.status.success() {
@@ -37642,6 +37731,7 @@ mod tests {
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
             clone_read_only: None,
+            transport_credentials: None,
         }
     }
 
@@ -38781,6 +38871,230 @@ mod tests {
             quorum_core::branch_sync::RequestOutcome::Requested(_)
         ));
         drop(fx.tmp);
+    }
+
+    // ── Managed-remote transport credentials ────────────────────────────
+
+    const SERVE_TRANSPORT_TOKEN: &str = "ghs_serve_transport_secret_91c2";
+
+    fn serve_transport_credentials(
+        source: &Arc<crate::github_credentials::FakeCredentialSource>,
+    ) -> crate::github_credentials::TransportCredentials {
+        crate::github_credentials::TransportCredentials::new(
+            source.clone(),
+            "https://git.example/owner/name.git",
+        )
+        .unwrap()
+    }
+
+    /// The `GIT_CONFIG_*` pairs the core helper builds for the token.
+    fn serve_transport_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        quorum_core::git::credential_config_env("https://git.example/", SERVE_TRANSPORT_TOKEN)
+            .unwrap()
+    }
+
+    fn remote_has_ref(bare: &Path, reference: &str) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(bare)
+            .args(["show-ref", "--verify", "--quiet", reference])
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn judgment_sync_row(fx: &PublishedJudgmentFixture) -> quorum_core::branch_sync::BranchSync {
+        let conn = quorum_core::db::open(&fx.config.db_path).unwrap();
+        quorum_core::branch_sync::get(&conn, fx.sync_id)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The sync-branch deletion asks the source with `Read` for `ls-remote`
+    /// and `Push` for the push, and each child carries the token only as
+    /// `GIT_CONFIG_*` environment: never in argv.
+    #[tokio::test]
+    async fn sync_branch_delete_authenticates_ls_remote_read_and_push_push() {
+        use crate::github_credentials::{FakeCredentialSource, GithubOperation::*};
+        let mut fx = published_judgment_fixture().await;
+        let sync_ref = format!("refs/heads/sync/{}", fx.sync_id);
+        assert!(remote_has_ref(&fx.bare, &sync_ref));
+
+        // The exact children the deletion spawns: argv and env.
+        let probe = Arc::new(FakeCredentialSource::token(SERVE_TRANSPORT_TOKEN));
+        fx.config.transport_credentials = Some(serve_transport_credentials(&probe));
+        let expected_env = serve_transport_env();
+        let basic = expected_env
+            .iter()
+            .find(|(key, _)| key == "GIT_CONFIG_VALUE_1")
+            .unwrap()
+            .1
+            .to_string_lossy()
+            .trim_start_matches("Authorization: Basic ")
+            .to_string();
+        for (args, op) in [
+            (vec!["ls-remote", "origin", sync_ref.as_str()], Read),
+            (
+                vec!["push", "origin", "--force-with-lease=x:y", ":refs/heads/x"],
+                Push,
+            ),
+        ] {
+            let command = branch_sync_remote_git(&fx.config, &fx.mgr, &args, op, "probe")
+                .await
+                .unwrap();
+            let std = command.as_std();
+            let argv: Vec<String> = std
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(argv[argv.len() - args.len()..], args[..], "{argv:?}");
+            assert!(
+                !argv
+                    .iter()
+                    .any(|arg| arg.contains(SERVE_TRANSPORT_TOKEN) || arg.contains(&basic)),
+                "{argv:?}"
+            );
+            let envs: Vec<(std::ffi::OsString, std::ffi::OsString)> = std
+                .get_envs()
+                .filter(|(key, _)| key.to_string_lossy().starts_with("GIT_CONFIG_"))
+                .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
+                .collect();
+            for pair in &expected_env {
+                assert!(envs.contains(pair), "{pair:?} missing from {envs:?}");
+            }
+            assert_eq!(envs.len(), expected_env.len(), "{envs:?}");
+        }
+        assert_eq!(probe.operations(), vec![Read, Push]);
+
+        // The real deletion against the fixture remote.
+        let source = Arc::new(FakeCredentialSource::token(SERVE_TRANSPORT_TOKEN));
+        fx.config.transport_credentials = Some(serve_transport_credentials(&source));
+        let sync = judgment_sync_row(&fx);
+        remove_branch_sync_branch(&fx.config, &fx.mgr, &sync)
+            .await
+            .unwrap();
+        assert_eq!(source.operations(), vec![Read, Push]);
+        assert!(!remote_has_ref(&fx.bare, &sync_ref));
+        assert!(remote_has_ref(&fx.bare, "refs/heads/main"));
+        drop(fx.tmp);
+    }
+
+    /// A failing source fails the deletion with the `CommandFailed` error
+    /// before any transport child spawns: the remote branch survives and no
+    /// ambient retry pushes.
+    #[tokio::test]
+    async fn sync_branch_delete_credential_failure_spawns_no_transport() {
+        use crate::github_credentials::{
+            FakeCredentialSource, GithubCredentialError, GithubOperation::*,
+        };
+        let mut fx = published_judgment_fixture().await;
+        let sync_ref = format!("refs/heads/sync/{}", fx.sync_id);
+        let source = Arc::new(FakeCredentialSource::failing(
+            GithubCredentialError::CommandFailed {
+                reason: "issuer unavailable".into(),
+            },
+        ));
+        fx.config.transport_credentials = Some(
+            crate::github_credentials::TransportCredentials::new(
+                source.clone(),
+                "https://git.example/owner/name.git",
+            )
+            .unwrap(),
+        );
+        let sync = judgment_sync_row(&fx);
+        let error = remove_branch_sync_branch(&fx.config, &fx.mgr, &sync)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("git ls-remote sync branch")
+                && error.contains("GitHub credential command failed: issuer unavailable"),
+            "{error}"
+        );
+        assert_eq!(source.operations(), vec![Read], "no push, no retry");
+        assert!(remote_has_ref(&fx.bare, &sync_ref), "remote branch kept");
+        drop(fx.tmp);
+    }
+
+    /// The daemon's worktree manager authenticates its transport children
+    /// iff `ServeConfig::transport_credentials` is set; the default config
+    /// attaches nothing and still fetches.
+    #[tokio::test]
+    async fn serve_worktree_manager_attaches_transport_credentials_only_when_configured() {
+        use crate::github_credentials::{FakeCredentialSource, GithubOperation::*};
+        let mut fx = published_judgment_fixture().await;
+        assert!(fx.config.transport_credentials.is_none());
+        fx.config
+            .worktree_manager()
+            .fetch_branch_sync_target(&fx.repo, "main")
+            .await
+            .unwrap();
+
+        let source = Arc::new(FakeCredentialSource::token(SERVE_TRANSPORT_TOKEN));
+        fx.config.transport_credentials = Some(serve_transport_credentials(&source));
+        let manager = fx.config.worktree_manager();
+        manager
+            .fetch_branch_sync_target(&fx.repo, "main")
+            .await
+            .unwrap();
+        assert_eq!(source.operations(), vec![Read]);
+
+        let failing = Arc::new(FakeCredentialSource::failing(
+            crate::github_credentials::GithubCredentialError::CommandFailed {
+                reason: "issuer unavailable".into(),
+            },
+        ));
+        fx.config.transport_credentials = Some(serve_transport_credentials(&failing));
+        let error = fx
+            .config
+            .worktree_manager()
+            .fetch_branch_sync_target(&fx.repo, "main")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("GitHub credential command failed"),
+            "{error}"
+        );
+        drop(fx.tmp);
+    }
+
+    /// Startup resolution: nothing without a command (local default), the
+    /// push URL's `https` origin with one, nothing for the `file://` test
+    /// seam, and exit 2 for clone workspace mode or a non-`https` URL. No
+    /// resolution asks the source for a token.
+    #[test]
+    fn managed_remote_transport_credentials_attach_only_with_a_command() {
+        use crate::github_credentials::FakeCredentialSource;
+        let source = Arc::new(FakeCredentialSource::token(SERVE_TRANSPORT_TOKEN));
+        let shared = || -> Arc<dyn GithubCredentialSource> { source.clone() };
+        let https = "https://GitHub.example/owner/name.git";
+
+        assert!(managed_remote_transport_credentials(None, https, false)
+            .unwrap()
+            .is_none());
+        assert!(managed_remote_transport_credentials(None, https, true)
+            .unwrap()
+            .is_none());
+        let attached = managed_remote_transport_credentials(Some(shared()), https, false)
+            .unwrap()
+            .expect("command configures transport credentials");
+        assert!(
+            format!("{attached:?}").contains("\"https://github.example/\""),
+            "{attached:?}"
+        );
+        assert!(
+            managed_remote_transport_credentials(Some(shared()), "file:///srv/r.git", false)
+                .unwrap()
+                .is_none()
+        );
+        for (url, clone_mode) in [
+            (https, true),
+            ("ssh://git@github.example/owner/name.git", false),
+        ] {
+            let error =
+                managed_remote_transport_credentials(Some(shared()), url, clone_mode).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{url}: {error}");
+        }
+        assert_eq!(source.calls(), 0);
     }
 
     #[test]
@@ -42591,6 +42905,7 @@ mod tests {
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
             clone_read_only: None,
+            transport_credentials: None,
         }
     }
 
@@ -54753,6 +55068,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
             commit_identity: crate::serve::test_commit_identity(),
             push_url: None,
             clone_read_only: None,
+            transport_credentials: None,
         }
     }
 
@@ -58317,6 +58633,50 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":70,"cached_input
         assert_eq!(poll_origin_self_update_sha(&url, "main").unwrap(), sha);
         // Option-like or malformed branch text never reaches git.
         assert!(self_update_ls_remote_command(&url, "main..x").is_err());
+    }
+
+    /// The self-update poll targets Quorum's own source, not the managed
+    /// remote: with managed-remote transport credentials configured it never
+    /// asks the source and its child carries no credential configuration.
+    #[test]
+    fn self_update_poll_never_consults_managed_remote_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let (url, sha) = self_update_upstream(root.path());
+        let source = Arc::new(crate::github_credentials::FakeCredentialSource::token(
+            "ghs_managed_remote_only",
+        ));
+        let mut config =
+            pre_review_checks_config(root.path().join("q.db"), root.path().to_path_buf());
+        config.transport_credentials = Some(
+            managed_remote_transport_credentials(
+                Some(source.clone()),
+                "https://git.example/owner/name.git",
+                false,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+
+        let command = self_update_ls_remote_command(&url, "main").unwrap();
+        assert!(
+            !command
+                .env()
+                .iter()
+                .any(|(_, value)| value.to_string_lossy().contains("Authorization")),
+            "{:?}",
+            command.env().iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
+        assert!(!command
+            .argv()
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("extraHeader")));
+        assert_eq!(poll_origin_self_update_sha(&url, "main").unwrap(), sha);
+        assert_eq!(
+            source.calls(),
+            0,
+            "the self-update poll never asks the source"
+        );
+        drop(config);
     }
 
     /// The default identity is `self_repo` when set, otherwise `repo`; a

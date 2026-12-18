@@ -1903,6 +1903,13 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 credential_command_configured,
                 allow_file_credential_remote,
             )?;
+            // Resolved before clone-mode startup creates anything. With a
+            // command, `merge_executor` holds the one shared command source.
+            let transport_credentials = serve::managed_remote_transport_credentials(
+                credential_command_configured.then(|| merge_executor.github_credentials()),
+                push_url.url.as_str(),
+                workspace.mode == quorum_core::git::WorkspaceMode::Clone,
+            )?;
             let clone_read_only = if workspace.mode == quorum_core::git::WorkspaceMode::Clone {
                 Some(std::sync::Arc::new(clone_mode_startup(
                     &push_url.url,
@@ -1984,6 +1991,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 commit_identity: commit_identity.identity,
                 push_url: Some(push_url.url.as_str().to_string()),
                 clone_read_only,
+                transport_credentials,
             };
             Ok(serve::run_serve(config, agent_mcp)?)
         }
