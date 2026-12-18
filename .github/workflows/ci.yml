@@ -73,7 +73,8 @@ jobs:
           --test-jobs 2
           --test-threads 2
           --test-timeout-secs 210
-          --out target/ci-test-timing 2>&1
+          --out target/ci-test-timing
+          2>&1
           | LC_ALL=C sed -e 's/\x1b/<ESC>/g' -e 's/[\x01-\x08\x0b-\x1a\x1c-\x1f\x7f]/<CTL>/g'
 
   # Every hostile-git suite (quorum/tests/hostile_git_*.rs, discovered by
