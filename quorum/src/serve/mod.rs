@@ -15,6 +15,9 @@ pub mod clone_collect;
 #[cfg(unix)]
 pub mod clone_delivery;
 mod clone_publish;
+// Unix-only like `export` and `clone_delivery`, which it drives; the
+// private-repository workspace code it seeds with is Unix-only too.
+mod clone_worker;
 #[allow(dead_code)]
 pub mod codex_agent;
 #[allow(dead_code)]
@@ -2882,6 +2885,54 @@ async fn publish_worker_completion(
     branch: &str,
     known_pr: Option<i64>,
 ) -> std::result::Result<PublishedCompletion, String> {
+    publish_worker_completion_from(
+        config,
+        wt_mgr,
+        task_id,
+        PublicationSource::Worktree(worktree),
+        branch,
+        known_pr,
+    )
+    .await
+}
+
+/// Where a worker delivery's publication source comes from.
+#[derive(Clone, Copy, Debug)]
+enum PublicationSource<'a> {
+    /// Linked-worktree mode: the worktree's `HEAD`, pinned in `repo_dir`
+    /// and pushed from it.
+    Worktree(&'a Path),
+    /// Clone mode (plan §12): the verified imported head
+    /// (`refs/quorum/tasks/<id>/head`), published from the private
+    /// repository by [`clone_publish::publish_imported_head`].
+    Imported(&'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_worker_completion_from(
+    config: &ServeConfig,
+    wt_mgr: &WorktreeManager,
+    task_id: i64,
+    source: PublicationSource<'_>,
+    branch: &str,
+    known_pr: Option<i64>,
+) -> std::result::Result<PublishedCompletion, String> {
+    // Clone mode never reads or pushes a linked worktree (the daemon runs no
+    // git in `repo_dir`), and linked mode never publishes an import. A
+    // mismatch is refused before any intent is written.
+    let clone = match (source, config.clone_read_only.as_ref()) {
+        (PublicationSource::Worktree(_), None) => None,
+        (PublicationSource::Imported(_), Some(clone)) => Some(clone),
+        (PublicationSource::Worktree(worktree), Some(_)) => {
+            return Err(format!(
+                "clone mode cannot publish worktree {} without an imported delivery",
+                worktree.display()
+            ))
+        }
+        (PublicationSource::Imported(_), None) => {
+            return Err("an imported delivery is published only in clone mode".into())
+        }
+    };
     let (prior, supersede_source) = load_publication_state(&config.db_path, task_id).await?;
     if let Some(prior) = &prior {
         if prior.branch != branch {
@@ -2901,15 +2952,22 @@ async fn publish_worker_completion(
         // atomically removes only a confirmed rejected initial-push intent;
         // every intent retained here, including crash recovery, replays its
         // exact durable source.
-        (_, true) | (None, false) => wt_mgr.head_sha(worktree).await?,
+        (_, true) | (None, false) => match source {
+            PublicationSource::Worktree(worktree) => wt_mgr.head_sha(worktree).await?,
+            PublicationSource::Imported(tip) => tip.to_string(),
+        },
         (Some(intent), false) => intent.local_sha.clone(),
     };
     // Pin before persisting a new intent. A crash between these operations can
     // leave only a harmless local ref; the unsafe inverse would persist an
     // intent whose source can be collected during worktree/branch cleanup.
-    wt_mgr
-        .pin_publication_source(worktree, task_id, &local_sha)
-        .await?;
+    // An imported head stays reachable from its task ref; the clone push
+    // pins it in the private repository before pushing.
+    if let PublicationSource::Worktree(worktree) = source {
+        wt_mgr
+            .pin_publication_source(worktree, task_id, &local_sha)
+            .await?;
+    }
     let known_pr = known_pr.or_else(|| prior.as_ref().and_then(|intent| intent.pr));
     let expected_remote_sha = match (&prior, known_pr) {
         // A pre-fix continuation attempt could persist the new-branch intent
@@ -3015,26 +3073,62 @@ async fn publish_worker_completion(
             persist_publication_intent(&config.db_path, task_id, &intent).await?;
             return Ok(published_completion(intent, pr));
         };
-        refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha).await?;
-        wt_mgr
-            .push_to_pr_head(
-                worktree,
-                &target.head_ref,
-                expected_remote_sha,
-                &intent.local_sha,
-                &publication_base_branch,
-            )
-            .await?;
+        match (source, clone) {
+            (PublicationSource::Worktree(worktree), _) => {
+                refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha)
+                    .await?;
+                wt_mgr
+                    .push_to_pr_head(
+                        worktree,
+                        &target.head_ref,
+                        expected_remote_sha,
+                        &intent.local_sha,
+                        &publication_base_branch,
+                    )
+                    .await?;
+            }
+            (PublicationSource::Imported(_), Some(clone)) => {
+                clone_publish::publish_imported_head(
+                    &clone.repo,
+                    &clone.fetch,
+                    task_id,
+                    &target.head_ref,
+                    &format!("refs/remotes/origin/{publication_base_branch}"),
+                    &intent.local_sha,
+                    Some(expected_remote_sha),
+                )
+                .await?;
+            }
+            (PublicationSource::Imported(_), None) => unreachable!("refused above"),
+        }
         intent.stage = "verified".into();
         intent.branch = target.head_ref;
         persist_publication_intent(&config.db_path, task_id, &intent).await?;
         return Ok(published_completion(intent, pr));
     }
 
-    refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha).await?;
-    let pushed_sha = wt_mgr
-        .push_new_branch(worktree, branch, &intent.local_sha)
-        .await?;
+    let pushed_sha = match (source, clone) {
+        (PublicationSource::Worktree(worktree), _) => {
+            refuse_lfs_publication(config, wt_mgr, &publication_base_branch, &intent.local_sha)
+                .await?;
+            wt_mgr
+                .push_new_branch(worktree, branch, &intent.local_sha)
+                .await?
+        }
+        (PublicationSource::Imported(_), Some(clone)) => {
+            clone_publish::publish_imported_head(
+                &clone.repo,
+                &clone.fetch,
+                task_id,
+                branch,
+                &format!("refs/remotes/origin/{publication_base_branch}"),
+                &intent.local_sha,
+                None,
+            )
+            .await?
+        }
+        (PublicationSource::Imported(_), None) => unreachable!("refused above"),
+    };
     intent.stage = "pushed".into();
     persist_publication_intent(&config.db_path, task_id, &intent).await?;
 
@@ -19007,15 +19101,96 @@ async fn tick(
                 }
             };
 
-            let published = publish_worker_completion(
-                config,
-                wt_mgr,
-                workers[wi].task_id,
-                &workers[wi].worktree_path,
-                &workers[wi].remote_branch,
-                effective_pr,
-            )
-            .await;
+            // Clone mode (plan §12): end the run, export it, and collect and
+            // import its delivery before anything is published. Each
+            // outcome settles through the existing worker-failure and park
+            // paths; only an imported head reaches publication.
+            let clone_tip = if config.clone_read_only.is_some() {
+                match clone_worker::collect_delivery(config, &mut workers[wi]).await {
+                    clone_worker::CloneDelivery::Pending => {
+                        log(&format!(
+                            "clone worker {} submitted task #{} mid-turn; retaining delivery \
+                             until the turn ends",
+                            workers[wi].agent_name, workers[wi].task_id
+                        ));
+                        break;
+                    }
+                    clone_worker::CloneDelivery::Retry { detail } => {
+                        log(&format!(
+                            "clone worker {} task #{} delivery import hit an infrastructure \
+                             failure; retrying: {detail}",
+                            workers[wi].agent_name, workers[wi].task_id
+                        ));
+                        break;
+                    }
+                    clone_worker::CloneDelivery::Deliver { tip } => Some(tip),
+                    clone_worker::CloneDelivery::AgentFailed { reason } => {
+                        let w = workers.remove(wi);
+                        log(&format!(
+                            "clone worker {} task #{} delivery refused: {reason} — firing AgentFailed",
+                            w.agent_name, w.task_id
+                        ));
+                        fail_worker_assignment_settled(&db_path, &w.agent_name, w.task_id, &reason)
+                            .await;
+                        cleanup_slot_inner(
+                            config,
+                            wt_mgr,
+                            name_pool,
+                            w,
+                            None,
+                            false,
+                            "agent_failed",
+                            None,
+                        )
+                        .await;
+                        if !consume_mailbox_row(&db_path, *id).await {
+                            break;
+                        }
+                        break;
+                    }
+                    clone_worker::CloneDelivery::Park { reason } => {
+                        let w = workers.remove(wi);
+                        log(&format!(
+                            "clone worker {} task #{} delivery parks: {reason}",
+                            w.agent_name, w.task_id
+                        ));
+                        let resume_status = if w.rework_count > 0 { "rework" } else { "open" };
+                        park_task(&db_path, w.task_id, &reason, resume_status).await;
+                        cleanup_slot(config, wt_mgr, name_pool, w, None, "parked").await;
+                        if !consume_mailbox_row(&db_path, *id).await {
+                            break;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let published = match clone_tip.as_deref() {
+                Some(tip) => {
+                    publish_worker_completion_from(
+                        config,
+                        wt_mgr,
+                        workers[wi].task_id,
+                        PublicationSource::Imported(tip),
+                        &workers[wi].remote_branch,
+                        effective_pr,
+                    )
+                    .await
+                }
+                None => {
+                    publish_worker_completion(
+                        config,
+                        wt_mgr,
+                        workers[wi].task_id,
+                        &workers[wi].worktree_path,
+                        &workers[wi].remote_branch,
+                        effective_pr,
+                    )
+                    .await
+                }
+            };
             match published {
                 Ok(ref published) => effective_pr = Some(published.pr),
                 Err(ref error) => {
@@ -19117,14 +19292,25 @@ async fn tick(
                             // the durable intent. Retire the reachability pin
                             // afterward; a crash here leaves only a harmless
                             // local ref and cannot replay publication.
-                            if let Err(error) = wt_mgr
-                                .retire_publication_source(
-                                    &config.repo_dir,
-                                    workers[wi].task_id,
-                                    &published.source_sha,
-                                )
-                                .await
-                            {
+                            let retired = match config.clone_read_only.as_ref() {
+                                Some(clone) => clone
+                                    .repo
+                                    .retire_publication_source(
+                                        workers[wi].task_id,
+                                        &published.source_sha,
+                                    )
+                                    .map_err(|error| error.to_string()),
+                                None => {
+                                    wt_mgr
+                                        .retire_publication_source(
+                                            &config.repo_dir,
+                                            workers[wi].task_id,
+                                            &published.source_sha,
+                                        )
+                                        .await
+                                }
+                            };
+                            if let Err(error) = retired {
                                 log(&format!(
                                     "publication source cleanup failed for task #{}: {error}",
                                     workers[wi].task_id
@@ -19182,6 +19368,23 @@ async fn tick(
                             }
                         }
 
+                        // Clone mode: the delivery ended the run (its export
+                        // needs the process gone), so there is no sticky
+                        // worker. The workspace stays for a rework run to
+                        // reuse; the reviewer is provisioned for the
+                        // workerless in-review task (Phase 5b).
+                        if clone_tip.is_some() {
+                            let w = workers.remove(wi);
+                            log(&format!(
+                                "clone worker {} PR #{} ready for review; run ended",
+                                w.agent_name, pr
+                            ));
+                            cleanup_slot(config, wt_mgr, name_pool, w, None, "completed").await;
+                            if !consume_mailbox_row(&db_path, *id).await {
+                                break;
+                            }
+                            break;
+                        }
                         // Worker stays alive (sticky-agent policy).
                         // #178: persist PR to journal so a restart resumes at the
                         // review stage instead of re-executing the task from
@@ -30287,148 +30490,206 @@ async fn spawn_admitted_worker(
                 .join(format!("{}-t{}", branch_agent, task.id))
         });
 
-    // A checkout left behind by a teardown whose snapshot failed is retried
-    // here: this claim owns the task, so the stale checkout is preserved and
-    // released before provisioning reuses its path or branch. Destroying
-    // nothing on failure, this fails the provisioning attempt loudly.
-    let leftover_release = if sync_adoption.is_some() {
-        Ok(())
-    } else {
-        release_leftover_worker_checkout(
+    // Clone mode (plan §12): the task's workspace is reused or seeded from
+    // the private repository; nothing below runs git in `repo_dir`.
+    // Continuation and branch-sync adoption are not wired in clone mode yet,
+    // so such a launch parks instead of provisioning a linked worktree.
+    let clone_workspace = if config.clone_read_only.is_some() {
+        let unsupported = if continue_target.is_some() {
+            Some("continuation workers")
+        } else if sync_adoption.is_some() {
+            Some("branch-sync judgment workers")
+        } else {
+            None
+        };
+        if let Some(what) = unsupported {
+            let reason = format!("clone workspace mode does not provision {what} yet");
+            persist_provisioning_failure(&db_path, task.id, &reason).await;
+            park_task(
+                &db_path,
+                task.id,
+                &reason,
+                if retrying_rework { "rework" } else { "open" },
+            )
+            .await;
+            guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
+            return Ok(false);
+        }
+        match clone_worker::provision_worker(
             config,
-            wt_mgr,
-            &wt_path,
-            &branch,
-            continue_target.is_some(),
             task.id,
+            &agent_name,
+            &branch,
+            &wt_path,
+            effective_base_branch,
         )
         .await
-    };
-    // Only refs the daemon recorded for this task are resume candidates.
-    let trusted_recover = if sync_adoption.is_some() || leftover_release.is_err() {
-        None
-    } else {
-        match latest_trusted_recover(config, wt_mgr, task.id).await {
-            Ok(recover) => recover,
-            Err(error) => {
-                record_recover_resume(
-                    &db_path,
+        {
+            Ok(workspace) => {
+                log(&format!(
+                    "clone workspace for task #{} at {} (head {})",
                     task.id,
-                    &agent_name,
-                    "task branch",
-                    &Err(error),
-                    None,
-                )
-                .await;
-                None
+                    wt_path.display(),
+                    workspace.head
+                ));
+                Some(workspace)
+            }
+            Err(e) => {
+                log(&format!("clone workspace provision failed: {e}"));
+                let cause = classified_provisioning_cause(&format!(
+                    "initial worker clone workspace provisioning failed: {e}"
+                ));
+                persist_provisioning_failure(&db_path, task.id, &cause).await;
+                let strikes = poison_tracker.record_strike(
+                    task.id,
+                    tasks::poison_retry_generation(task.refs.as_deref()),
+                );
+                if strikes >= MAX_POISON_STRIKES {
+                    poison_task(&db_path, &agent_name, task.id, strikes, Some(&cause)).await;
+                } else {
+                    release_task(&db_path, &agent_name, task.id).await;
+                }
+                guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                return Ok(false);
             }
         }
+    } else {
+        None
     };
-    let mut branch_resume: Option<std::result::Result<worktree::RecoverResume, String>> = None;
-    let mut branch_restored: Option<std::result::Result<Vec<String>, String>> = None;
-    // Persist immutable allocation provenance before git creates anything.
-    // Ref resolution is external I/O and completes before the short DB write.
-    if continue_target.is_none() {
-        let allocation_resume_status = if task.status == "rework" {
-            "rework"
+    let continuation_context = if clone_workspace.is_some() {
+        None
+    } else {
+        // A checkout left behind by a teardown whose snapshot failed is retried
+        // here: this claim owns the task, so the stale checkout is preserved and
+        // released before provisioning reuses its path or branch. Destroying
+        // nothing on failure, this fails the provisioning attempt loudly.
+        let leftover_release = if sync_adoption.is_some() {
+            Ok(())
         } else {
-            "open"
+            release_leftover_worker_checkout(
+                config,
+                wt_mgr,
+                &wt_path,
+                &branch,
+                continue_target.is_some(),
+                task.id,
+            )
+            .await
         };
-        // Look up any existing allocation up front. Resume verifies dependency
-        // inclusion against the branch itself; base advance between original
-        // allocation and resume is a merge-time concern, not an allocation
-        // failure, so stored provenance is preserved rather than overwritten.
-        let existing_allocation: Option<(String, Option<String>)> = {
-            let allocation_db = db_path.clone();
-            let allocation_task = task.id;
-            tokio::task::spawn_blocking(move || -> Result<Option<(String, Option<String>)>> {
-                let conn = quorum_core::db::open(&allocation_db)?;
-                Ok(conn
+        // Only refs the daemon recorded for this task are resume candidates.
+        let trusted_recover = if sync_adoption.is_some() || leftover_release.is_err() {
+            None
+        } else {
+            match latest_trusted_recover(config, wt_mgr, task.id).await {
+                Ok(recover) => recover,
+                Err(error) => {
+                    record_recover_resume(
+                        &db_path,
+                        task.id,
+                        &agent_name,
+                        "task branch",
+                        &Err(error),
+                        None,
+                    )
+                    .await;
+                    None
+                }
+            }
+        };
+        let mut branch_resume: Option<std::result::Result<worktree::RecoverResume, String>> = None;
+        let mut branch_restored: Option<std::result::Result<Vec<String>, String>> = None;
+        // Persist immutable allocation provenance before git creates anything.
+        // Ref resolution is external I/O and completes before the short DB write.
+        if continue_target.is_none() {
+            let allocation_resume_status = if task.status == "rework" {
+                "rework"
+            } else {
+                "open"
+            };
+            // Look up any existing allocation up front. Resume verifies dependency
+            // inclusion against the branch itself; base advance between original
+            // allocation and resume is a merge-time concern, not an allocation
+            // failure, so stored provenance is preserved rather than overwritten.
+            let existing_allocation: Option<(String, Option<String>)> = {
+                let allocation_db = db_path.clone();
+                let allocation_task = task.id;
+                tokio::task::spawn_blocking(move || -> Result<Option<(String, Option<String>)>> {
+                    let conn = quorum_core::db::open(&allocation_db)?;
+                    Ok(conn
                     .query_row(
                         "SELECT allocated_by,provenance_sha FROM task_branches WHERE task_id=?1",
                         [allocation_task],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?)
-            })
-            .await
-            .map_err(|e| QuorumError::Io(format!("allocation lookup join: {e}")))??
-        };
-        // Existing allocation with dependencies: verify the branch already
-        // contains every done dependency's merge commit. Ancestry is the
-        // correct test — a branch cut from an earlier verified base stays
-        // valid as long as its ancestry still includes the dependency merge,
-        // regardless of how far the base tip has since advanced. Legacy NULL
-        // provenance rows use the same check and are backfilled on success.
-        // Resume a fresh worker from the task's newest recover snapshot when
-        // it descends from the kept branch tip, or (branch deleted) from the
-        // allocation's provenance base. Runs before the dependency ancestry
-        // check so a resumed branch is verified like any other.
-        if sync_adoption.is_none() && leftover_release.is_ok() {
-            let resume_base = existing_allocation
-                .as_ref()
-                .and_then(|(_, provenance)| provenance.clone())
-                .or_else(|| verified_dependency_base.clone())
-                .unwrap_or_else(|| format!("origin/{effective_base_branch}"));
-            branch_resume = Some(match trusted_recover.as_ref() {
-                // No allocation row means a fresh branch allocation: a
-                // publication-reset retry deliberately starts clean.
-                Some(recover) if existing_allocation.is_none() => {
-                    Ok(worktree::RecoverResume::Skipped {
-                        recover: recover.clone(),
-                        reason: "the task restarted from a fresh branch allocation \
-                                 (publication reset), which starts clean"
-                            .to_string(),
-                    })
-                }
-                Some(recover) => {
-                    wt_mgr
-                        .resume_branch_from_recover(worker_repo_dir, recover, &branch, &resume_base)
-                        .await
-                }
-                None => Ok(worktree::RecoverResume::None),
-            });
-        }
-        if existing_allocation.is_some() && !verified_dependency_merges.is_empty() {
-            match wt_mgr
-                .verify_branch_contains_commits(
-                    worker_repo_dir,
-                    &branch,
-                    &verified_dependency_merges,
-                )
+                })
                 .await
-            {
-                Ok(BranchAncestryVerification::Verified)
-                | Ok(BranchAncestryVerification::NotFound) => {}
-                Ok(BranchAncestryVerification::Missing { merge_commit_sha }) => {
-                    let reason = format!(
+                .map_err(|e| QuorumError::Io(format!("allocation lookup join: {e}")))??
+            };
+            // Existing allocation with dependencies: verify the branch already
+            // contains every done dependency's merge commit. Ancestry is the
+            // correct test — a branch cut from an earlier verified base stays
+            // valid as long as its ancestry still includes the dependency merge,
+            // regardless of how far the base tip has since advanced. Legacy NULL
+            // provenance rows use the same check and are backfilled on success.
+            // Resume a fresh worker from the task's newest recover snapshot when
+            // it descends from the kept branch tip, or (branch deleted) from the
+            // allocation's provenance base. Runs before the dependency ancestry
+            // check so a resumed branch is verified like any other.
+            if sync_adoption.is_none() && leftover_release.is_ok() {
+                let resume_base = existing_allocation
+                    .as_ref()
+                    .and_then(|(_, provenance)| provenance.clone())
+                    .or_else(|| verified_dependency_base.clone())
+                    .unwrap_or_else(|| format!("origin/{effective_base_branch}"));
+                branch_resume = Some(match trusted_recover.as_ref() {
+                    // No allocation row means a fresh branch allocation: a
+                    // publication-reset retry deliberately starts clean.
+                    Some(recover) if existing_allocation.is_none() => {
+                        Ok(worktree::RecoverResume::Skipped {
+                            recover: recover.clone(),
+                            reason: "the task restarted from a fresh branch allocation \
+                                 (publication reset), which starts clean"
+                                .to_string(),
+                        })
+                    }
+                    Some(recover) => {
+                        wt_mgr
+                            .resume_branch_from_recover(
+                                worker_repo_dir,
+                                recover,
+                                &branch,
+                                &resume_base,
+                            )
+                            .await
+                    }
+                    None => Ok(worktree::RecoverResume::None),
+                });
+            }
+            if existing_allocation.is_some() && !verified_dependency_merges.is_empty() {
+                match wt_mgr
+                    .verify_branch_contains_commits(
+                        worker_repo_dir,
+                        &branch,
+                        &verified_dependency_merges,
+                    )
+                    .await
+                {
+                    Ok(BranchAncestryVerification::Verified)
+                    | Ok(BranchAncestryVerification::NotFound) => {}
+                    Ok(BranchAncestryVerification::Missing { merge_commit_sha }) => {
+                        let reason = format!(
                         "existing dependent branch {branch} does not contain dependency merge {merge_commit_sha}"
                     );
-                    persist_provisioning_failure(&db_path, task.id, &reason).await;
-                    park_task(&db_path, task.id, &reason, allocation_resume_status).await;
-                    guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
-                    return Ok(false);
-                }
-                Err(error) => {
-                    let reason = format!("branch ancestry verification failed: {error}");
-                    persist_provisioning_failure(&db_path, task.id, &reason).await;
-                    park_task(&db_path, task.id, &reason, allocation_resume_status).await;
-                    guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
-                    return Ok(false);
-                }
-            }
-        }
-        let resolved_provenance = match (verified_dependency_base, &sync_adoption) {
-            (Some(base_sha), _) => base_sha,
-            // The kept sync branch was cut at the row's pinned target; the
-            // live target tip may already have advanced past it.
-            (None, Some(adoption)) => adoption.target_sha.clone(),
-            (None, None) => {
-                let base_ref = format!("origin/{effective_base_branch}");
-                match wt_mgr.resolve_ref_sha(worker_repo_dir, &base_ref).await {
-                    Ok(sha) => sha,
+                        persist_provisioning_failure(&db_path, task.id, &reason).await;
+                        park_task(&db_path, task.id, &reason, allocation_resume_status).await;
+                        guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id)
+                            .await;
+                        return Ok(false);
+                    }
                     Err(error) => {
-                        let reason = format!("branch provenance resolution failed: {error}");
+                        let reason = format!("branch ancestry verification failed: {error}");
                         persist_provisioning_failure(&db_path, task.id, &reason).await;
                         park_task(&db_path, task.id, &reason, allocation_resume_status).await;
                         guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id)
@@ -30437,163 +30698,209 @@ async fn spawn_admitted_worker(
                     }
                 }
             }
-        };
-        let allocation_db = db_path.clone();
-        let allocation_branch = branch.clone();
-        let allocation_worktree = wt_path.to_string_lossy().into_owned();
-        let allocation_agent = agent_name.clone();
-        let allocation_task = task.id;
-        let recorded = tokio::task::spawn_blocking(move || {
-            let mut conn = quorum_core::db::open(&allocation_db)?;
-            let (allocator, provenance) = match existing_allocation.as_ref() {
-                // Stored provenance is preserved on replay; ancestry (above)
-                // is what verifies dependency inclusion, so overwriting the
-                // recorded provenance with a moving base tip only produces
-                // spurious identity mismatches.
-                Some((allocator, Some(provenance))) => (allocator.as_str(), provenance.as_str()),
-                // Legacy NULL row: fill in the current verified base so the
-                // allocation is durable going forward.
-                Some((allocator, None)) => (allocator.as_str(), resolved_provenance.as_str()),
-                None => (allocation_agent.as_str(), resolved_provenance.as_str()),
+            let resolved_provenance = match (verified_dependency_base, &sync_adoption) {
+                (Some(base_sha), _) => base_sha,
+                // The kept sync branch was cut at the row's pinned target; the
+                // live target tip may already have advanced past it.
+                (None, Some(adoption)) => adoption.target_sha.clone(),
+                (None, None) => {
+                    let base_ref = format!("origin/{effective_base_branch}");
+                    match wt_mgr.resolve_ref_sha(worker_repo_dir, &base_ref).await {
+                        Ok(sha) => sha,
+                        Err(error) => {
+                            let reason = format!("branch provenance resolution failed: {error}");
+                            persist_provisioning_failure(&db_path, task.id, &reason).await;
+                            park_task(&db_path, task.id, &reason, allocation_resume_status).await;
+                            guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id)
+                                .await;
+                            return Ok(false);
+                        }
+                    }
+                }
             };
-            quorum_core::branches::record_exact_allocation(
-                &mut conn,
-                allocation_task,
-                &allocation_branch,
-                &allocation_worktree,
-                allocator,
-                provenance,
-                now_unix(),
-            )
-        })
-        .await
-        .map_err(|e| QuorumError::Io(format!("branch allocation join: {e}")))??;
-        if !recorded {
-            park_task(
-                &db_path,
-                task.id,
-                "branch allocation provenance conflict",
-                allocation_resume_status,
-            )
-            .await;
-            guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
-            return Ok(false);
-        }
-    }
-
-    let provision_result = if let Err(error) = leftover_release.as_ref() {
-        Err(error.clone())
-    } else if let Some(target) = &continue_target {
-        prepare_continue_pr_worktree(
-            wt_mgr,
-            worker_repo_dir,
-            &branch,
-            &wt_path,
-            target,
-            effective_base_branch,
-            trusted_recover.as_ref(),
-        )
-        .await
-        .map(|(path, base_merge, resume)| {
-            let context = continuation_worker_context(target, effective_base_branch, base_merge);
-            (path, Some((context, resume)))
-        })
-    } else if sync_adoption.is_some() {
-        wt_mgr
-            .adopt_sync_worktree(worker_repo_dir, &wt_path, &branch)
-            .await
-            .map(|path| (path, None))
-    } else {
-        match wt_mgr
-            .provision(
-                worker_repo_dir,
-                &branch,
-                &wt_path,
-                &format!("origin/{effective_base_branch}"),
-            )
-            .await
-        {
-            Ok(path) => {
-                match restore_resumed_snapshot(config, wt_mgr, &wt_path, branch_resume.as_ref())
-                    .await
-                {
-                    Ok(restored) => {
-                        branch_restored = restored;
-                        Ok((path, None))
+            let allocation_db = db_path.clone();
+            let allocation_branch = branch.clone();
+            let allocation_worktree = wt_path.to_string_lossy().into_owned();
+            let allocation_agent = agent_name.clone();
+            let allocation_task = task.id;
+            let recorded = tokio::task::spawn_blocking(move || {
+                let mut conn = quorum_core::db::open(&allocation_db)?;
+                let (allocator, provenance) = match existing_allocation.as_ref() {
+                    // Stored provenance is preserved on replay; ancestry (above)
+                    // is what verifies dependency inclusion, so overwriting the
+                    // recorded provenance with a moving base tip only produces
+                    // spurious identity mismatches.
+                    Some((allocator, Some(provenance))) => {
+                        (allocator.as_str(), provenance.as_str())
                     }
-                    Err(fatal) => Err(fatal),
-                }
-            }
-            Err(error) => Err(error),
-        }
-    };
-    let continuation_context = match provision_result {
-        Ok((_, prepared)) => {
-            log(&format!("worktree provisioned at {}", wt_path.display()));
-            match prepared {
-                Some((context, (resume, restored))) => {
-                    record_recover_resume(
-                        &db_path,
-                        task.id,
-                        &agent_name,
-                        "PR head",
-                        &resume,
-                        restored.as_ref(),
-                    )
-                    .await;
-                    Some(context)
-                }
-                None => {
-                    if let Some(resume) = branch_resume.as_ref() {
-                        record_recover_resume(
-                            &db_path,
-                            task.id,
-                            &agent_name,
-                            "task branch",
-                            resume,
-                            branch_restored.as_ref(),
-                        )
-                        .await;
-                    }
-                    None
-                }
-            }
-        }
-        Err(e) => {
-            log(&format!("worktree provision failed: {e}"));
-            let cause = classified_provisioning_cause(&format!(
-                "initial worker worktree provisioning failed: {e}"
-            ));
-            persist_provisioning_failure(&db_path, task.id, &cause).await;
-            if let Some(pr) = continuation_pr {
-                let resume_status = if parked_rework_continuation {
-                    "rework"
-                } else {
-                    "open"
+                    // Legacy NULL row: fill in the current verified base so the
+                    // allocation is durable going forward.
+                    Some((allocator, None)) => (allocator.as_str(), resolved_provenance.as_str()),
+                    None => (allocation_agent.as_str(), resolved_provenance.as_str()),
                 };
+                quorum_core::branches::record_exact_allocation(
+                    &mut conn,
+                    allocation_task,
+                    &allocation_branch,
+                    &allocation_worktree,
+                    allocator,
+                    provenance,
+                    now_unix(),
+                )
+            })
+            .await
+            .map_err(|e| QuorumError::Io(format!("branch allocation join: {e}")))??;
+            if !recorded {
                 park_task(
                     &db_path,
                     task.id,
-                    &format!("initial worker provisioning failed for continue PR #{pr}: {cause}"),
-                    resume_status,
-                )
-                .await;
-                let _ = release_worker_worktree(
-                    config,
-                    wt_mgr,
-                    &wt_path,
-                    &branch,
-                    true,
-                    &worktree::RecoverIdentity::new(
-                        task.id,
-                        &agent_name,
-                        "continue_provision_failed",
-                    ),
+                    "branch allocation provenance conflict",
+                    allocation_resume_status,
                 )
                 .await;
                 guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
                 return Ok(false);
             }
+        }
+
+        let provision_result = if let Err(error) = leftover_release.as_ref() {
+            Err(error.clone())
+        } else if let Some(target) = &continue_target {
+            prepare_continue_pr_worktree(
+                wt_mgr,
+                worker_repo_dir,
+                &branch,
+                &wt_path,
+                target,
+                effective_base_branch,
+                trusted_recover.as_ref(),
+            )
+            .await
+            .map(|(path, base_merge, resume)| {
+                let context =
+                    continuation_worker_context(target, effective_base_branch, base_merge);
+                (path, Some((context, resume)))
+            })
+        } else if sync_adoption.is_some() {
+            wt_mgr
+                .adopt_sync_worktree(worker_repo_dir, &wt_path, &branch)
+                .await
+                .map(|path| (path, None))
+        } else {
+            match wt_mgr
+                .provision(
+                    worker_repo_dir,
+                    &branch,
+                    &wt_path,
+                    &format!("origin/{effective_base_branch}"),
+                )
+                .await
+            {
+                Ok(path) => {
+                    match restore_resumed_snapshot(config, wt_mgr, &wt_path, branch_resume.as_ref())
+                        .await
+                    {
+                        Ok(restored) => {
+                            branch_restored = restored;
+                            Ok((path, None))
+                        }
+                        Err(fatal) => Err(fatal),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let continuation_context = match provision_result {
+            Ok((_, prepared)) => {
+                log(&format!("worktree provisioned at {}", wt_path.display()));
+                match prepared {
+                    Some((context, (resume, restored))) => {
+                        record_recover_resume(
+                            &db_path,
+                            task.id,
+                            &agent_name,
+                            "PR head",
+                            &resume,
+                            restored.as_ref(),
+                        )
+                        .await;
+                        Some(context)
+                    }
+                    None => {
+                        if let Some(resume) = branch_resume.as_ref() {
+                            record_recover_resume(
+                                &db_path,
+                                task.id,
+                                &agent_name,
+                                "task branch",
+                                resume,
+                                branch_restored.as_ref(),
+                            )
+                            .await;
+                        }
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                log(&format!("worktree provision failed: {e}"));
+                let cause = classified_provisioning_cause(&format!(
+                    "initial worker worktree provisioning failed: {e}"
+                ));
+                persist_provisioning_failure(&db_path, task.id, &cause).await;
+                if let Some(pr) = continuation_pr {
+                    let resume_status = if parked_rework_continuation {
+                        "rework"
+                    } else {
+                        "open"
+                    };
+                    park_task(
+                        &db_path,
+                        task.id,
+                        &format!(
+                            "initial worker provisioning failed for continue PR #{pr}: {cause}"
+                        ),
+                        resume_status,
+                    )
+                    .await;
+                    let _ = release_worker_worktree(
+                        config,
+                        wt_mgr,
+                        &wt_path,
+                        &branch,
+                        true,
+                        &worktree::RecoverIdentity::new(
+                            task.id,
+                            &agent_name,
+                            "continue_provision_failed",
+                        ),
+                    )
+                    .await;
+                    guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
+                    return Ok(false);
+                }
+                let strikes = poison_tracker.record_strike(
+                    task.id,
+                    tasks::poison_retry_generation(task.refs.as_deref()),
+                );
+                if strikes >= MAX_POISON_STRIKES {
+                    poison_task(&db_path, &agent_name, task.id, strikes, Some(&cause)).await;
+                } else {
+                    release_task(&db_path, &agent_name, task.id).await;
+                }
+                guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                return Ok(false);
+            }
+        };
+
+        // Managed workers commit only. Keep ordinary push commands from escaping
+        // the daemon-owned publish boundary while preserving their read/fetch use.
+        if let Err(e) = wt_mgr.disable_push(&wt_path).await {
+            log(&format!("worker push lockout failed: {e}"));
+            let cause =
+                classified_provisioning_cause(&format!("initial worker push lockout failed: {e}"));
+            persist_provisioning_failure(&db_path, task.id, &cause).await;
             let strikes = poison_tracker.record_strike(
                 task.id,
                 tasks::poison_retry_generation(task.refs.as_deref()),
@@ -30603,43 +30910,23 @@ async fn spawn_admitted_worker(
             } else {
                 release_task(&db_path, &agent_name, task.id).await;
             }
+            // The kept sync merge is the judgment's only copy of MERGE_HEAD.
+            if sync_adoption.is_none() {
+                let _ = release_worker_worktree(
+                    config,
+                    wt_mgr,
+                    &wt_path,
+                    &branch,
+                    true,
+                    &worktree::RecoverIdentity::new(task.id, &agent_name, "push_lockout_failed"),
+                )
+                .await;
+            }
             guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             return Ok(false);
         }
+        continuation_context
     };
-
-    // Managed workers commit only. Keep ordinary push commands from escaping
-    // the daemon-owned publish boundary while preserving their read/fetch use.
-    if let Err(e) = wt_mgr.disable_push(&wt_path).await {
-        log(&format!("worker push lockout failed: {e}"));
-        let cause =
-            classified_provisioning_cause(&format!("initial worker push lockout failed: {e}"));
-        persist_provisioning_failure(&db_path, task.id, &cause).await;
-        let strikes = poison_tracker.record_strike(
-            task.id,
-            tasks::poison_retry_generation(task.refs.as_deref()),
-        );
-        if strikes >= MAX_POISON_STRIKES {
-            poison_task(&db_path, &agent_name, task.id, strikes, Some(&cause)).await;
-        } else {
-            release_task(&db_path, &agent_name, task.id).await;
-        }
-        // The kept sync merge is the judgment's only copy of MERGE_HEAD.
-        if sync_adoption.is_none() {
-            let _ = release_worker_worktree(
-                config,
-                wt_mgr,
-                &wt_path,
-                &branch,
-                true,
-                &worktree::RecoverIdentity::new(task.id, &agent_name, "push_lockout_failed"),
-            )
-            .await;
-        }
-        guarded_worker_name_release(&db_path, name_pool, &agent_name, task.id).await;
-        return Ok(false);
-    }
 
     // Keep the durable agent-run timestamp and session-log directory keyed by
     // the same captured value. The detail API verifies that identity directly.
@@ -30815,6 +31102,31 @@ async fn spawn_admitted_worker(
     // The capability is issued atomically with the initial run below, before
     // spawn, so every classified launch failure has exact fallback authority.
     let cap_run_id = uuid::Uuid::new_v4().to_string();
+
+    // Clone mode: the run outbox and export step exist before the launch.
+    let clone_run = match clone_workspace.as_ref() {
+        None => None,
+        Some(workspace) => match clone_worker::start_run(config, workspace, &cap_run_id) {
+            Ok(run) => Some(run),
+            Err(error) => {
+                refuse_launch!(format!(
+                    "worker launch refused: clone-mode run outbox failed: {error}"
+                ));
+            }
+        },
+    };
+    let (launch_workspace, launch_workspace_failure) = match clone_run.as_ref() {
+        None => (crate::serve::runner::RunWorkspace::LINKED_WORKTREE, None),
+        Some(run) => match run.run_workspace(config) {
+            Ok(workspace) => (workspace, None),
+            // Never launched: the failure settles through the failed-spawn
+            // path below before any process exists.
+            Err(failure) => (
+                crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+                Some(failure),
+            ),
+        },
+    };
 
     let worker_env_vars = managed_run_environment(config, &agent_name, Some(cap_run_id.as_str()));
 
@@ -31076,7 +31388,7 @@ async fn spawn_admitted_worker(
         }
     };
     let launch = runner::LaunchRequest {
-        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+        workspace: launch_workspace,
         runner: resolved_runner,
         model: &resolved_model,
         effort: &resolved_effort,
@@ -31094,7 +31406,9 @@ async fn spawn_admitted_worker(
             .as_ref()
             .and_then(|retry| retry.continuation_id.clone())
     });
-    let spawn_result = if let Err(failure) = slot_session {
+    let spawn_result = if let Some(failure) = launch_workspace_failure {
+        Err(failure)
+    } else if let Err(failure) = slot_session {
         Err(failure)
     } else if skip_cooling_assignment {
         Err(cooling_profile_failure(&assignment.profile_id))
@@ -31132,6 +31446,9 @@ async fn spawn_admitted_worker(
 
     match spawn_result {
         Ok(proc) => {
+            if let Some(run) = clone_run {
+                clone_worker::register(&cap_run_id, run);
+            }
             // M7: persist PID immediately so crash recovery can clean up
             let spawn_pid = proc.pid();
             {
@@ -34355,6 +34672,9 @@ async fn cleanup_slot_inner(
 
     let runner_kind = state.proc.kind();
     let terminal = state.proc.kill_and_reap().await;
+    // A clone-mode run torn down before its delivery was collected leaves
+    // no pending export behind.
+    clone_worker::discard(config, state.cap_run_id.as_deref());
     if let Some(action) = terminal_action {
         record_captured_terminal_usage_fields(
             "worker",
@@ -36160,14 +36480,62 @@ async fn spawn_remediation_worker(
         .map(|t| t.head_ref.clone())
         .or_else(|| fallback_branch.clone())
         .unwrap();
-    let branch = reviewer::remediation_branch(&agent_name, task_id);
-    let wt_path = config
-        .worktree_base
-        .join(format!("{}-t{}", agent_name, task_id));
+    // Clone mode reworks in the task's allocated workspace on its allocated
+    // branch, which the first delivery published as the PR head.
+    let clone_allocation = if config.clone_read_only.is_some() {
+        let p = db_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<(String, String)>> {
+            let conn = quorum_core::db::open(&p)?;
+            Ok(conn
+                .query_row(
+                    "SELECT branch, worktree FROM task_branches WHERE task_id=?1",
+                    [task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+        .await
+        .map_err(|e| QuorumError::Io(format!("clone remediation allocation join: {e}")))?
+        .map_err(|e| e.to_string())
+        .and_then(|allocation| {
+            allocation.ok_or_else(|| format!("task #{task_id} has no clone workspace allocation"))
+        })
+        .map(Some)
+    } else {
+        Ok(None)
+    };
+    let (branch, wt_path) = match &clone_allocation {
+        Ok(Some((branch, worktree))) => (branch.clone(), PathBuf::from(worktree)),
+        _ => (
+            reviewer::remediation_branch(&agent_name, task_id),
+            config
+                .worktree_base
+                .join(format!("{}-t{}", agent_name, task_id)),
+        ),
+    };
 
     let task_repo_dir = &config.repo_dir;
     let mut remediation_resume: Option<ContinuationResume> = None;
+    let mut clone_workspace = None;
     let provision_result: std::result::Result<Option<ContinuationBaseMerge>, String> = async {
+        if config.clone_read_only.is_some() {
+            clone_allocation.clone()?;
+            if pr_target.as_ref().is_some_and(|target| target.is_fork) {
+                return Err("fork PR: clone-mode remediation cannot push to the fork".into());
+            }
+            clone_workspace = Some(
+                clone_worker::provision_worker(
+                    config,
+                    task_id,
+                    &agent_name,
+                    &branch,
+                    &wt_path,
+                    &effective_base_branch,
+                )
+                .await?,
+            );
+            return Ok(None);
+        }
         release_leftover_worker_checkout(config, wt_mgr, &wt_path, &branch, true, task_id).await?;
         let trusted_recover = latest_trusted_recover(config, wt_mgr, task_id).await?;
         if let Some(ref target) = pr_target {
@@ -36708,8 +37076,31 @@ async fn spawn_remediation_worker(
         runner_continuation_id(remediation_kind, &session_id, continuation_id.as_deref());
     let fresh_grok_handoff =
         remediation_kind == runner::AgentKind::Grok && launch_continuation_id.is_none();
+    // Clone mode: the run outbox and export step exist before the launch; a
+    // failure settles through the failed-spawn path below.
+    let clone_run = clone_workspace
+        .as_ref()
+        .map(|workspace| clone_worker::start_run(config, workspace, &cap_run_id));
+    let (launch_workspace, launch_workspace_failure) = match clone_run.as_ref() {
+        None => (crate::serve::runner::RunWorkspace::LINKED_WORKTREE, None),
+        Some(Ok(run)) => match run.run_workspace(config) {
+            Ok(workspace) => (workspace, None),
+            Err(failure) => (
+                crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+                Some(failure),
+            ),
+        },
+        Some(Err(error)) => (
+            crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+            Some(runner::RunnerFailure::classified(
+                runner::FailureDisposition::NonFailover,
+                format!("clone-mode remediation run outbox failed: {error}"),
+                std::io::ErrorKind::Other,
+            )),
+        ),
+    };
     let launch = runner::LaunchRequest {
-        workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
+        workspace: launch_workspace,
         runner: remediation_runner,
         model: &remediation_model,
         effort: &remediation_effort,
@@ -36720,7 +37111,9 @@ async fn spawn_remediation_worker(
         continuation_id: launch_continuation_id,
         managed: managed_launch(config, runner::AgentMcpRole::Worker),
     };
-    let spawn_result = if let Err(failure) = remediation_session {
+    let spawn_result = if let Some(failure) = launch_workspace_failure {
+        Err(failure)
+    } else if let Err(failure) = remediation_session {
         Err(failure)
     } else if fresh_grok_handoff {
         // A workerless review-only task begins its first managed Grok turn in
@@ -36823,6 +37216,9 @@ async fn spawn_remediation_worker(
 
     match launched {
         Ok((proc, worker_run_id)) => {
+            if let Some(Ok(run)) = clone_run {
+                clone_worker::register(&cap_run_id, run);
+            }
             let now_instant = std::time::Instant::now();
             workers.push(SlotState {
                 agent_name: agent_name.clone(),
@@ -36892,6 +37288,7 @@ async fn spawn_remediation_worker(
                 .await;
             }
             cleanup_failed_remediation_identity(db_path, &agent_name, &cap_run_id).await;
+            clone_worker::discard(config, Some(&cap_run_id));
             let _ = release_worker_worktree(
                 config,
                 wt_mgr,
