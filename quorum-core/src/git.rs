@@ -310,6 +310,138 @@ pub fn remote_url_scheme(url: &str) -> Result<&'static str> {
     }
 }
 
+/// The origin (`https://host[:port]/`) of an `https` remote URL, the scope
+/// of the credential header [`credential_config_env`] builds. Refuses every
+/// other scheme and every URL [`remote_url_scheme`] refuses (exit 2).
+pub fn https_origin(remote_url: &str) -> Result<String> {
+    let reject = |why: &str| {
+        Err(QuorumError::Usage(format!(
+            "remote_url {remote_url:?}: {why}"
+        )))
+    };
+    if remote_url_scheme(remote_url)? != "https" {
+        return reject("credentials attach only to https remotes");
+    }
+    let authority = remote_url["https://".len()..]
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if authority
+        .bytes()
+        .any(|b| matches!(b, b'?' | b'#' | b'\\') || b.is_ascii_whitespace())
+    {
+        return reject("has an invalid host");
+    }
+    Ok(format!("https://{}/", authority.to_ascii_lowercase()))
+}
+
+/// Environment-only git configuration that authenticates one child against
+/// `origin` (as returned by [`https_origin`]) with `token`:
+///
+/// - entry 0 resets `credential.helper` to empty, so no operator or global
+///   helper (and no `~/.git-credentials` store) is consulted;
+/// - entry 1 sets `http.<origin>.extraHeader` to
+///   `Authorization: Basic base64("x-access-token:" + token)`, scoped to the
+///   origin;
+/// - entry 2 sets `http.followRedirects=false`: git rewrites its base URL after
+///   a followed redirect and would send the header to the new host.
+///
+/// Returned as `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
+/// pairs numbered from 0. The token never reaches argv, a URL, or a config
+/// file. Refuses a non-origin, an empty token, or a token with control
+/// characters (exit 2).
+pub fn credential_config_env(origin: &str, token: &str) -> Result<Vec<(OsString, OsString)>> {
+    if https_origin(origin)? != origin {
+        return Err(QuorumError::Usage(format!(
+            "{origin:?} is not an https origin (https://host[:port]/)"
+        )));
+    }
+    let mut env = Vec::new();
+    append_config_env(&mut env, &credential_config(origin, token)?.0);
+    Ok(env)
+}
+
+/// The [`credential_config_env`] entries for `origin`, unvalidated.
+fn credential_config(origin: &str, token: &str) -> Result<CredentialConfig> {
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return Err(QuorumError::Usage(
+            "credential token must be non-empty without control characters".into(),
+        ));
+    }
+    let basic = base64_encode(format!("x-access-token:{token}").as_bytes());
+    Ok(CredentialConfig(vec![
+        ("credential.helper".into(), String::new()),
+        (
+            format!("http.{origin}.extraHeader"),
+            format!("Authorization: Basic {basic}"),
+        ),
+        ("http.followRedirects".into(), "false".into()),
+    ]))
+}
+
+/// Append `entries` to `env` as `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`,
+/// numbered after any `GIT_CONFIG_COUNT` entries `env` already carries, and
+/// set `GIT_CONFIG_COUNT` to the new total.
+///
+/// # Panics
+/// If `env` carries a `GIT_CONFIG_COUNT` that is not a count: the profile
+/// environment is daemon-built, so that is a construction bug.
+fn append_config_env(env: &mut Vec<(OsString, OsString)>, entries: &[(String, String)]) {
+    let existing = env.iter().position(|(key, _)| key == "GIT_CONFIG_COUNT");
+    let start = existing.map_or(0, |index| {
+        env[index]
+            .1
+            .to_str()
+            .and_then(|count| count.parse::<usize>().ok())
+            .expect("profile GIT_CONFIG_COUNT is a count")
+    });
+    for (offset, (key, value)) in entries.iter().enumerate() {
+        let n = start + offset;
+        env.push((format!("GIT_CONFIG_KEY_{n}").into(), key.into()));
+        env.push((format!("GIT_CONFIG_VALUE_{n}").into(), value.into()));
+    }
+    let count = OsString::from((start + entries.len()).to_string());
+    match existing {
+        Some(index) => env[index].1 = count,
+        None => env.push(("GIT_CONFIG_COUNT".into(), count)),
+    }
+}
+
+/// Standard base64 with padding (RFC 4648 §4).
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let bytes = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let group = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(group >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Credential configuration entries attached to a [`TransportGit`]. `Debug`
+/// redacts the values: they carry the token.
+#[derive(Clone)]
+struct CredentialConfig(Vec<(String, String)>);
+
+impl std::fmt::Debug for CredentialConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(key, _)| (key, "<redacted>")))
+            .finish()
+    }
+}
+
 /// Startup context shared by every hardened git command: the git binary, the
 /// daemon state directory, and the environment captured from the daemon.
 #[derive(Clone, Debug)]
@@ -457,6 +589,7 @@ impl HardenedGit {
             remote_url: remote_url.to_string(),
             scheme,
             config,
+            credential: None,
         };
         transport.verify_remote_url()?;
         Ok(transport)
@@ -784,11 +917,23 @@ pub struct TransportGit {
     remote_url: String,
     scheme: &'static str,
     config: TransportConfig,
+    credential: Option<CredentialConfig>,
 }
 
 impl TransportGit {
     pub fn remote_url(&self) -> &str {
         &self.remote_url
+    }
+
+    /// Attach `token` to every command this profile builds, as the
+    /// [`credential_config_env`] entries for the origin of `remote_url`. The
+    /// entries are appended to the child environment after the profile
+    /// cleared it, numbered after any `GIT_CONFIG_COUNT` entries the profile
+    /// sets. Refuses a non-`https` remote or an invalid token (exit 2).
+    pub fn with_credential_env(mut self, token: &str) -> Result<Self> {
+        let origin = https_origin(&self.remote_url)?;
+        self.credential = Some(credential_config(&origin, token)?);
+        Ok(self)
     }
 
     pub fn scheme(&self) -> &'static str {
@@ -814,14 +959,18 @@ impl TransportGit {
     }
 
     fn with_config(&self, sub: &'static str, extra_config: Vec<String>) -> GitCommand {
-        self.ctx.repo_command(
+        let mut command = self.ctx.repo_command(
             &self.git_dir,
             sub,
             self.format.empty_tree(),
             self.scheme,
             Some(self.config),
             extra_config,
-        )
+        );
+        if let Some(credential) = &self.credential {
+            append_config_env(&mut command.env, &credential.0);
+        }
+        command
     }
 
     /// Refuse a rewritten remote URL (exit 2). Run before the first transport
@@ -896,13 +1045,39 @@ impl TransportGit {
 /// [`GitCommand::arg`]; data (SHAs, ref names, URLs, refspecs) goes through
 /// [`GitCommand::data`], [`GitCommand::sha`], or [`GitCommand::ref_name`],
 /// which place it after `--end-of-options`.
-#[derive(Debug)]
 pub struct GitCommand {
     program: PathBuf,
     cwd: PathBuf,
     env: Vec<(OsString, OsString)>,
     argv: Vec<OsString>,
     data_started: bool,
+}
+
+/// Redacts `GIT_CONFIG_VALUE_<n>`: environment configuration may carry a
+/// credential ([`TransportGit::with_credential_env`]).
+impl std::fmt::Debug for GitCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: Vec<(&OsStr, &OsStr)> = self
+            .env
+            .iter()
+            .map(|(key, value)| {
+                let redact = key.as_bytes().starts_with(b"GIT_CONFIG_VALUE_");
+                let value = if redact {
+                    OsStr::new("<redacted>")
+                } else {
+                    value.as_os_str()
+                };
+                (key.as_os_str(), value)
+            })
+            .collect();
+        f.debug_struct("GitCommand")
+            .field("program", &self.program)
+            .field("cwd", &self.cwd)
+            .field("env", &env)
+            .field("argv", &self.argv)
+            .field("data_started", &self.data_started)
+            .finish()
+    }
 }
 
 impl GitCommand {
@@ -2392,6 +2567,7 @@ mod tests {
             remote_url: "https://github.com/owner/name.git".into(),
             scheme: "https",
             config,
+            credential: None,
         }
     }
 
@@ -2778,5 +2954,459 @@ mod tests {
         let link = root.path().join("link");
         std::os::unix::fs::symlink(root.path(), &link).unwrap();
         assert_eq!(prepare_empty_dir(&link).unwrap_err().exit_code(), 3);
+    }
+
+    const TOKEN: &str = "tok-123";
+    const TOKEN_BASIC: &str = "eC1hY2Nlc3MtdG9rZW46dG9rLTEyMw==";
+
+    fn pairs(env: &[(OsString, OsString)]) -> Vec<(String, String)> {
+        env.iter()
+            .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))
+            .collect()
+    }
+
+    fn credential_pairs(origin: &str, first: usize) -> Vec<(String, String)> {
+        let entries = [
+            ("credential.helper".to_string(), String::new()),
+            (
+                format!("http.{origin}.extraHeader"),
+                format!("Authorization: Basic {TOKEN_BASIC}"),
+            ),
+            ("http.followRedirects".to_string(), "false".to_string()),
+        ];
+        let mut env = Vec::new();
+        for (offset, (key, value)) in entries.into_iter().enumerate() {
+            env.push((format!("GIT_CONFIG_KEY_{}", first + offset), key));
+            env.push((format!("GIT_CONFIG_VALUE_{}", first + offset), value));
+        }
+        env
+    }
+
+    #[test]
+    fn https_origin_keeps_scheme_host_and_port_only() {
+        for (url, origin) in [
+            ("https://github.com/owner/name.git", "https://github.com/"),
+            ("https://GitHub.COM/owner/name", "https://github.com/"),
+            (
+                "https://git.example:8443/a/b.git",
+                "https://git.example:8443/",
+            ),
+            ("https://[::1]:8443/a.git", "https://[::1]:8443/"),
+            ("https://host", "https://host/"),
+        ] {
+            assert_eq!(https_origin(url).unwrap(), origin, "{url}");
+        }
+        for url in [
+            "ssh://git@github.com/owner/name.git",
+            "git@github.com:owner/name.git",
+            "file:///srv/repo.git",
+            "http://github.com/owner/name.git",
+            "https://x-access-token:secret@github.com/owner/name.git",
+            "https://github.com?x=1",
+            "https://github.com#frag",
+            "https:///path",
+            "",
+        ] {
+            assert_eq!(https_origin(url).unwrap_err().exit_code(), 2, "{url}");
+        }
+    }
+
+    #[test]
+    fn credential_config_env_resets_helpers_then_scopes_the_header() {
+        let env = credential_config_env("https://github.com/", TOKEN).unwrap();
+        let mut expected = credential_pairs("https://github.com/", 0);
+        expected.push(("GIT_CONFIG_COUNT".into(), "3".into()));
+        assert_eq!(pairs(&env), expected);
+
+        for origin in [
+            "https://github.com",
+            "https://github.com/owner/",
+            "http://github.com/",
+            "ssh://github.com/",
+            "https://GitHub.com/",
+        ] {
+            let error = credential_config_env(origin, TOKEN).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{origin}");
+        }
+        for token in ["", "a\nb", "a\rb", "a\0b", "a\tb"] {
+            let error = credential_config_env("https://github.com/", token).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{token:?}");
+            assert!(!error.to_string().contains(token) || token.is_empty());
+        }
+    }
+
+    #[test]
+    fn base64_matches_rfc_4648_vectors() {
+        for (input, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+            ("x-access-token:tok-123", TOKEN_BASIC),
+        ] {
+            assert_eq!(base64_encode(input.as_bytes()), encoded, "{input}");
+        }
+    }
+
+    #[test]
+    fn credential_env_is_renumbered_after_existing_config_entries() {
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
+            ("GIT_CONFIG_KEY_0".into(), "a.b".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "1".into()),
+            ("GIT_CONFIG_KEY_1".into(), "c.d".into()),
+            ("GIT_CONFIG_VALUE_1".into(), "2".into()),
+        ];
+        let config = credential_config("https://github.com/", TOKEN).unwrap();
+        append_config_env(&mut env, &config.0);
+        let mut expected: Vec<(String, String)> = [
+            ("GIT_CONFIG_COUNT", "5"),
+            ("GIT_CONFIG_KEY_0", "a.b"),
+            ("GIT_CONFIG_VALUE_0", "1"),
+            ("GIT_CONFIG_KEY_1", "c.d"),
+            ("GIT_CONFIG_VALUE_1", "2"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        expected.extend(credential_pairs("https://github.com/", 2));
+        assert_eq!(pairs(&env), expected);
+    }
+
+    #[test]
+    fn credentialed_transport_adds_only_config_env_after_the_profile() {
+        for config in [TransportConfig::Hermetic, TransportConfig::Inherit] {
+            let plain = transport(config);
+            let authed = transport(config).with_credential_env(TOKEN).unwrap();
+            let builds: [fn(&TransportGit) -> GitCommand; 3] = [
+                |t| t.command("ls-remote"),
+                |t| t.command("push"),
+                |t| t.fetch(&["missingEmail".to_string()]).unwrap(),
+            ];
+            for build in builds {
+                let before = build(&plain);
+                let after = build(&authed);
+                assert_eq!(after.argv(), before.argv());
+                assert_eq!(after.current_dir(), before.current_dir());
+                let mut expected = env_strings(&before);
+                expected.extend(credential_pairs("https://github.com/", 0));
+                expected.push(("GIT_CONFIG_COUNT".into(), "3".into()));
+                assert_eq!(env_strings(&after), expected);
+                assert!(env_strings(&before)
+                    .iter()
+                    .all(|(k, _)| !k.starts_with("GIT_CONFIG_COUNT")
+                        && !k.starts_with("GIT_CONFIG_KEY")
+                        && !k.starts_with("GIT_CONFIG_VALUE")));
+                for arg in strings(after.argv()) {
+                    assert!(!arg.contains(TOKEN) && !arg.contains(TOKEN_BASIC), "{arg}");
+                }
+                let debug = format!("{after:?} {authed:?}");
+                assert!(!debug.contains(TOKEN) && !debug.contains(TOKEN_BASIC));
+            }
+        }
+        let mut ssh = transport(TransportConfig::Hermetic);
+        ssh.remote_url = "ssh://git@github.com/owner/name.git".into();
+        ssh.scheme = "ssh";
+        assert_eq!(ssh.with_credential_env(TOKEN).unwrap_err().exit_code(), 2);
+        let error = transport(TransportConfig::Hermetic)
+            .with_credential_env("bad\ntoken")
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// An in-process HTTP server that records each request head and answers
+    /// every request with `response`.
+    fn http_recorder(ip: &str, response: String) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                recorded.lock().unwrap().push(head);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (origin, requests)
+    }
+
+    const UNAUTHORIZED: &str = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic \
+                                realm=\"git\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn authorizations(requests: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|head| head.lines().map(str::to_string).collect::<Vec<_>>())
+            .filter(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+            .collect()
+    }
+
+    /// A real git context whose daemon `HOME` is `home`, a bare repository
+    /// holding one commit on `refs/heads/main`, and a transport against the
+    /// plain-HTTP `remote` (quorum-core has no TLS server; the scheme only
+    /// changes the protocol allowlist, so the profile is otherwise the
+    /// production one).
+    fn http_transport(
+        root: &Path,
+        config: TransportConfig,
+        origin: &str,
+        credential: bool,
+    ) -> TransportGit {
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let mut env = vec![(OsString::from("HOME"), home.into_os_string())];
+        if let Some(path) = std::env::var_os("PATH") {
+            env.push(("PATH".into(), path));
+        }
+        let ctx = HardenedGit::startup_with_env(
+            "git",
+            root.join("state"),
+            WorkspaceMode::LinkedWorktree,
+            env,
+        )
+        .unwrap();
+        let repo = root.join("repo.git");
+        if !repo.exists() {
+            let status = git_command("git")
+                .args(["init", "--bare", "-q", "-b", "main"])
+                .arg(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let local = ctx.local(&repo, ObjectFormat::Sha1);
+            let output = local
+                .command("commit-tree")
+                .args(["-m", "init"])
+                .data(EMPTY_TREE_SHA1)
+                .into_command()
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let sha = String::from_utf8(output.stdout).unwrap();
+            let output = local
+                .command("update-ref")
+                .ref_name("refs/heads/main")
+                .unwrap()
+                .sha(sha.trim())
+                .unwrap()
+                .into_command()
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let transport = TransportGit {
+            ctx,
+            git_dir: repo,
+            format: ObjectFormat::Sha1,
+            remote_url: format!("{origin}owner/name.git"),
+            scheme: "http",
+            config,
+            credential: None,
+        };
+        transport.verify_remote_url().unwrap();
+        if !credential {
+            return transport;
+        }
+        TransportGit {
+            credential: Some(credential_config(origin, TOKEN).unwrap()),
+            ..transport
+        }
+    }
+
+    /// Run `git ls-remote`, `git fetch`, and `git push` against the remote.
+    /// Each is expected to fail: the server only answers 401 or a redirect.
+    fn run_transports(transport: &TransportGit) -> Vec<Vec<String>> {
+        let url = transport.remote_url().to_string();
+        let commands = [
+            transport.command("ls-remote").data(&url),
+            transport
+                .fetch(&[])
+                .unwrap()
+                .args(["--quiet", "--no-write-fetch-head"])
+                .data(&url)
+                .data("+refs/heads/main:refs/remotes/origin/main"),
+            transport
+                .command("push")
+                .data(&url)
+                .data("refs/heads/main:refs/heads/main"),
+        ];
+        let mut argvs = Vec::new();
+        for command in commands {
+            argvs.push(strings(command.argv()));
+            let output = command
+                .output_bounded(None, 1 << 20, Duration::from_secs(60))
+                .unwrap();
+            assert!(!output.status.success());
+        }
+        argvs
+    }
+
+    fn assert_token_absent(root: &Path, argvs: &[Vec<String>]) {
+        for arg in argvs.iter().flatten() {
+            assert!(!arg.contains(TOKEN) && !arg.contains(TOKEN_BASIC), "{arg}");
+        }
+        for file in [
+            root.join("repo.git/config"),
+            root.join("home/.gitconfig"),
+            root.join("home/.git-credentials"),
+        ] {
+            let Ok(contents) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            assert!(
+                !contents.contains(TOKEN) && !contents.contains(TOKEN_BASIC),
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn credential_header_reaches_only_the_origin_through_env() {
+        for config in [TransportConfig::Hermetic, TransportConfig::Inherit] {
+            let root = tempfile::tempdir().unwrap();
+            let (origin, requests) = http_recorder("127.0.0.1", UNAUTHORIZED.into());
+            let transport = http_transport(root.path(), config, &origin, true);
+            let argvs = run_transports(&transport);
+            let heads = requests.lock().unwrap().clone();
+            for service in ["git-upload-pack", "git-receive-pack"] {
+                assert!(
+                    heads
+                        .iter()
+                        .any(|h| h.contains(&format!("service={service}"))),
+                    "{config:?} {heads:?}"
+                );
+            }
+            let auth = authorizations(&requests);
+            assert_eq!(auth.len(), 3, "{config:?} {heads:?}");
+            for line in auth {
+                assert_eq!(line, format!("Authorization: Basic {TOKEN_BASIC}"));
+            }
+            assert_token_absent(root.path(), &argvs);
+
+            // Without the credential, no header is sent.
+            let root = tempfile::tempdir().unwrap();
+            let (origin, requests) = http_recorder("127.0.0.1", UNAUTHORIZED.into());
+            run_transports(&http_transport(root.path(), config, &origin, false));
+            assert!(!requests.lock().unwrap().is_empty());
+            assert!(authorizations(&requests).is_empty(), "{config:?}");
+        }
+    }
+
+    #[test]
+    fn credential_env_ignores_planted_helpers_and_stored_credentials() {
+        let stolen = "eC1hY2Nlc3MtdG9rZW46c3RvbGVu"; // x-access-token:stolen
+        for credential in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (origin, requests) = http_recorder("127.0.0.1", UNAUTHORIZED.into());
+            let home = root.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let tripwire = root.path().join("tripwire");
+            std::fs::write(
+                home.join(".gitconfig"),
+                format!(
+                    "[credential]\n\thelper = \"!f() {{ echo \\\"$1\\\" >> '{}'; }}; f\"\n\
+                     \thelper = store\n",
+                    tripwire.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                home.join(".git-credentials"),
+                format!(
+                    "http://x-access-token:stolen@{}\n",
+                    &origin[7..origin.len() - 1]
+                ),
+            )
+            .unwrap();
+            let transport =
+                http_transport(root.path(), TransportConfig::Inherit, &origin, credential);
+            let argvs = run_transports(&transport);
+            let tripped = std::fs::read_to_string(&tripwire).unwrap_or_default();
+            let auth = authorizations(&requests);
+            if credential {
+                assert_eq!(tripped, "", "a planted helper ran");
+                assert!(auth.iter().all(|line| !line.contains(stolen)), "{auth:?}");
+                assert!(
+                    auth.iter().all(|line| line.contains(TOKEN_BASIC)),
+                    "{auth:?}"
+                );
+                assert_token_absent(root.path(), &argvs);
+            } else {
+                // Control: the same planted configuration is live without
+                // the credential, so the assertions above are meaningful.
+                assert!(tripped.contains("get"), "{tripped:?}");
+                assert!(auth.iter().any(|line| line.contains(stolen)), "{auth:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn credential_header_does_not_follow_a_cross_host_redirect() {
+        let root = tempfile::tempdir().unwrap();
+        let (other, redirected) = http_recorder("127.0.0.2", UNAUTHORIZED.into());
+        let (origin, requests) = http_recorder(
+            "127.0.0.1",
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {other}owner/name.git/info/refs?\
+                 service=git-upload-pack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        let transport = http_transport(root.path(), TransportConfig::Inherit, &origin, true);
+        let output = transport
+            .command("ls-remote")
+            .data(transport.remote_url())
+            .output_bounded(None, 1 << 20, Duration::from_secs(60))
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(authorizations(&requests).len(), 1);
+        assert!(authorizations(&redirected).is_empty());
+        assert!(redirected.lock().unwrap().is_empty(), "redirect followed");
+    }
+
+    #[test]
+    fn credential_header_does_not_follow_an_insteadof_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        let (other, rewritten) = http_recorder("127.0.0.2", UNAUTHORIZED.into());
+        let (origin, requests) = http_recorder("127.0.0.1", UNAUTHORIZED.into());
+        let transport = http_transport(root.path(), TransportConfig::Inherit, &origin, true);
+        std::fs::write(
+            root.path().join("home/.gitconfig"),
+            format!("[url \"{other}\"]\n\tinsteadOf = {origin}\n"),
+        )
+        .unwrap();
+        let error = transport.verify_remote_url().unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        let argvs = run_transports(&transport);
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(!rewritten.lock().unwrap().is_empty());
+        assert!(authorizations(&rewritten).is_empty());
+        assert_token_absent(root.path(), &argvs);
     }
 }

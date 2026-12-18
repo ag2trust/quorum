@@ -76,6 +76,15 @@ impl FetchSource {
         })
     }
 
+    /// Attach `token` to every fetch, push, and `ls-remote` through this
+    /// source ([`TransportGit::with_credential_env`]): environment-only
+    /// configuration scoped to the `https` origin of `remote_url`. Refuses a
+    /// non-`https` remote or an invalid token (exit 2).
+    pub fn with_credential_env(mut self, token: &str) -> Result<Self> {
+        self.transport = self.transport.with_credential_env(token)?;
+        Ok(self)
+    }
+
     pub fn remote_url(&self) -> &str {
         self.transport.remote_url()
     }
@@ -150,5 +159,80 @@ impl PrivateRepo {
                 "fetch {remote} succeeded but {local} names no commit"
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::{credential_config_env, ObjectFormat, WorkspaceMode};
+    use crate::private_repo::validate_remote_url;
+
+    fn env_pairs(command: &crate::git::GitCommand) -> Vec<(String, String)> {
+        command
+            .env()
+            .iter()
+            .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))
+            .collect()
+    }
+
+    #[test]
+    fn credential_env_rides_on_every_transport_command() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let mut env = vec![("HOME".into(), root.path().as_os_str().to_owned())];
+        if let Some(path) = std::env::var_os("PATH") {
+            env.push(("PATH".into(), path));
+        }
+        let hardened =
+            HardenedGit::startup_with_env("git", &state, WorkspaceMode::Clone, env).unwrap();
+        let repo = PrivateRepo::create(&hardened, state.join("repository.git"), ObjectFormat::Sha1)
+            .unwrap();
+        let url = validate_remote_url("https://git.example:8443/owner/name.git").unwrap();
+        let token = "tok-123";
+        let credential = credential_config_env("https://git.example:8443/", token).unwrap();
+        for config in [TransportConfig::Hermetic, TransportConfig::Inherit] {
+            let ignore = ["missingEmail".to_string()];
+            let plain = FetchSource::new(&hardened, &repo, &url, config, &ignore).unwrap();
+            let authed = FetchSource::new(&hardened, &repo, &url, config, &ignore)
+                .unwrap()
+                .with_credential_env(token)
+                .unwrap();
+            let pairs = [
+                (
+                    plain.transport.fetch(&plain.fsck_ignore).unwrap(),
+                    authed.transport.fetch(&authed.fsck_ignore).unwrap(),
+                ),
+                (
+                    plain.transport.command("push"),
+                    authed.transport.command("push"),
+                ),
+                (
+                    plain.transport.command("ls-remote"),
+                    authed.transport.command("ls-remote"),
+                ),
+            ];
+            for (before, after) in pairs {
+                assert_eq!(after.argv(), before.argv());
+                let mut expected = env_pairs(&before);
+                expected.extend(
+                    credential
+                        .iter()
+                        .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into())),
+                );
+                assert_eq!(env_pairs(&after), expected);
+                assert!(before.env_value("GIT_CONFIG_COUNT").is_none());
+            }
+            assert!(!format!("{authed:?}").contains("dG9rLTEyMw"));
+            assert!(!format!("{authed:?}").contains(token));
+        }
+
+        let ssh = validate_remote_url("ssh://git@git.example/owner/name.git").unwrap();
+        let error = FetchSource::new(&hardened, &repo, &ssh, TransportConfig::Hermetic, &[])
+            .unwrap()
+            .with_credential_env(token)
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
     }
 }
