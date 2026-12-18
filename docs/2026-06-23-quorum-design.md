@@ -746,7 +746,13 @@ flag (see Text safety). **Output is JSON by default** (only `status` renders a h
   open receives one pinned-head retry, and closed/unknown fails with evidence. When a clean-path
   row that owns a PR fails, the daemon then closes that PR with a sync-id comment and removes the
   `sync/<id>` branch, locally and on `origin`, plus its worktree. This step is best-effort and
-  idempotent, and its failures are logged. Drift scans treat PRs of active sync rows as
+  idempotent, and its failures are logged. Separately, at startup and on the periodic
+  housekeeping pass, the daemon reclaims the local checkout of every finished sync: for each
+  `branch-sync-worktrees/<id>` directory or local `sync/<id>` branch whose row is terminal and
+  whose bound judgment task, if any, is terminal and not held by a live slot, it removes the
+  worktree (deregistering it, tolerating stale registrations) and the local branch. Remote
+  branches and PRs are untouched; failures are logged and retried, never `errors` rows or row
+  changes. Drift scans treat PRs of active sync rows as
   daemon-backed, so only an orphaned PR is reported. `pinned` may end
   `noop` or become `conflict`; `failed` and `cancelled` may end any active phase. Phase changes
   are guarded compare-and-set updates and reject backward, skipped, and same-phase writes, so
@@ -1849,6 +1855,14 @@ provisioning and merge.
   clear only stale runtime ownership, and retry remediation on the existing PR branch.
   Provisioning exhaustion parks loudly in `failed` with a `rework` resume marker; it never
   degrades to a generic `open` task or a fresh implementation prompt.
+  The remediation reconcilers (failed-CI and remediation retry) never claim a task that
+  carries an un-retried worker provider block, and the guarded remediation claim refuses
+  it even after the retained lease expires; only `task-retry` resumes it. A lost
+  remediation claim for a task the daemon runs no worker for durably backs off
+  (`remediation_claim_retry_after`, 15 s doubling to 300 s, cleared by a won claim or
+  `task-retry`). When a live lease the daemon no longer runs caused the loss, it also
+  spends one CI provision strike, so the existing strike limit parks the task instead of
+  waiting on the orphaned lease. Neither path spends a rework round or recovery attempt.
 - **Pre-review conflict.** GitHub runs no `pull_request` workflows on a conflicting PR,
   so its rollup stays empty and every required job reads `absent`. Before the gate starts
   or evaluates a wait, the shared per-PR mergeability read (same `pre_review_external_poll_due`
@@ -2969,28 +2983,29 @@ Approval policy is always `never`; no human exists inside a managed run.
 
 ### Worker work preservation (recover refs)
 
-Workers commit but never push, so a daemon teardown that force-removes a worker worktree
-or deletes its branch would destroy uncommitted edits and committed-but-unpushed commits.
-Before every such destruction (slot cleanup for every end reason, refused/failed launch
-cleanup, remediation spawn failure, startup worktree GC, and decomposition cleanup
-`remove_exact`) the daemon snapshots what would be lost into
-`refs/quorum-recover/t<task_id>/<unix_millis>/<agent>/<reason>`. The namespace is outside
+Workers commit but never push, so a daemon teardown that discards a worker worktree or
+deletes its branch would destroy uncommitted edits and committed-but-unpushed commits.
+Every such teardown (slot cleanup for every end reason, refused/failed launch cleanup,
+remediation spawn failure, startup worktree GC, and decomposition cleanup `remove_exact`)
+first pins committed work that would be lost into
+`refs/quorum-recover/t<task_id>/<unix_millis>/<agent>/<reason>`, then *retires* the
+worktree directory instead of removing it: the directory is renamed (no-replace) to
+`<worktree_base>/.retired/<name>-<unix_millis>`, and `git worktree prune` in `repo_dir`
+drops its registration. A registration that survives the prune (for example a locked
+worktree) fails the teardown loudly; the directory stays retired. The `.retired/` root must
+be a real directory (never a symlink) and is never a GC candidate. The namespace is outside
 `refs/heads/`, so branch deletion, branch sweeps, and default pushes never touch it, and it
 never collides with operator-made `recover/*` branches. Uncommitted state (tracked edits,
-deletions, untracked-not-ignored files) is captured with plumbing in a throwaway
-`GIT_INDEX_FILE` (`read-tree HEAD`, `add -A`, `write-tree`, `commit-tree -p HEAD` under a
-fixed `quorum-daemon` identity), so no hooks run and the worktree and its index are
-untouched. If capturing untracked files fails (for example a huge untracked tree times
-out), the snapshot falls back to tracked changes only (`add -u`), the ref reason gains a
-`-tracked-only` suffix, and an `errors` row, owner alert, and daemon task note record what
-was skipped. If untracked capture fails and nothing new would be written (no tracked
-changes, or tracked changes already preserved), the untracked files would be lost silently,
-so the release is refused and the worktree kept (the fail-safe path below). Committed work is pinned as-is only when no other ref (excluding the deleted
-branch and the worker-writable recover namespace) reaches it. A clean worktree with nothing
-unique creates no ref. Creation is a create-only `update-ref` CAS, under the worktree-manager lock,
-ordered write ref → record `recover_refs` row → destroy: if recording fails nothing is
-destroyed. Racing teardowns of one worktree create one ref, and a daemon that dies
-mid-snapshot leaves the worktree intact.
+deletions, untracked files) is never snapshotted: running `git add` in a worker-writable
+checkout would run the filters and attribute drivers planted there. It stays on disk in the
+retired directory. Committed work is pinned as-is only when no other ref (excluding the
+deleted branch and the worker-writable recover namespace) reaches it. A worktree with
+nothing unique creates no ref. Creation is a create-only `update-ref` CAS, under the
+worktree-manager lock, ordered write ref → record `recover_refs` row → retire: if recording
+fails nothing is retired. Racing teardowns of one worktree create one ref, and a daemon that
+dies before retiring leaves the worktree in place. Snapshot refs of uncommitted state
+recorded by earlier daemons (a recorded snapshot parent) remain resumable as described
+below. Retired directories are not yet swept.
 
 Trust: workers share the repository's ref store and can write any ref, so a recover ref is
 never authority by name. Every ref the daemon creates is recorded in `recover_refs`
@@ -3008,13 +3023,13 @@ checkout's registered path and branch. Directory and branch names alone are
 worker-forgeable and never attribute. Anything else goes to the
 `unattributed` bucket (bounded, never resumed).
 
-Fail-safe: if the snapshot fails, nothing is removed or deleted, and an `errors` row
+Fail-safe: if pinning fails, nothing is retired or deleted, and an `errors` row
 (`source=worktree_recover`) plus at most one live owner alert per (task, subject) are
 written. A kept registered checkout is retried by the next provisioning of the same task
 (which owns the task after its atomic claim and so preserves and releases a leftover
 registered checkout at its worktree path first) or by startup GC. An *unregistered*
-directory at that path, left when a teardown's `git worktree remove` failed midway, holds no git
-state to snapshot. Startup GC leaves it. The next provisioning of the task removes it and logs the removal, then provisions
+directory at that path, left when a teardown's worktree removal failed midway, holds no git
+state to pin. Startup GC leaves it. The next provisioning of the task removes it and logs the removal, then provisions
 and resumes from the recover ref as usual. Removal is refused, which fails provisioning loudly,
 unless the path is a real directory directly under `worktree_base`, is not a registered worktree,
 is named by no journal row, and holds no `.git` directory or `.git` file whose gitdir still
@@ -3592,7 +3607,9 @@ those phases. The planning source stays non-dispatchable throughout: it is in `p
 neither the open-task selector nor the classifier queue selects, and the claim SQL's
 source-scoped freeze clause excludes it as defense in depth. Planning never waits on in-flight work, on
 blocked, parked, or provider-blocked tasks, or on live-agent journal rows. There is no automatic
-provider retry for a provider-blocked task; progress requires an operator `task-retry`. Status
+provider retry for a provider-blocked task; progress requires an operator `task-retry`. While
+the block holds, `status` raises an alert naming the provider and its recorded reason
+(for an exhausted fallback, the failed provider's own error followed by the routing outcome). Status
 reports no repository-wide drain: it has no drain-stall projection, health does not count a
 freeze phase as stalled, and a classification-pending reviewer wait carries no freeze context. The
 coordinator settles a previous graph's cached view, marker, and proposal whenever the selected

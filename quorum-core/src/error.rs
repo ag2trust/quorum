@@ -42,6 +42,47 @@ pub enum QuorumError {
     /// I/O failure (stdin/file/fs). Exit 3.
     #[error("io: {0}")]
     Io(String),
+    /// A read-only workspace export failed for a classified reason
+    /// ([`ExportFailure`]); the caller parks or retries on `failure` alone,
+    /// never on the message. Any other export failure is [`QuorumError::Io`].
+    /// Exit 3.
+    #[error("{}: {detail}", .failure.as_str())]
+    Export {
+        failure: ExportFailure,
+        detail: String,
+    },
+}
+
+/// Why `Workspace::export_tree` failed (technical spec, "Read-only roles get
+/// no `.git`", "Bounds").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFailure {
+    /// The archive stream exceeded the caller's `max_export_bytes`. A tree
+    /// that large does not shrink on retry: non-retryable.
+    TooLarge,
+    /// The extractor refused an entry (absolute or `..` path, `.git`
+    /// component, path through a symlink or onto an existing entry, or an
+    /// entry type other than file, directory, or symlink). Non-retryable.
+    UnsafePath,
+    /// The export process exceeded its timeout: a retryable infrastructure
+    /// failure.
+    Timeout,
+}
+
+impl ExportFailure {
+    /// Stable machine-readable name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExportFailure::TooLarge => "export-too-large",
+            ExportFailure::UnsafePath => "export-unsafe-path",
+            ExportFailure::Timeout => "export-timeout",
+        }
+    }
+
+    /// Whether retrying the same export can succeed.
+    pub fn retryable(self) -> bool {
+        matches!(self, ExportFailure::Timeout)
+    }
 }
 
 impl QuorumError {
@@ -74,5 +115,26 @@ mod tests {
             3
         );
         assert_eq!(QuorumError::Io("x".into()).exit_code(), 3);
+        for failure in [
+            ExportFailure::TooLarge,
+            ExportFailure::UnsafePath,
+            ExportFailure::Timeout,
+        ] {
+            let error = QuorumError::Export {
+                failure,
+                detail: "x".into(),
+            };
+            assert_eq!(error.exit_code(), 3);
+            assert_eq!(error.to_string(), format!("{}: x", failure.as_str()));
+        }
+    }
+
+    #[test]
+    fn export_failures_separate_parks_from_retries() {
+        assert_eq!(ExportFailure::TooLarge.as_str(), "export-too-large");
+        assert_eq!(ExportFailure::UnsafePath.as_str(), "export-unsafe-path");
+        assert!(!ExportFailure::TooLarge.retryable());
+        assert!(!ExportFailure::UnsafePath.retryable());
+        assert!(ExportFailure::Timeout.retryable());
     }
 }

@@ -24,7 +24,7 @@ use super::runner::{
     AdapterConfig, AgentEvent, AgentKind, LaunchMode, LaunchRequest, RunnerFailure, RunnerProc,
 };
 use crate::external_runner_spec::ExternalSpec;
-use crate::github_credentials::{GithubCredentialSource, LocalDefaultCredentialSource};
+use crate::github_credentials::{GhCommand, GithubCredentialSource, LocalDefaultCredentialSource};
 use quorum_core::clock;
 use quorum_core::error::{QuorumError, Result};
 use quorum_core::review_findings::{
@@ -1457,56 +1457,54 @@ async fn record_token_usage(request: &CollectionRequest, usage: super::runner::T
 ///
 /// Pagination: list endpoints (reviews, comments, commits) are fetched via
 /// `gh api --paginate --slurp` so every page is retained as a single JSON
-/// array. Repo targeting: `--repo owner/name` is threaded via `GH_REPO` env
-/// var — `gh api` does not accept `-R`.
+/// array. Repo targeting: every child is built by [`GhCommand`] for the
+/// configured `repo_slug`: `GH_REPO` on every child (so `gh api`'s
+/// `{owner}/{repo}` placeholders resolve to it) and `--repo` on `gh pr *`.
+/// Children run in the process empty directory, never `repo_dir`, so no
+/// checkout remote can redirect them. A missing slug fails the fetch loudly.
 pub async fn fetch_inputs(request: &CollectionRequest) -> Result<CollectorInputs> {
-    let pr = request.pr_number;
-    let repo = request.repo_slug.clone();
-    let repo_dir = request.repo_dir.clone();
-    let credentials = &request.credentials;
-
-    let pr_metadata_json = gh_api(
-        &repo,
-        &repo_dir,
-        &format!("repos/{{owner}}/{{repo}}/pulls/{pr}"),
-        false,
-        credentials,
+    let gh = GhCommand::new(
+        request.repo_slug.as_deref(),
+        Arc::clone(&request.credentials),
     )
-    .await?;
+    .map_err(|error| QuorumError::Io(format!("collector gh: {error}")))?;
+    fetch_inputs_with_gh(request, &gh).await
+}
+
+async fn fetch_inputs_with_gh(
+    request: &CollectionRequest,
+    gh: &GhCommand,
+) -> Result<CollectorInputs> {
+    let pr = request.pr_number;
+
+    let pr_metadata_json =
+        gh_api(gh, &format!("repos/{{owner}}/{{repo}}/pulls/{pr}"), false).await?;
     let reviews_json = gh_api(
-        &repo,
-        &repo_dir,
+        gh,
         &format!("repos/{{owner}}/{{repo}}/pulls/{pr}/reviews"),
         true,
-        credentials,
     )
     .await?;
     let review_comments_json = gh_api(
-        &repo,
-        &repo_dir,
+        gh,
         &format!("repos/{{owner}}/{{repo}}/pulls/{pr}/comments"),
         true,
-        credentials,
     )
     .await?;
     let issue_comments_json = gh_api(
-        &repo,
-        &repo_dir,
+        gh,
         &format!("repos/{{owner}}/{{repo}}/issues/{pr}/comments"),
         true,
-        credentials,
     )
     .await?;
     let commits_json = gh_api(
-        &repo,
-        &repo_dir,
+        gh,
         &format!("repos/{{owner}}/{{repo}}/pulls/{pr}/commits"),
         true,
-        credentials,
     )
     .await?;
-    let diff_stat = gh_diff_stat(&repo, &repo_dir, pr, credentials).await?;
-    let checks_summary = gh_checks_summary(&repo, &repo_dir, pr, credentials).await?;
+    let diff_stat = gh_diff_stat(gh, pr).await?;
+    let checks_summary = gh_checks_summary(gh, pr).await?;
     let mut fetched_evidence =
         fetched_evidence_from_json(&reviews_json, &review_comments_json, &issue_comments_json)?
             .into_iter()
@@ -1608,7 +1606,7 @@ async fn build_task_context(db_path: &Path, task_id: Option<i64>) -> TaskContext
 }
 
 /// Build the `gh api` argv. Repo is NOT threaded via `-R` (unsupported by
-/// `gh api`); the caller sets `GH_REPO` in the child env via [`gh_env`]. When
+/// `gh api`); [`GhCommand`] sets `GH_REPO` on the child. When
 /// `paginate` is true, adds `--paginate --slurp` so multi-page collections
 /// return a single JSON array with every page's records preserved.
 pub(crate) fn build_gh_api_args(endpoint: &str, paginate: bool) -> Vec<String> {
@@ -1621,61 +1619,27 @@ pub(crate) fn build_gh_api_args(endpoint: &str, paginate: bool) -> Vec<String> {
     args
 }
 
-/// Env vars to set on any spawned `gh` process so `--repo owner/name` overrides
-/// take effect without relying on the `-R` shorthand (which `gh api` rejects).
-pub(crate) fn gh_env(repo: &Option<String>) -> Vec<(String, String)> {
-    match repo {
-        Some(r) if !r.is_empty() => vec![("GH_REPO".to_string(), r.clone())],
-        _ => Vec::new(),
-    }
-}
-
-async fn gh_api(
-    repo: &Option<String>,
-    cwd: &Path,
-    endpoint: &str,
-    paginate: bool,
-    credentials: &Arc<dyn GithubCredentialSource>,
-) -> Result<String> {
+async fn gh_api(gh: &GhCommand, endpoint: &str, paginate: bool) -> Result<String> {
     let args = build_gh_api_args(endpoint, paginate);
-    run_gh(&args, cwd, &gh_env(repo), credentials).await
+    run_gh(&args, gh).await
 }
 
-async fn gh_diff_stat(
-    repo: &Option<String>,
-    cwd: &Path,
-    pr: i64,
-    credentials: &Arc<dyn GithubCredentialSource>,
-) -> Result<String> {
-    // `gh pr view` accepts `-R` and it is the canonical way to override repo for
-    // the higher-level `gh pr *` surface. Keep it explicit here (belt + braces:
-    // GH_REPO is also set) so a shim that greps the argv sees the target repo.
-    let mut args: Vec<String> = vec![
+async fn gh_diff_stat(gh: &GhCommand, pr: i64) -> Result<String> {
+    // GhCommand inserts `--repo owner/name` after `pr view` (and sets
+    // GH_REPO), so the argv names the target repository explicitly.
+    let args: Vec<String> = vec![
         "pr".into(),
         "view".into(),
         pr.to_string(),
         "--json".into(),
         "changedFiles,additions,deletions,title".into(),
     ];
-    if let Some(r) = repo {
-        args.push("-R".into());
-        args.push(r.clone());
-    }
-    run_gh(&args, cwd, &gh_env(repo), credentials).await
+    run_gh(&args, gh).await
 }
 
-async fn gh_checks_summary(
-    repo: &Option<String>,
-    cwd: &Path,
-    pr: i64,
-    credentials: &Arc<dyn GithubCredentialSource>,
-) -> Result<String> {
-    let mut args: Vec<String> = vec!["pr".into(), "checks".into(), pr.to_string()];
-    if let Some(r) = repo {
-        args.push("-R".into());
-        args.push(r.clone());
-    }
-    match run_gh_raw(&args, cwd, &gh_env(repo), credentials).await {
+async fn gh_checks_summary(gh: &GhCommand, pr: i64) -> Result<String> {
+    let args: Vec<String> = vec!["pr".into(), "checks".into(), pr.to_string()];
+    match run_gh_raw(&args, gh).await {
         Ok(stdout) => Ok(stdout),
         Err(GhError::NoChecks) => Ok("no checks reported".to_string()),
         Err(GhError::Failed(e)) => Err(e),
@@ -1691,13 +1655,8 @@ enum GhError {
     Failed(QuorumError),
 }
 
-async fn run_gh(
-    args: &[String],
-    cwd: &Path,
-    env: &[(String, String)],
-    credentials: &Arc<dyn GithubCredentialSource>,
-) -> Result<String> {
-    match run_gh_raw(args, cwd, env, credentials).await {
+async fn run_gh(args: &[String], gh: &GhCommand) -> Result<String> {
+    match run_gh_raw(args, gh).await {
         Ok(s) => Ok(s),
         Err(GhError::NoChecks) => Err(QuorumError::Io(
             "gh: no checks reported (unexpected in run_gh)".into(),
@@ -1706,32 +1665,17 @@ async fn run_gh(
     }
 }
 
-/// Asks `credentials` for a token before touching the process table, so a
-/// failing source never spawns `gh`. The token reaches the child only via
-/// `GH_TOKEN`, set alongside the caller's `gh_env` vars — never in argv, and
-/// never rendered into the failure message below.
-async fn run_gh_raw(
-    args: &[String],
-    cwd: &Path,
-    env: &[(String, String)],
-    credentials: &Arc<dyn GithubCredentialSource>,
-) -> std::result::Result<String, GhError> {
-    let cwd = cwd.to_path_buf();
+/// Builds the child with [`GhCommand`], which asks the credential source for
+/// a token before touching the process table, so a failing source never
+/// spawns `gh`. The token reaches the child only via `GH_TOKEN` — never in
+/// argv, and never rendered into the failure message below.
+async fn run_gh_raw(args: &[String], gh: &GhCommand) -> std::result::Result<String, GhError> {
     let args = args.to_vec();
-    let env = env.to_vec();
-    let credentials = Arc::clone(credentials);
+    let gh = gh.clone();
     let handle = tokio::task::spawn_blocking(move || -> std::result::Result<String, GhError> {
-        let token = credentials.token().map_err(|e| {
-            GhError::Failed(QuorumError::Io(format!(
-                "GitHub credential unavailable (gh not run): {e}"
-            )))
-        })?;
-        let mut cmd = std::process::Command::new("gh");
-        cmd.args(&args).current_dir(&cwd);
-        for (k, v) in &env {
-            cmd.env(k, v);
-        }
-        token.apply_to_command(&mut cmd);
+        let mut cmd = gh
+            .std_command(&args)
+            .map_err(|e| GhError::Failed(QuorumError::Io(format!("gh: {e}"))))?;
         let out = cmd
             .output()
             .map_err(|e| GhError::Failed(QuorumError::Io(format!("gh: {e}"))))?;
@@ -1775,6 +1719,7 @@ async fn spawn_and_run_classifier(
     };
     let launched = RunnerProc::launch(
         &LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner,
             model: &request.collector_model,
             effort: &request.collector_effort,
@@ -2445,6 +2390,10 @@ async fn process_group_gone_by(pgid: i32, deadline: tokio::time::Instant) -> boo
     }
 }
 
+/// The package-bin locator, shared with other daemon unit tests.
+#[cfg(test)]
+pub(crate) use tests::package_bin;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2811,7 +2760,7 @@ mod tests {
     /// A filtered unit-test run (`cargo test --bin quorum`) does not build the
     /// bins, so they may be missing or stale; `cargo test --workspace` and
     /// `cargo build --bins` build them.
-    fn package_bin(name: &str) -> std::path::PathBuf {
+    pub(crate) fn package_bin(name: &str) -> std::path::PathBuf {
         if let Some(path) = std::env::var_os(format!("CARGO_BIN_EXE_{name}")) {
             return path.into();
         }
@@ -3881,14 +3830,12 @@ mod tests {
         lines: &[serde_json::Value],
         read_turn: bool,
     ) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let transcript = dir.join(format!("{name}.jsonl"));
         let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
         std::fs::write(&transcript, body).unwrap();
         let runs = dir.join(format!("{name}-runs"));
         let path = dir.join(name);
-        std::fs::write(
+        crate::test_exec::write_executable(
             &path,
             format!(
                 "#!/bin/sh\nprintf x >> '{}'\n{}/bin/cat '{}'\nexit 1\n",
@@ -3900,9 +3847,7 @@ mod tests {
                 },
                 transcript.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (path, runs)
     }
 
@@ -4437,108 +4382,45 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--slurp"));
     }
 
-    #[test]
-    fn gh_env_sets_gh_repo_when_repo_provided() {
-        let env = gh_env(&Some("owner/name".into()));
-        assert_eq!(env, vec![("GH_REPO".to_string(), "owner/name".to_string())]);
-    }
-
-    #[test]
-    fn gh_env_empty_when_no_repo_override() {
-        assert!(gh_env(&None).is_empty());
-        assert!(gh_env(&Some(String::new())).is_empty());
-    }
-
-    /// Fake `gh` executable that writes its `GH_TOKEN` env var to `log_path`
-    /// and prints an empty JSON object so `gh_api` succeeds.
-    fn write_token_logging_gh_shim(dir: &std::path::Path, log_path: &std::path::Path) -> PathBuf {
-        let gh_path = dir.join("gh");
-        std::fs::write(
-            &gh_path,
-            format!(
-                "#!/bin/sh\nprintf '%s' \"$GH_TOKEN\" > {log:?}\necho '{{}}'\n",
-                log = log_path
-            ),
-        )
-        .unwrap();
-        let out = std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&gh_path)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "chmod +x failed");
-        gh_path
-    }
-
     #[tokio::test]
     async fn run_gh_passes_gh_token_from_credential_source_to_the_child() {
         const SECRET: &str = "ghs_collector-secret-t433";
-        let dir = tempfile::tempdir().unwrap();
-        let log_path = dir.path().join("gh-token.log");
-        write_token_logging_gh_shim(dir.path(), &log_path);
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail("echo '{}'");
+        let source = Arc::new(crate::github_credentials::FakeCredentialSource::token(
+            SECRET,
+        ));
+        let gh = recorder.install(GhCommand::new(Some("owner/name"), source.clone()).unwrap());
 
-        // Override only PATH on this one child — the shim needs no other
-        // binaries, so the rest of the inherited environment is irrelevant.
-        let env = vec![(
-            "PATH".to_string(),
-            dir.path().to_string_lossy().into_owned(),
-        )];
-        let credentials: Arc<dyn GithubCredentialSource> = Arc::new(
-            crate::github_credentials::FakeCredentialSource::token(SECRET),
-        );
-
-        let result = run_gh(
-            &["api".to_string(), "repos/x/y".to_string()],
-            Path::new("/tmp"),
-            &env,
-            &credentials,
-        )
-        .await;
+        let result = run_gh(&["api".to_string(), "repos/x/y".to_string()], &gh).await;
         assert!(result.is_ok(), "{result:?}");
 
-        let logged = std::fs::read_to_string(&log_path).unwrap();
-        assert_eq!(logged, SECRET, "GH_TOKEN must carry the source's token");
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].env("GH_TOKEN"),
+            Some(SECRET),
+            "GH_TOKEN must carry the source's token"
+        );
+        assert_eq!(source.calls(), 1);
     }
 
     #[tokio::test]
     async fn run_gh_fails_closed_without_spawning_gh_when_the_source_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("gh-was-invoked");
-        let gh_path = dir.path().join("gh");
-        std::fs::write(
-            &gh_path,
-            format!("#!/bin/sh\ntouch {marker:?}\necho '{{}}'\n"),
-        )
-        .unwrap();
-        let out = std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&gh_path)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "chmod +x failed");
-
-        let env = vec![(
-            "PATH".to_string(),
-            dir.path().to_string_lossy().into_owned(),
-        )];
+        let recorder = crate::github_credentials::fake_gh::FakeGhRecorder::with_tail("echo '{}'");
         let credentials: Arc<dyn GithubCredentialSource> =
             Arc::new(crate::github_credentials::FakeCredentialSource::failing(
                 crate::github_credentials::GithubCredentialError::LookupFailed {
                     reason: "no oauth token found".into(),
                 },
             ));
+        let gh = recorder.install(GhCommand::new(Some("owner/name"), credentials).unwrap());
 
-        let err = run_gh(
-            &["api".to_string(), "repos/x/y".to_string()],
-            Path::new("/tmp"),
-            &env,
-            &credentials,
-        )
-        .await
-        .unwrap_err();
+        let err = run_gh(&["api".to_string(), "repos/x/y".to_string()], &gh)
+            .await
+            .unwrap_err();
 
         assert!(
-            !marker.exists(),
+            recorder.calls().is_empty(),
             "a failing credential source must never spawn gh"
         );
         let message = err.to_string();
@@ -4550,6 +4432,109 @@ mod tests {
             message.contains("no oauth token found"),
             "the credential error's reason should propagate: {message}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_inputs_without_a_configured_repo_fails_before_any_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = CollectionRequest::new(
+            7,
+            None,
+            None,
+            dir.path().join("q.db"),
+            dir.path().to_path_buf(),
+            None,
+            false,
+        );
+        let error = fetch_inputs(&request).await.unwrap_err().to_string();
+        assert!(error.contains("no GitHub repository"), "{error}");
+    }
+
+    /// E7: every collector `gh` child (the five `gh api repos/{owner}/{repo}/…`
+    /// calls plus `pr view` / `pr checks`) runs from the empty directory with
+    /// `GH_REPO` for the configured repository and the nonexistent `GIT_DIR`;
+    /// a decoy remote in `repo_dir` (and the test process's own checkout cwd)
+    /// never reaches it.
+    #[tokio::test]
+    async fn fetch_inputs_gh_children_are_hardened_and_ignore_decoy_remotes() {
+        use crate::serve::gh_port_support::{assert_hardened_call, decoy_repo, probing_recorder};
+        const SECRET: &str = "ghs_collector-e7";
+        const REPO: &str = "configured/repo";
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tripwire = crate::serve::hostile_git::Tripwire::new(&root);
+        let repo_dir = decoy_repo(&root, "repo", &tripwire);
+        let recorder = probing_recorder(
+            "case \"$*\" in\n\
+             \x20 *comments*|*reviews*|*commits*) echo '[]' ;;\n\
+             \x20 *) echo '{}' ;;\n\
+             esac",
+        );
+        let source = Arc::new(crate::github_credentials::FakeCredentialSource::token(
+            SECRET,
+        ));
+        let request = CollectionRequest::new(
+            9,
+            None,
+            Some(REPO.into()),
+            root.join("q.db"),
+            repo_dir,
+            None,
+            false,
+        )
+        .with_credentials(source.clone());
+        let gh = recorder.install(GhCommand::new(Some(REPO), source.clone()).unwrap());
+
+        fetch_inputs_with_gh(&request, &gh).await.unwrap();
+
+        let calls = recorder.calls();
+        let argv: Vec<Vec<String>> = calls.iter().map(|call| call.argv.clone()).collect();
+        assert_eq!(
+            argv,
+            [
+                vec!["api", "repos/{owner}/{repo}/pulls/9"],
+                vec![
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/{owner}/{repo}/pulls/9/reviews"
+                ],
+                vec![
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/{owner}/{repo}/pulls/9/comments"
+                ],
+                vec![
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/{owner}/{repo}/issues/9/comments"
+                ],
+                vec![
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "repos/{owner}/{repo}/pulls/9/commits"
+                ],
+                vec![
+                    "pr",
+                    "view",
+                    "--repo",
+                    REPO,
+                    "9",
+                    "--json",
+                    "changedFiles,additions,deletions,title"
+                ],
+                vec!["pr", "checks", "--repo", REPO, "9"],
+            ]
+            .map(|argv| argv.into_iter().map(String::from).collect::<Vec<_>>())
+        );
+        for call in &calls {
+            assert_hardened_call(call, REPO, SECRET);
+        }
+        assert_eq!(source.calls(), calls.len(), "one token fetch per child");
+        tripwire.assert_empty();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4674,13 +4659,7 @@ esac
 "#,
             log = log_path.display()
         );
-        std::fs::write(&shim_path, shim_script).unwrap();
-        let out = std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&shim_path)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "chmod +x failed");
+        crate::test_exec::write_executable(&shim_path, shim_script);
 
         // Isolated QUORUM_HOME so parallel tests don't collide on ~/.quorum.
         let home = tempfile::tempdir().unwrap();
@@ -4780,12 +4759,7 @@ esac
 "#,
             checks = checks_behavior
         );
-        std::fs::write(&shim_path, script).unwrap();
-        std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&shim_path)
-            .output()
-            .unwrap();
+        crate::test_exec::write_executable(&shim_path, script);
         shim_path
     }
 
@@ -4812,6 +4786,8 @@ esac
                     "review-interpret",
                     "--pr",
                     "1",
+                    "--repo",
+                    "no-ci-owner/no-ci-repo",
                     "--agent-bin",
                     fake_agent_path().to_str().unwrap(),
                     "--json",
@@ -4864,6 +4840,8 @@ esac
                     "review-interpret",
                     "--pr",
                     "1",
+                    "--repo",
+                    "no-ci-owner/no-ci-repo",
                     "--agent-bin",
                     fake_agent_path().to_str().unwrap(),
                     "--json",
@@ -4892,9 +4870,7 @@ esac
     use quorum_core::journal;
 
     fn write_executable(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(path, body);
     }
 
     /// Fake Claude binary that never answers: it leaves a descendant in its
@@ -5430,22 +5406,18 @@ esac
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tracked_failure_evidence_never_reaps_a_live_owned_leader() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = setup_git_dir();
         let db = dir.path().join("q.db");
         let _ = db::open(&db).unwrap();
         let (codex, _) = codex_over_usage_limit(dir.path());
         let transcript = dir.path().join("codex.jsonl");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &codex,
             format!(
                 "#!/bin/sh\n(sleep 0.2; /bin/cat '{}'; exec sleep 300) &\nexit 1\n",
                 transcript.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let tracker = CollectorTracker::default();
         let mut request = routed_collector_request(dir.path(), &db, 516, &codex, None);
@@ -5639,6 +5611,9 @@ esac
             review_publication: None,
             external_runner: None,
             commit_identity: crate::serve::test_commit_identity(),
+            push_url: None,
+            clone_read_only: None,
+            transport_credentials: None,
         };
         (config, instance)
     }

@@ -8,7 +8,7 @@ use super::agent::{self, AgentProc, AgentSpec};
 use super::codex_agent::{CodexProc, CodexSpec};
 use super::runner::{
     AdapterConfig, AgentEvent, AgentKind, AgentMcpRole, CapturedOutput, LaunchMode, LaunchRequest,
-    ManagedLaunch, RunnerFailure, RunnerProc,
+    ManagedLaunch, RunWorkspace, RunnerFailure, RunnerProc,
 };
 use super::session_log::{
     ProviderLifecyclePhase, SanitizedCommandKind, SanitizedCompletionOutcome, SanitizedField,
@@ -1732,6 +1732,40 @@ pub async fn spawn_planner(
     external: Option<&ExternalSpec>,
     run: Option<&PlannerRunEnvelope>,
 ) -> std::io::Result<PlannerSlot> {
+    spawn_planner_in(
+        provider,
+        model,
+        effort,
+        repo,
+        prompt,
+        bare,
+        provider_bin,
+        external,
+        run,
+        &RunWorkspace::LINKED_WORKTREE,
+    )
+    .await
+}
+
+/// [`spawn_planner`] for a planner view in `workspace`. A clone-mode view
+/// (`RunWorkspace::clone_read_only`) is an exported tree with no `.git`: the
+/// planner gets the discovery boundary, `GIT_DIR` at the nonexistent
+/// `<state dir>/empty/.none`, and `QUORUM_REPO`, which a tool-less planner
+/// keeps because it is the repository identity, not a credential.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 13
+pub async fn spawn_planner_in(
+    provider: AgentKind,
+    model: &str,
+    effort: &str,
+    repo: &Path,
+    prompt: &str,
+    bare: bool,
+    provider_bin: Option<&str>,
+    external: Option<&ExternalSpec>,
+    run: Option<&PlannerRunEnvelope>,
+    workspace: &RunWorkspace<'_>,
+) -> std::io::Result<PlannerSlot> {
     spawn_planner_with_timeout(
         provider,
         model,
@@ -1742,6 +1776,7 @@ pub async fn spawn_planner(
         provider_bin,
         external,
         run,
+        workspace,
         PLANNER_TIMEOUT,
     )
     .await
@@ -1758,6 +1793,7 @@ async fn spawn_planner_with_timeout(
     provider_bin: Option<&str>,
     external: Option<&ExternalSpec>,
     run: Option<&PlannerRunEnvelope>,
+    workspace: &RunWorkspace<'_>,
     turn_timeout: Duration,
 ) -> std::io::Result<PlannerSlot> {
     if prompt.len() > MAX_PROMPT_BYTES {
@@ -1784,81 +1820,88 @@ async fn spawn_planner_with_timeout(
     let agent_mcp = run.map(|_| crate::serve::runner::AGENT_MCP_SERVER);
     let started_at = tokio::time::Instant::now();
     let deadline = started_at + turn_timeout;
-    let proc =
-        match provider {
-            AgentKind::Codex => {
-                let spec = CodexSpec {
-                    model: model.into(),
-                    effort: effort.into(),
-                    sandbox: "read-only".into(),
-                    worktree: repo.to_path_buf(),
-                    prompt: prompt.into(),
-                    env_vars,
-                };
-                RunnerProc::Codex(CodexProc::spawn_planner(&spec, provider_bin, agent_mcp)?)
-            }
-            AgentKind::Grok => return Err(std::io::Error::new(
+    let proc = match provider {
+        AgentKind::Codex => {
+            let spec = CodexSpec {
+                model: model.into(),
+                effort: effort.into(),
+                sandbox: "read-only".into(),
+                worktree: repo.to_path_buf(),
+                prompt: prompt.into(),
+                env_vars,
+            };
+            RunnerProc::Codex(CodexProc::spawn_planner_in(
+                &spec,
+                provider_bin,
+                agent_mcp,
+                workspace,
+            )?)
+        }
+        AgentKind::Grok => {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Grok decomposition planner refused: managed Grok lifecycle roles are not enabled",
-            )),
-            AgentKind::External => {
-                // The external planner is always a managed run: its read-only
-                // access level and `args_mcp` both follow the Planner role.
-                let Some(envelope) = run else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "external decomposition planner requires a managed run envelope",
-                    ));
-                };
-                let request = LaunchRequest {
-                    runner: AgentKind::External,
-                    model,
-                    effort,
-                    worktree: repo,
-                    prompt,
-                    environment: &env_vars,
-                    mode: LaunchMode::Normal,
-                    continuation_id: None,
-                    managed: Some(ManagedLaunch {
-                        role: AgentMcpRole::Planner,
-                        db_path: &envelope.db_path,
-                    }),
-                };
-                let config = AdapterConfig {
-                    executable: provider_bin,
-                    claude_bare: bare,
-                    claude_allowed_tools: "",
-                    codex_sandbox: "read-only",
-                    grok: Default::default(),
-                    external,
-                };
-                RunnerProc::launch(&request, &config).await?
+            ))
+        }
+        AgentKind::External => {
+            // The external planner is always a managed run: its read-only
+            // access level and `args_mcp` both follow the Planner role.
+            let Some(envelope) = run else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "external decomposition planner requires a managed run envelope",
+                ));
+            };
+            let request = LaunchRequest {
+                workspace: *workspace,
+                runner: AgentKind::External,
+                model,
+                effort,
+                worktree: repo,
+                prompt,
+                environment: &env_vars,
+                mode: LaunchMode::Normal,
+                continuation_id: None,
+                managed: Some(ManagedLaunch {
+                    role: AgentMcpRole::Planner,
+                    db_path: &envelope.db_path,
+                }),
+            };
+            let config = AdapterConfig {
+                executable: provider_bin,
+                claude_bare: bare,
+                claude_allowed_tools: "",
+                codex_sandbox: "read-only",
+                grok: Default::default(),
+                external,
+            };
+            RunnerProc::launch(&request, &config).await?
+        }
+        AgentKind::Claude => {
+            let spec = AgentSpec {
+                kind: AgentKind::Claude,
+                model: model.into(),
+                effort: effort.into(),
+                session_id: run
+                    .map(|envelope| envelope.run_id.clone())
+                    .unwrap_or_else(agent::new_session_id),
+                worktree: repo.to_path_buf(),
+                bare,
+                allowed_tools: "Read,Glob,Grep".into(),
+                env_vars,
+            };
+            let mut proc = AgentProc::spawn_planner_in(&spec, provider_bin, agent_mcp, workspace)?;
+            if let Err(error) = proc
+                .feed_turn_until(&agent::user_turn(prompt), deadline)
+                .await
+            {
+                return Err(proc
+                    .diagnose_first_turn_feed_failure(error, Some(deadline))
+                    .await);
             }
-            AgentKind::Claude => {
-                let spec = AgentSpec {
-                    kind: AgentKind::Claude,
-                    model: model.into(),
-                    effort: effort.into(),
-                    session_id: run
-                        .map(|envelope| envelope.run_id.clone())
-                        .unwrap_or_else(agent::new_session_id),
-                    worktree: repo.to_path_buf(),
-                    bare,
-                    allowed_tools: "Read,Glob,Grep".into(),
-                    env_vars,
-                };
-                let mut proc = AgentProc::spawn_planner(&spec, provider_bin, agent_mcp)?;
-                if let Err(error) = proc
-                    .feed_turn_until(&agent::user_turn(prompt), deadline)
-                    .await
-                {
-                    return Err(proc
-                        .diagnose_first_turn_feed_failure(error, Some(deadline))
-                        .await);
-                }
-                RunnerProc::Claude(proc)
-            }
-        };
+            RunnerProc::Claude(proc)
+        }
+    };
     Ok(PlannerSlot {
         proc,
         provider: provider.to_string(),
@@ -2215,11 +2258,8 @@ mod tests {
 
     #[cfg(unix)]
     fn executable_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let runner = dir.join(name);
-        std::fs::write(&runner, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_executable(&runner, format!("#!/bin/sh\n{body}\n"));
         runner
     }
 
@@ -3292,20 +3332,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn planner_stdin_feed_timeout_kills_and_reaps_no_read_provider() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
         let runner = dir.path().join("claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!(
                 "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
                 pid_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let prompt = "x".repeat(MAX_PROMPT_BYTES - 1024);
 
         for (attempt, timeout) in TEST_STDIN_FEED_TIMEOUTS.into_iter().enumerate() {
@@ -3320,6 +3356,7 @@ mod tests {
                 runner.to_str(),
                 None,
                 None,
+                &RunWorkspace::LINKED_WORKTREE,
                 timeout,
             )
             .await
@@ -3347,17 +3384,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn no_newline_stdout_is_rejected_at_the_read_boundary() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let runner = dir.path().join("claude");
         let chunk = "x".repeat(8192);
-        std::fs::write(
+        crate::test_exec::write_executable(
             &runner,
             format!("#!/bin/sh\nIFS= read -r _turn\nwhile :; do printf '%s' '{chunk}'; done\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut slot = spawn_planner(
             AgentKind::Claude,
@@ -5376,5 +5409,64 @@ mod tests {
         .err()
         .expect("an external planner without an envelope must be refused");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+/// Plan §13 "Restricted spawn": a tool-less planner over an exported tree
+/// (no `.git`) inside an enclosing repository.
+#[cfg(test)]
+mod clone_mode_planner_tests {
+    use super::*;
+    use crate::serve::runner::discovery_probe::{Scene, REPO};
+
+    #[tokio::test]
+    async fn restricted_planner_in_an_exported_tree_resolves_the_repo_through_quorum_repo() {
+        let scene = Scene::new();
+        let view = scene.exported_tree("planner-view");
+        let inputs = scene.empty.state_dir().join("planner-inputs");
+        std::fs::create_dir(&inputs).unwrap();
+        for provider in [AgentKind::Codex, AgentKind::Claude] {
+            let probe = scene.probe(&format!("planner-{provider}"));
+            let workspace = RunWorkspace::clone_read_only(scene.identity(), Some(&inputs));
+            let slot = spawn_planner_in(
+                provider,
+                if provider == AgentKind::Codex {
+                    "gpt-5.6-terra"
+                } else {
+                    CLAUDE_PLANNER_MODEL
+                },
+                PLANNER_EFFORT,
+                &view,
+                "plan",
+                true,
+                probe.script.to_str(),
+                None,
+                // No run envelope: the restricted spawn that strips the
+                // coordination names.
+                None,
+                &workspace,
+            )
+            .await
+            .unwrap();
+            let report = probe.report().await;
+            slot.proc.kill_and_reap().await;
+            assert_eq!(report.toplevel, None, "{provider}: found a repository");
+            assert_eq!(
+                report.env.get("QUORUM_REPO").map(String::as_str),
+                Some(REPO),
+                "{provider}"
+            );
+            assert_eq!(report.init_code, "0", "{provider}: {}", report.init);
+            assert_eq!(report.init["db"], report.db_for(REPO), "{provider}");
+            assert!(!scene.decoy_skill_written(), "{provider}: found the decoy");
+            assert_eq!(
+                report.env.get("GIT_DIR"),
+                Some(&scene.empty.git_dir().display().to_string()),
+                "{provider}"
+            );
+            for name in ["QUORUM_AGENT", "QUORUM_RUN_ID"] {
+                assert!(!report.env.contains_key(name), "{provider}: {name} kept");
+            }
+        }
     }
 }

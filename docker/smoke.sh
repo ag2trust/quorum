@@ -35,8 +35,8 @@ docker run --rm --platform linux/amd64 \
   test -f /data/quorum/repos/smoke__project/quorum.db
   ! grep -a -q -F "$GH_TOKEN" /data/quorum/repos/smoke__project/quorum.db
   ! grep -a -q -F "$GITHUB_TOKEN" /data/quorum/repos/smoke__project/quorum.db
-  git --version | grep -F "2.39.5" >/dev/null
-  gh --version | grep -F "gh version 2.23.0" >/dev/null
+  git --version | grep -F "git version 2.47.3" >/dev/null
+  gh --version | grep -F "gh version 2.107.0" >/dev/null
   codex --version | grep -F "codex-cli 0.146.0" >/dev/null
   tini --version 2>&1 | grep -F "tini version 0.19.0" >/dev/null
   test -f /usr/share/doc/codex/LICENSE

@@ -302,6 +302,47 @@ serve` exits 2 at startup naming `[commit_identity]` instead of failing later in
 a sync. The startup banner shows the resolved identity and its source. The key
 is restart-only.
 
+### GitHub credentials for daemon `gh` calls
+
+By default, the daemon's `gh` calls (PR publication, PR lookups, merge, and the
+startup repository lookup for the self-update poll) use the token `gh` itself
+would use (`gh auth token`). `merge_token_file` optionally gives merge a
+separate identity.
+
+Instead, the serve config can name an issuer that prints a short-lived token:
+
+```toml
+github_credential_command = ["/absolute/path/to/issuer", "--some-flag"]
+github_credential_timeout_secs = 20 # optional; 1..=60, default 20
+```
+
+Contract with the issuer:
+
+- It runs once for every token the daemon needs; nothing is cached.
+- It is executed directly from the argv array (no shell). `argv[0]` must be an
+  absolute path. One operation word is appended as the final argument; every
+  daemon `gh` call currently asks for `pr`.
+- Its environment is cleared except `PATH=/usr/local/bin:/usr/bin:/bin` and
+  `LANG=C`; stdin is `/dev/null` and its working directory is empty.
+- It must exit 0 within the timeout and print the token as the first stdout
+  line. Otherwise the operation that needed the token fails. A timed-out issuer's
+  process group is killed.
+- Failure is never answered with `gh auth token`, a token file, or ambient `gh`
+  auth.
+
+The token is passed to each `gh` child only through its environment, never
+argv, and is kept out of logs, error text, and agent environments. Failures
+quote at most a short, redacted stderr excerpt and never stdout. One identity
+then serves publication and merge: because the daemon authored the PR, it
+posts its verdict as a `COMMENT` review instead of a formal approval
+(one-identity mode). The command
+cannot be combined with `merge_token_file`; `quorum serve` exits 2 if both are
+set. With `github_credential_command` configured, the daemon's push URL must
+be `https://`: the issuer's token is a GitHub HTTP bearer token, which cannot
+authenticate an `ssh://`, scp-like (`user@host:path`), or `file://` remote, so
+`quorum serve` refuses one at startup (exit 2). Without
+`github_credential_command`, behavior is unchanged.
+
 ### Branch responsibilities for operators
 
 `base_branch` and `self_update_branch` are independent settings. Set

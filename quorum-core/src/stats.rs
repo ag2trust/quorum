@@ -3703,6 +3703,39 @@ fn alert_messages(conn: &Connection, now: i64) -> Result<Vec<AlertMessage>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    // A worker provider block holds its task until an owner `task-retry`, and
+    // no agent runs for it meanwhile. Name the provider and its own reason
+    // (for example an expired login) for as long as the hold lasts (#614).
+    let remaining = ALERT_DISPLAY_LIMIT - rows.len() as i64;
+    if remaining > 0 {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, refs, updated_at FROM tasks
+             WHERE status IN ('working','rework') AND {}
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?1",
+            crate::tasks::PROVIDER_BLOCKED_CLAUSE
+        ))?;
+        let blocked = stmt
+            .query_map(params![remaining], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.extend(
+            blocked
+                .into_iter()
+                .map(|(id, refs, updated_at)| AlertMessage {
+                    body: provider_block_alert_body(id, refs.as_deref()),
+                    refs: Some(format!("task#{id}")),
+                    age_secs: (now - updated_at).max(0),
+                    kind: "alert".into(),
+                }),
+        );
+    }
+
     let remaining = ALERT_DISPLAY_LIMIT - rows.len() as i64;
     if remaining > 0 {
         let window_start = now - ALERT_WINDOW_SECS;
@@ -3726,6 +3759,26 @@ fn alert_messages(conn: &Connection, now: i64) -> Result<Vec<AlertMessage>> {
         rows.extend(persisted);
     }
     Ok(rows)
+}
+
+/// Bounded owner-facing text for one provider-blocked task.
+fn provider_block_alert_body(id: i64, refs: Option<&str>) -> String {
+    const MAX_REASON_CHARS: usize = 240;
+    let block = refs
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| crate::runner_state::provider_block(&value));
+    let (provider, reason) = match block {
+        Some(block) => (block.provider, block.reason),
+        None => ("unknown".into(), "malformed provider block".into()),
+    };
+    let mut bounded: String = reason.chars().take(MAX_REASON_CHARS).collect();
+    if reason.chars().count() > MAX_REASON_CHARS {
+        bounded.push('…');
+    }
+    format!(
+        "task #{id} held: provider {provider} blocked ({bounded}); no agent runs until the \
+         provider is restored and `quorum task-retry --task-id {id}` resumes it"
+    )
 }
 
 /// Tasks stuck waiting on external merge conditions (#177).
@@ -5856,6 +5909,76 @@ mod tests {
         assert_eq!(graph.reasons[0], "child failed");
     }
 
+    /// Task #614: a provider-blocked task holds work back, so status names
+    /// the provider and its reason until `task-retry` clears the block.
+    #[test]
+    fn provider_blocked_task_names_provider_failure_in_status_alerts() {
+        let (_d, mut c) = open_tmp();
+        let now = 1_000_000;
+        let blocked = crate::tasks::create(
+            &mut c,
+            "A",
+            "remediation",
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let legacy =
+            crate::tasks::create(&mut c, "A", "legacy", None, 0, None, None, None, None, 100)
+                .unwrap();
+        let retried =
+            crate::tasks::create(&mut c, "A", "retried", None, 0, None, None, None, None, 100)
+                .unwrap();
+        for (id, status, refs) in [
+            (
+                blocked,
+                "rework",
+                r#"{"pr":1105,"runner_provider_block":{"provider":"claude",
+                    "reason":"Claude structured provider error: authentication_failed"}}"#,
+            ),
+            (
+                legacy,
+                "working",
+                r#"{"codex_provider_blocked":true,"codex_provider_error":"quota"}"#,
+            ),
+            (retried, "rework", r#"{"runner_retry":{"requested":true}}"#),
+        ] {
+            c.execute(
+                "UPDATE tasks SET status=?2, refs=?3, updated_at=?4 WHERE id=?1",
+                params![id, status, refs, now - 10],
+            )
+            .unwrap();
+        }
+
+        let view = stats(&c, now, 300).unwrap();
+        assert_eq!(view.health, HealthVerdict::Attention);
+        let body = |id: i64| {
+            view.alerts
+                .iter()
+                .find(|alert| alert.refs.as_deref() == Some(format!("task#{id}").as_str()))
+                .map(|alert| alert.body.clone())
+        };
+        let text = body(blocked).expect("blocked task alerts");
+        assert!(
+            text.contains("provider claude blocked")
+                && text.contains("authentication_failed")
+                && text.contains(&format!("quorum task-retry --task-id {blocked}")),
+            "{text}"
+        );
+        assert!(body(legacy)
+            .unwrap()
+            .contains("provider codex blocked (quota)"));
+        assert!(
+            body(retried).is_none(),
+            "a retried block no longer holds work"
+        );
+    }
+
     #[test]
     fn freeze_graph_with_started_work_reports_no_repo_wide_drain() {
         let (_d, mut c) = open_tmp();
@@ -5909,7 +6032,15 @@ mod tests {
             )
             .unwrap();
             let view = stats(&c, now, 300).unwrap();
-            assert_eq!(view.health, HealthVerdict::OnTrack, "{state}");
+            // The only attention signal is the provider-blocked task's own
+            // alert (#614); no freeze phase reports a stall.
+            assert_eq!(view.health, HealthVerdict::Attention, "{state}");
+            assert_eq!(view.alerts.len(), 1, "{state}: {:?}", view.alerts);
+            assert_eq!(
+                view.alerts[0].refs.as_deref(),
+                Some(format!("task#{}", others[1]).as_str()),
+                "{state}"
+            );
             assert_eq!(view.stalled_count, 0, "{state}");
             let json = serde_json::to_value(&view).unwrap();
             assert!(

@@ -24,6 +24,13 @@ The build pins the Debian base digest, Rust builder, direct `git`, `gh`, and
 `CODEX_SHA256` fails before extraction. The provider and base packages are
 upgraded by rebuilding the image.
 
+The runtime stage uses a digest-pinned Debian 13 (trixie) base so the image
+ships git 2.47 from the distribution's security-supported stable suite. The
+sandboxed workspace's hardened git requires at least git 2.43: below it,
+clone-mode `quorum serve` exits 2 and linked mode logs a warning. Debian 12's
+git 2.39 is below that floor. The Rust builder stays on bookworm; its binary
+needs only the older glibc, which trixie's newer glibc provides.
+
 The image carries OCI `source`, `version`, `revision`, `licenses`, and
 `description` labels. `version` and `revision` come from the `QUORUM_VERSION`
 and `QUORUM_REVISION` build args; a plain local build labels them `dev` and
@@ -40,7 +47,10 @@ fails on a non-`linux/amd64` image, missing labels, a missing Quorum
 `LICENSE` or Codex `LICENSE`/`NOTICE`, credential-like or hosting/tenancy
 values in the image config or `docker history`, VCS metadata, Rust sources,
 Cargo output, local databases, credential files, or private keys in the image
-filesystem, and a build context that admits such inputs or exceeds 32 MiB.
+filesystem, a build context that admits such inputs or exceeds 32 MiB, and a
+`git --version` below the 2.43 floor or one it cannot parse. `verify.sh` also
+builds derived images with a fake older `git` and requires that check to reject
+them.
 Its credential and tenancy detection matches name and value patterns, so it
 catches common shapes, not every possible secret.
 
@@ -50,28 +60,23 @@ Self-hosting runs the published `linux/amd64` image, pulled only by its
 immutable manifest digest — never by a mutable tag — so what you run is
 exactly what was verified.
 
-As of this writing, building, verifying, and promoting that image is not yet
-wired into this repository's tag-triggered release flow: pushing a `v*` tag
-runs only `release.yml` (via `auto-tag.yml`), which builds and attaches
-binary tarballs, not a container image. `container-publish.yml` and
-`container-promote.yml` (see "Publishing a release" below) define the
-build/verify/promote pipeline and are exercised by their own test suites, but
-have no caller in this repository yet, so no release's notes currently carry
-a recorded digest. Check a given release before relying on this section:
+Every `v<version>` release tag runs `release.yml`, which builds the binary
+tarballs and also calls `container-publish.yml` and `container-promote.yml`
+(see "Publishing a release" below). A release whose container promotion did
+not complete, and any release cut before this wiring, has no recorded digest.
+Check a given release before relying on this section:
 
 ```sh
 gh release view v<version> --repo ag2trust/quorum --json body -q .body
 ```
 
-Once that pipeline is wired to a trigger, each promoted release's notes will
-record its digest, pull command, and tags between
-`<!-- quorum-container-image:begin -->` and `...end -->` markers, and this
-section describes how to consume that release from then on.
+Each promoted release's notes record its digest, pull command, and tags
+between `<!-- quorum-container-image:begin -->` and `...end -->` markers
+(see "Publishing a release" below).
 
 Before pulling, verify the release's provenance (SLSA) and SBOM attestations
-with a current `gh`. The image's own bundled `gh 2.23` has no `attestation`
-command and cannot do this; run the check on the host with the digest and
-source revision from the release notes:
+with a current `gh` on the host, not inside the image you are checking. Run it
+with the digest and source revision from the release notes:
 
 ```sh
 gh attestation verify "oci://ghcr.io/ag2trust/quorum@sha256:<64 hex>" \
@@ -112,8 +117,13 @@ only.
 Use one writable volume at `/data`. Before the first run, place the managed Git
 checkout at `/data/repos/project`; the service deliberately does not clone a
 repository. Its `.git` entry may be a directory or linked-worktree file, but it
-must identify a valid checkout. The mounted directory must be writable by
-numeric UID/GID `10001:10001`.
+must identify a valid checkout. The daemon pushes only to `remote_url` in the
+serve config, or else to the single `remote.origin.url` it derives from
+`/data/repos/project/.git/config` at startup (an `https://`, `ssh://`,
+`user@host:path`, or `file://` URL). A checkout whose `.git` is a
+linked-worktree file, or that has no usable `origin`, needs `remote_url` set;
+otherwise `serve` exits 2. The mounted directory must be writable by numeric
+UID/GID `10001:10001`.
 
 ```sh
 docker run --rm \
@@ -503,23 +513,19 @@ clean runner — anonymously first, to prove public availability, exactly as
 release notes. A verification failure skips promotion, so no release tag is
 ever applied to an unverified digest.
 
-Both are reusable `workflow_call` workflows with their own test suites, but
-as of this writing neither has a caller anywhere in this repository: tagging
-a release (`release.yml`, invoked by `auto-tag.yml`) builds and attaches
-binary tarballs only, and does not build, verify, or promote a container
-image. Wiring a caller — on the tag-push release flow, or as a separate
-manually dispatched workflow — is required before any release actually
-carries the digest markers "Deploy a published image by digest" describes;
-until then, treat the two workflows above as the pipeline's design, not as
-something that currently runs.
+Both are reusable `workflow_call` workflows with their own test suites.
+`release.yml` calls them for every `v<version>` release tag, whether the tag
+is pushed directly or created by `auto-tag.yml` on a push to `main`. It
+resolves the tag to its commit, publishes the image after that, and promotes it
+only once the native binary Release exists. The promote step then writes the
+digest markers that "Deploy a published image by digest" reads.
 
 ### First publication: making the GHCR package public (one time, irreversible)
 
 GHCR creates a new container package as **private** the first time any
 workflow pushes to it, even though the source repository is public and even
-though every later push reuses that same package. Once the pipeline above is
-wired up and runs, `container-promote.yml`'s anonymous verification step
-will fail on every release until this is fixed, with
+though every later push reuses that same package. Until it is public,
+`container-promote.yml`'s anonymous verification step will fail on every release until this is fixed, with
 `docker/release-verify.sh` reporting that the pull "without credentials
 failed ...; the GHCR package must be made public before release verification
 can pass."
