@@ -5,13 +5,11 @@
 //! queued tasks survive restart, and T3: drain timeout with merge-in-progress.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
-use std::collections::hash_map::DefaultHasher;
 use std::env;
-use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,12 +19,10 @@ fn cargo_bin(name: &str) -> std::path::PathBuf {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = DefaultHasher::new();
-    db.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("quorum-agent-{:016x}", hasher.finish()))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn write_names_file(dir: &std::path::Path) -> std::path::PathBuf {
@@ -79,7 +75,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -117,13 +113,26 @@ impl ServeHandle {
         merge_cmd: &str,
         extra_args: &[&str],
     ) -> Self {
+        Self::start_with_env(home, repo, wt_base, names, merge_cmd, extra_args, &[])
+    }
+
+    /// [`Self::start`] with extra daemon environment variables.
+    fn start_with_env(
+        home: &std::path::Path,
+        repo: &std::path::Path,
+        wt_base: &std::path::Path,
+        names: &std::path::Path,
+        merge_cmd: &str,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let sentinel = tempfile::tempdir().unwrap();
         let sentinel_path = sentinel.path().to_string_lossy().to_string();
         let gh_shim = tempfile::tempdir().unwrap();
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -152,6 +161,8 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   sha="$(git -C "$QUORUM_TEST_REPO" rev-parse "refs/heads/$branch")"
   case " $* " in
@@ -176,7 +187,14 @@ elif [ "$cmd" = "pr view" ]; then
 elif [ "$cmd" = "pr review" ] || [ "$cmd" = "pr merge" ]; then
   exit 0
 elif [ "$cmd" = "repo view" ]; then
-  printf '{"defaultBranchRef":{"name":"main"}}\n'
+  case " $* " in
+    *" --json url "*)
+      # The self-update staleness poll's explicit URL for the configured
+      # identity: the fixture repository unless a test overrides it.
+      printf '{"url":"%s"}\n' "${QUORUM_TEST_SELF_UPDATE_URL:-file://$QUORUM_TEST_REPO}"
+      ;;
+    *) printf '{"defaultBranchRef":{"name":"main"}}\n' ;;
+  esac
 elif [ "${1:-} ${2:-}" = "api --paginate" ]; then
   # The daemon's pending-review probe: the publisher holds no draft.
   case "${3:-}" in
@@ -188,9 +206,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -228,13 +244,14 @@ fi
             args.push(a.to_string());
         }
 
-        let mut child = common::test_daemon_command(cargo_bin("quorum"))
+        let mut child = common::test_daemon_command(cargo_bin("quorum"), home)
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .env("PATH", path)
             .env("QUORUM_TEST_GH_STATE", &gh_state)
             .env("QUORUM_TEST_REPO", repo)
             .env("QUORUM_TEST_GH_BASE", gh_base)
+            .envs(extra_env.iter().copied())
             .args(&args)
             .stderr(Stdio::piped())
             .stdout(Stdio::null())
@@ -918,6 +935,19 @@ fn self_update_source_dir_overrides_repo_dir_for_staleness_poll() {
         .args(["-C", &repo, "commit", "--allow-empty", "-m", "init"])
         .status()
         .unwrap();
+    // The daemon push URL is derived from `origin` at startup; the managed
+    // repo is its own origin, which still has no "main".
+    Command::new("git")
+        .args([
+            "-C",
+            &repo,
+            "remote",
+            "add",
+            "origin",
+            &format!("file://{repo}"),
+        ])
+        .status()
+        .unwrap();
 
     init_git_repo(source_dir.path());
     let source_dir_str = source_dir.path().to_string_lossy().to_string();
@@ -1132,7 +1162,7 @@ fn build_sha_advance_drains_and_exits_75() {
 }
 
 /// A failed staleness check is explicitly non-fatal so offline supervisors do
-/// not enter a restart loop.
+/// not enter a restart loop. The configured identity's URL is unreachable.
 #[test]
 fn unreachable_origin_logs_warning_and_daemon_keeps_running() {
     let home = tempfile::tempdir().unwrap();
@@ -1140,11 +1170,6 @@ fn unreachable_origin_logs_warning_and_daemon_keeps_running() {
     let wt_base = tempfile::tempdir().unwrap();
 
     init_git_repo(repo_dir.path());
-    let d = repo_dir.path().to_string_lossy().to_string();
-    Command::new("git")
-        .args(["-C", &d, "remote", "set-url", "origin", "/does/not/exist"])
-        .status()
-        .unwrap();
     let names_file = write_names_file(home.path());
     Command::new(cargo_bin("quorum"))
         .env("QUORUM_HOME", home.path())
@@ -1153,13 +1178,14 @@ fn unreachable_origin_logs_warning_and_daemon_keeps_running() {
         .status()
         .unwrap();
 
-    let mut handle = ServeHandle::start(
+    let mut handle = ServeHandle::start_with_env(
         home.path(),
         repo_dir.path(),
         wt_base.path(),
         &names_file,
         "true",
         &["--self-update-drain"],
+        &[("QUORUM_TEST_SELF_UPDATE_URL", "file:///does/not/exist")],
     );
 
     assert!(

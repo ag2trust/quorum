@@ -332,6 +332,338 @@ pub fn remediation_branch(agent_name: &str, task_id: i64) -> String {
     format!("remediation/{}-t{}", agent_name.to_lowercase(), task_id)
 }
 
+// ---------------------------------------------------------------------------
+// Clone mode: read-only reviewer workspaces (sandboxed-workspace plan §13)
+// ---------------------------------------------------------------------------
+
+/// Directory under the state dir holding per-run directories (shared with
+/// the run outbox, `export::RUNS_DIR_NAME`).
+const CLONE_RUNS_DIR_NAME: &str = "runs";
+/// A read-only run's inputs directory inside its run directory.
+const CLONE_INPUTS_DIR_NAME: &str = "inputs";
+
+/// Clone mode's daemon-side source of reviewer-family workspaces (reviewer,
+/// review-only, and continuation reviewer): the private repository, its
+/// transport fetch source against `remote_url`, the daemon state directory
+/// that holds per-run inputs directories, and the export bounds. Present on
+/// `ServeConfig` only under `--incomplete-clone-mode`.
+pub struct CloneReadOnly {
+    pub repo: quorum_core::private_repo::PrivateRepo,
+    pub fetch: quorum_core::private_repo::FetchSource,
+    pub state_dir: PathBuf,
+    /// `[workspace_limits].max_export_bytes`.
+    pub max_export_bytes: u64,
+    /// The export process timeout: `EXPORT_TIMEOUT` in production
+    /// ([`clone_export_timeout`]).
+    pub export_timeout: std::time::Duration,
+    /// The extractor's case-folding emulation: `false` in production
+    /// ([`clone_export_fold_case`]).
+    pub export_fold_case: bool,
+    /// The collection cap and import `Expectation` limits children read:
+    /// `max_bundle_bytes` from `[workspace_limits]`, `max_objects` and
+    /// `max_inflated_bytes` overridden from the same table.
+    pub import_limits: quorum_core::private_repo::ImportLimits,
+}
+
+impl std::fmt::Debug for CloneReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloneReadOnly")
+            .field("repo", &self.repo.path())
+            .field("state_dir", &self.state_dir)
+            .field("max_export_bytes", &self.max_export_bytes)
+            .field("export_timeout", &self.export_timeout)
+            .field("export_fold_case", &self.export_fold_case)
+            .field("import_limits", &self.import_limits)
+            .finish()
+    }
+}
+
+/// The read-only export timeout. Debug builds accept
+/// `QUORUM_TEST_EXPORT_TIMEOUT_MS`, clamped to at most the production bound,
+/// so a fixture can simulate a timeout but never extend it.
+#[cfg(debug_assertions)]
+pub fn clone_export_timeout() -> std::time::Duration {
+    let bound = quorum_core::private_repo::workspace::export::EXPORT_TIMEOUT;
+    std::env::var("QUORUM_TEST_EXPORT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|millis| std::time::Duration::from_millis(millis).min(bound))
+        .unwrap_or(bound)
+}
+
+#[cfg(not(debug_assertions))]
+pub fn clone_export_timeout() -> std::time::Duration {
+    quorum_core::private_repo::workspace::export::EXPORT_TIMEOUT
+}
+
+/// Whether the read-only export emulates a case-insensitive filesystem.
+/// Debug builds accept `QUORUM_TEST_EXPORT_FOLD_CASE=1` so a fixture on a
+/// case-sensitive filesystem reaches the extractor's real collision refusal;
+/// release builds never fold.
+#[cfg(debug_assertions)]
+pub fn clone_export_fold_case() -> bool {
+    std::env::var("QUORUM_TEST_EXPORT_FOLD_CASE").as_deref() == Ok("1")
+}
+
+#[cfg(not(debug_assertions))]
+pub fn clone_export_fold_case() -> bool {
+    false
+}
+
+/// Which range a reviewer-family run's materials cover, per review kind
+/// (technical spec, "Review and planning materials"). Every range ends at the
+/// verified PR head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneReviewRange<'a> {
+    /// R1, R2, review-only, and continuation review: the PR against the tip
+    /// of its base branch, fetched into `refs/remotes/origin/<base>`.
+    Pr { base_branch: &'a str },
+    /// Branch-sync conflict review: the PR range plus the recorded daemon
+    /// merge's `remerge.patch`.
+    BranchSyncConflict {
+        base_branch: &'a str,
+        merge_sha: &'a str,
+    },
+    /// Branch-sync CI-fix review: only the commits after the recorded merge.
+    BranchSyncCiFix { merge_sha: &'a str },
+}
+
+/// What [`provision_clone_review_workspace`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloneReviewProvision {
+    /// The exported tree and the materials exist; `head_sha` is the exported
+    /// commit, which equals the gated head. `truncated` reports whether any
+    /// materials file was cut at its bound, so the prompt can surface it.
+    Seeded { head_sha: String, truncated: bool },
+    /// The fetched PR head is not the gated head: synchronization, not a
+    /// provisioning failure. Nothing was exported.
+    HeadMoved { fetched: String },
+    /// `export-too-large` or `export-unsafe-path`: the same tree fails the
+    /// same way again, so the task parks without retry.
+    Park(String),
+    /// An export timeout: a bounded infrastructure retry.
+    Retry(String),
+    /// Any other failure (fetch, inputs directory, materials).
+    Failed(String),
+}
+
+/// `<state dir>/runs/<workspace name>`: the run directory of the
+/// reviewer-family run in `workspace`. Its name is the workspace's, which is
+/// unique among live workspaces (the export never replaces an entry), so
+/// teardown finds it from the workspace path alone.
+pub fn clone_review_run_dir(state_dir: &Path, workspace: &Path) -> Option<PathBuf> {
+    let name = workspace.file_name()?;
+    Some(state_dir.join(CLONE_RUNS_DIR_NAME).join(name))
+}
+
+/// The inputs directory of the reviewer-family run in `workspace`.
+pub fn clone_review_inputs_dir(state_dir: &Path, workspace: &Path) -> Option<PathBuf> {
+    clone_review_run_dir(state_dir, workspace).map(|dir| dir.join(CLONE_INPUTS_DIR_NAME))
+}
+
+/// Build a reviewer-family workspace in clone mode (blocking; no DB access):
+/// fetch the PR head into `refs/quorum/pr/<pr>` in the private repository
+/// and verify it is the gated head, export its tree to `workspace` with no
+/// `.git`, bounded by `max_export_bytes`, then write the review materials for
+/// `range` into the run's fresh inputs directory. Every failure after the
+/// export retires the workspace and removes the run directory, so no partial
+/// workspace survives.
+pub fn provision_clone_review_workspace(
+    source: &CloneReadOnly,
+    worktree_base: &Path,
+    workspace: &Path,
+    pr: i64,
+    gated_head_sha: &str,
+    range: CloneReviewRange<'_>,
+) -> CloneReviewProvision {
+    use quorum_core::error::QuorumError;
+    use quorum_core::private_repo::workspace::export::ExportSeam;
+    use quorum_core::private_repo::workspace::Workspace;
+    use CloneReviewProvision::{Failed, HeadMoved, Park, Retry, Seeded};
+
+    let Some(name) = workspace.file_name().and_then(|name| name.to_str()) else {
+        return Failed(format!(
+            "clone reviewer workspace {} has no UTF-8 name",
+            workspace.display()
+        ));
+    };
+    if workspace.parent() != Some(worktree_base) {
+        return Failed(format!(
+            "clone reviewer workspace {} is not a direct child of {}",
+            workspace.display(),
+            worktree_base.display()
+        ));
+    }
+    let Ok(pr_number) = u64::try_from(pr) else {
+        return Failed(format!("invalid pull request number {pr}"));
+    };
+    let fetched = match source.repo.fetch_pr_head(&source.fetch, pr_number) {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            return Failed(format!(
+                "fetch PR #{pr} head into the private repository: {error}"
+            ))
+        }
+    };
+    if fetched != gated_head_sha {
+        return HeadMoved { fetched };
+    }
+    let base = match range {
+        CloneReviewRange::Pr { base_branch }
+        | CloneReviewRange::BranchSyncConflict { base_branch, .. } => {
+            if let Err(error) = source.repo.fetch_branch(&source.fetch, base_branch) {
+                return Failed(format!(
+                    "fetch base branch {base_branch} into the private repository: {error}"
+                ));
+            }
+            format!("refs/remotes/origin/{base_branch}")
+        }
+        CloneReviewRange::BranchSyncCiFix { merge_sha } => merge_sha.to_string(),
+    };
+    let merge = match range {
+        CloneReviewRange::BranchSyncConflict { merge_sha, .. } => Some(merge_sha),
+        _ => None,
+    };
+    let Some(run_dir) = clone_review_run_dir(&source.state_dir, workspace) else {
+        return Failed(format!(
+            "clone reviewer workspace {} has no name",
+            workspace.display()
+        ));
+    };
+    // A leftover from an interrupted run of the same name is retired, never
+    // reused: the export refuses an existing target.
+    if let Err(error) = remove_clone_review_workspace(source, worktree_base, workspace) {
+        return Failed(format!("clear leftover clone reviewer workspace: {error}"));
+    }
+    let seam = ExportSeam {
+        timeout: source.export_timeout,
+        fold_case: source.export_fold_case,
+    };
+    match Workspace::export_tree_with(
+        &source.repo,
+        worktree_base,
+        name,
+        &fetched,
+        source.max_export_bytes,
+        seam,
+    ) {
+        Ok(_) => {}
+        Err(QuorumError::Export { failure, detail }) if failure.retryable() => {
+            return Retry(format!("{}: {detail}", failure.as_str()));
+        }
+        Err(QuorumError::Export { failure, detail }) => {
+            return Park(format!("{}: {detail}", failure.as_str()));
+        }
+        Err(error) => return Failed(format!("export PR #{pr} head {fetched}: {error}")),
+    }
+    let written = create_clone_inputs_dir(&source.state_dir, &run_dir).and_then(|inputs| {
+        source.repo.review_materials(
+            &base,
+            &fetched,
+            merge,
+            &inputs,
+            &quorum_core::private_repo::review_materials::ReviewLimits::default(),
+        )
+    });
+    match written {
+        Ok(materials) => Seeded {
+            head_sha: fetched,
+            truncated: materials.truncated,
+        },
+        Err(error) => {
+            let mut reason = format!("write review materials for PR #{pr}: {error}");
+            if let Err(cleanup) = remove_clone_review_workspace(source, worktree_base, workspace) {
+                reason.push_str(&format!("; cleanup also failed: {cleanup}"));
+            }
+            Failed(reason)
+        }
+    }
+}
+
+/// Create `<run_dir>/inputs` with mode 0700: `runs/` if absent, then the run
+/// directory and the inputs directory exclusively.
+fn create_clone_inputs_dir(
+    state_dir: &Path,
+    run_dir: &Path,
+) -> quorum_core::error::Result<PathBuf> {
+    use quorum_core::error::QuorumError;
+    use std::os::unix::fs::DirBuilderExt;
+    let create = |path: &Path| std::fs::DirBuilder::new().mode(0o700).create(path);
+    let runs = state_dir.join(CLONE_RUNS_DIR_NAME);
+    match create(&runs) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "create {}: {error}",
+                runs.display()
+            )))
+        }
+    }
+    let metadata = std::fs::symlink_metadata(&runs)
+        .map_err(|error| QuorumError::Io(format!("inspect {}: {error}", runs.display())))?;
+    if !metadata.file_type().is_dir() {
+        return Err(QuorumError::Io(format!(
+            "{} is not a directory; refusing to create a run directory under it",
+            runs.display()
+        )));
+    }
+    let inputs = run_dir.join(CLONE_INPUTS_DIR_NAME);
+    for dir in [run_dir, inputs.as_path()] {
+        create(dir)
+            .map_err(|error| QuorumError::Io(format!("create {}: {error}", dir.display())))?;
+    }
+    Ok(inputs)
+}
+
+/// Retire a reviewer-family clone workspace into `<worktree_base>/.retired/`
+/// (no git, no symlink followed) and remove its run directory with the
+/// no-follow `remove_tree`. Absent entries are fine (blocking).
+pub fn remove_clone_review_workspace(
+    source: &CloneReadOnly,
+    worktree_base: &Path,
+    workspace: &Path,
+) -> quorum_core::error::Result<()> {
+    use quorum_core::error::QuorumError;
+    let Some(name) = workspace.file_name() else {
+        return Err(QuorumError::BadInput(format!(
+            "clone reviewer workspace {} has no name",
+            workspace.display()
+        )));
+    };
+    match std::fs::symlink_metadata(workspace) {
+        Ok(_) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            quorum_core::private_repo::workspace::Workspace::retire(worktree_base, name, now)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(QuorumError::Io(format!(
+                "inspect {}: {error}",
+                workspace.display()
+            )))
+        }
+    }
+    if let Some(run_dir) = clone_review_run_dir(&source.state_dir, workspace) {
+        match std::fs::symlink_metadata(&run_dir) {
+            Ok(_) => crate::untrusted_fs::remove_tree(&run_dir).map_err(|error| {
+                QuorumError::Io(format!("remove {}: {error}", run_dir.display()))
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(QuorumError::Io(format!(
+                    "inspect {}: {error}",
+                    run_dir.display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build a review prompt appropriate for the resolved provider.
 /// Claude: invokes the builtin `review` skill. Codex: follows AGENTS.md.
 #[cfg(test)]
@@ -465,6 +797,9 @@ pub struct RereviewManagedContext<'a> {
     pub branch_sync_ci_fix_range: Option<(&'a str, &'a str)>,
     pub risk_instruction: &'a str,
     pub task_contract: &'a str,
+    /// Clone mode: the reviewer run's inputs directory. `None` keeps the
+    /// linked-worktree turn byte-for-byte.
+    pub clone_inputs: Option<&'a Path>,
 }
 
 /// Build a sticky re-review turn with all managed context inside the
@@ -507,6 +842,31 @@ pub fn build_complete_rereview_turn_with_context(
         )
     } else {
         rereview_turn_content(&turn)
+    };
+    let content = match managed_context.clone_inputs {
+        None => content,
+        Some(inputs) => {
+            let artifact =
+                if let Some((merge_sha, head_sha)) = managed_context.branch_sync_ci_fix_range {
+                    CloneReviewArtifact::BranchSyncCiFix {
+                        merge_sha,
+                        head_sha,
+                    }
+                } else if let Some(merge_sha) = managed_context.branch_sync_merge_sha {
+                    CloneReviewArtifact::BranchSyncConflict { merge_sha }
+                } else {
+                    CloneReviewArtifact::Pr
+                };
+            clone_mode_review_prompt(
+                &content,
+                CloneReviewMaterials {
+                    inputs,
+                    artifact,
+                    truncated: false,
+                    rereview: true,
+                },
+            )
+        }
     };
     serialize_complete_rereview_turn(
         content,
@@ -561,6 +921,199 @@ fn branch_sync_ci_fix_review_artifact_contract(merge_sha: &str, head_sha: &str) 
          PR-wide diff or review the already-recorded merge as newly authored work. Confirm the fix keeps \
          the merge commit in history and addresses the failing checks without unrelated changes. \
          An R1 changes verdict follows the normal bounded rework path on this sync branch.\n"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Clone mode: read-only role prompts (technical spec, "Review and planning
+// materials")
+// ---------------------------------------------------------------------------
+
+/// The linked-worktree sentence that allows local repository reads, and its
+/// clone-mode replacement. A clone-mode reviewer workspace has no `.git`.
+const LINKED_LOCAL_READS: &str = "local `git` reads (`git diff`, `git log`, `git show`) stay fine.";
+const CLONE_LOCAL_READS: &str = "this workspace has no `.git`, so read the review diff, \
+history, and file lists only from the daemon-supplied review materials below.";
+/// Where a linked reviewer finds owner/repo, and where a clone-mode one does
+/// (the run environment carries `GH_REPO`; see `RunWorkspace::environment`).
+const LINKED_REPO_SOURCE: &str = "(its `origin` remote)";
+const CLONE_REPO_SOURCE: &str = "(the `GH_REPO` environment variable names it)";
+/// [`GIT_CONFIG_ISOLATION_RULE`] for a role that runs no version-control
+/// command at all.
+const CLONE_CONFIG_ISOLATION_RULE: &str = "\
+Never modify global tool configuration (no edits to `~/.gitconfig` or similar files in your \
+home directory).";
+
+/// The review artifact a clone-mode reviewer-family prompt names; mirrors
+/// [`CloneReviewRange`], which chose the materials' range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneReviewArtifact<'a> {
+    /// R1, R2, review-only, and continuation review: the PR range.
+    Pr,
+    /// Branch-sync judgment: the recorded merge's `remerge.patch` plus the PR
+    /// range.
+    BranchSyncConflict { merge_sha: &'a str },
+    /// Branch-sync CI-fix: the range from the recorded merge to the gated head.
+    BranchSyncCiFix {
+        merge_sha: &'a str,
+        head_sha: &'a str,
+    },
+}
+
+/// The daemon-written materials a clone-mode reviewer-family prompt points
+/// at.
+#[derive(Debug, Clone, Copy)]
+pub struct CloneReviewMaterials<'a> {
+    /// The run's inputs directory ([`clone_review_inputs_dir`]).
+    pub inputs: &'a Path,
+    pub artifact: CloneReviewArtifact<'a>,
+    /// The daemon knows at least one file was cut at its bound
+    /// ([`CloneReviewProvision::Seeded`]). `false` when unknown; the
+    /// truncation rule is stated either way.
+    pub truncated: bool,
+    /// A sticky re-review turn: the materials were written for the head the
+    /// session started on, not for rework pushed since.
+    pub rereview: bool,
+}
+
+/// Rewrite a linked-worktree reviewer-family prompt (R1, R2, branch-sync,
+/// re-review; review-only and continuation reviewers use the same builders)
+/// for a clone-mode run: its workspace is an exported tree with no `.git`, so
+/// every repository read names a file in the inputs directory and no
+/// version-control or GitHub shell command remains. GitHub and Quorum actions
+/// stay on the agent MCP tools. Apply it to the daemon-composed prompt before
+/// any task text is appended.
+pub fn clone_mode_review_prompt(prompt: &str, materials: CloneReviewMaterials<'_>) -> String {
+    let dir = materials.inputs.display().to_string();
+    let mut text = prompt
+        .replacen(LINKED_LOCAL_READS, CLONE_LOCAL_READS, 1)
+        .replacen(LINKED_REPO_SOURCE, CLONE_REPO_SOURCE, 1)
+        .replacen(GIT_CONFIG_ISOLATION_RULE, CLONE_CONFIG_ISOLATION_RULE, 1);
+    match materials.artifact {
+        CloneReviewArtifact::Pr => {}
+        CloneReviewArtifact::BranchSyncConflict { merge_sha } => {
+            text = text.replacen(
+                &branch_sync_review_artifact_contract(merge_sha),
+                &clone_branch_sync_review_artifact_contract(merge_sha, &dir),
+                1,
+            );
+        }
+        CloneReviewArtifact::BranchSyncCiFix {
+            merge_sha,
+            head_sha,
+        } => {
+            text = text.replacen(
+                &branch_sync_ci_fix_review_artifact_contract(merge_sha, head_sha),
+                &clone_branch_sync_ci_fix_review_artifact_contract(merge_sha, head_sha, &dir),
+                1,
+            );
+        }
+    }
+    format!(
+        "{text}\n\n{}",
+        clone_review_materials_contract(&dir, materials)
+    )
+}
+
+fn clone_review_materials_contract(dir: &str, materials: CloneReviewMaterials<'_>) -> String {
+    use quorum_core::private_repo::review_materials::{
+        DIFFSTAT_FILE, DIFF_FILE, FILES_FILE, LOG_FILE, REMERGE_FILE,
+    };
+    let diff = match materials.artifact {
+        CloneReviewArtifact::Pr => {
+            "the full PR diff against its base branch (from their merge base to the PR head)"
+                .to_string()
+        }
+        CloneReviewArtifact::BranchSyncConflict { .. } => {
+            "the full PR diff against its base branch, including the recorded merge and any \
+             later commits"
+                .to_string()
+        }
+        CloneReviewArtifact::BranchSyncCiFix {
+            merge_sha,
+            head_sha,
+        } => format!("only the range from the recorded merge `{merge_sha}` to `{head_sha}`"),
+    };
+    let remerge = match materials.artifact {
+        CloneReviewArtifact::BranchSyncConflict { merge_sha } => format!(
+            "- `{dir}/{REMERGE_FILE}`: the recorded merge `{merge_sha}` re-merged from its \
+             parents, showing how it resolved both sides.\n"
+        ),
+        _ => String::new(),
+    };
+    let known_cut = if materials.truncated {
+        "The daemon cut at least one of these files at its bound for this review: find each \
+         trailer before you start.\n"
+    } else {
+        ""
+    };
+    let rereview = if materials.rereview {
+        "These files and the workspace were written for the PR head this reviewer session \
+         started on, so rework pushed since is not in them. Read the current PR's changed files \
+         and diff with `pull_request_read` (`get_files`, `get_diff`) and audit them against the \
+         workspace context.\n"
+    } else {
+        ""
+    };
+    format!(
+        "## Review materials\n\n\
+         This workspace is an exported copy of the PR head's files with no `.git`: \
+         version-control and GitHub shell commands cannot run here. Read changed code and its \
+         surroundings directly from the workspace files. The daemon wrote this review's history, \
+         read-only, into `{dir}`:\n\
+         - `{dir}/{DIFF_FILE}`: {diff}.\n\
+         - `{dir}/{DIFFSTAT_FILE}`: the per-file change summary of that diff.\n\
+         - `{dir}/{FILES_FILE}`: the changed paths with their status (`files`, plus \
+         `truncated`).\n\
+         - `{dir}/{LOG_FILE}`: the commits in that range with sha, parents, author, date, and \
+         subject (`commits`, plus `truncated`).\n\
+         {remerge}\
+         Wherever the `review` skill or a repository instruction would obtain the diff, history, \
+         or changed files with a shell command, read these files instead. GitHub reads stay on \
+         `pull_request_read`.\n\n\
+         Truncation: a patch or text file cut at its bound ends with a line starting \
+         `TRUNCATED:`; in `{DIFF_FILE}` that trailer lists every omitted path. `{FILES_FILE}` \
+         and `{LOG_FILE}` set `\"truncated\": true` instead. Never treat an omitted path or \
+         commit as unchanged: review each omitted path from its workspace file and \
+         `pull_request_read` (`get_files`, `get_diff`), and state in your review summary that \
+         the materials were truncated and how you covered what they omitted.\n\
+         {known_cut}{rereview}"
+    )
+}
+
+fn clone_branch_sync_review_artifact_contract(merge_sha: &str, dir: &str) -> String {
+    use quorum_core::private_repo::review_materials::{DIFF_FILE, LOG_FILE, REMERGE_FILE};
+    format!(
+        "## Branch-sync judgment review artifact\n\n\
+         This is an R1-only branch-sync judgment review. Review the recorded merge \
+         `{merge_sha}` itself from:\n\n`{dir}/{REMERGE_FILE}`\n\n\
+         If rework added commits after that recorded merge, review those commits too: \
+         `{dir}/{LOG_FILE}` lists every commit through the PR head this workspace was exported \
+         from (each with its parents), and their changes are part of `{dir}/{DIFF_FILE}`.\n\n\
+         Those files together are the authoritative review artifact. Do not substitute a \
+         generic PR diff: the remerge patch must expose how the merge resolved both parents, \
+         and every later commit must also be covered. An R1 changes verdict follows the normal \
+         bounded rework path on this sync branch.\n"
+    )
+}
+
+fn clone_branch_sync_ci_fix_review_artifact_contract(
+    merge_sha: &str,
+    head_sha: &str,
+    dir: &str,
+) -> String {
+    use quorum_core::private_repo::review_materials::{DIFF_FILE, LOG_FILE};
+    format!(
+        "## Branch-sync CI-fix review artifact\n\n\
+         This is an R1-only branch-sync CI-fix review. Review only the fix-forward commits after \
+         the preserved merge `{merge_sha}` through the exact gated PR head `{head_sha}`. \
+         `{dir}/{DIFF_FILE}` holds exactly the change from that merge to the PR head this \
+         workspace was exported from, and `{dir}/{LOG_FILE}` its commits.\n\n\
+         That exact range is the authoritative review artifact. Do not substitute a generic \
+         PR-wide diff or review the already-recorded merge as newly authored work. Confirm the fix \
+         keeps the merge commit in history and addresses the failing checks without unrelated \
+         changes. An R1 changes verdict follows the normal bounded rework path on this sync \
+         branch.\n"
     )
 }
 
@@ -2385,6 +2938,7 @@ mod tests {
                 branch_sync_ci_fix_range: None,
                 risk_instruction,
                 task_contract: &task_contract,
+                clone_inputs: None,
             },
         );
         let envelope: serde_json::Value = serde_json::from_str(&rereview).unwrap();
@@ -2511,6 +3065,366 @@ mod tests {
         }
         assert!(prompts[8].1.contains("`submit_work`"), "remediation");
         assert!(prompts[7].1.contains("`submit_plan`"), "planner");
+    }
+
+    /// Every use of `git` or `gh` as a command word in `prompt`: the word
+    /// starting a line, after whitespace, a backtick, a quote, or `(`, and
+    /// followed by a space or a closing backtick. `.git`, `GitHub`, and words
+    /// merely containing the letters (`digit`, `through`) do not count.
+    fn vcs_or_github_commands(prompt: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for word in ["git", "gh"] {
+            for (at, _) in prompt.match_indices(word) {
+                let before = prompt[..at].chars().next_back();
+                let after = prompt[at + word.len()..].chars().next();
+                let starts = before.is_none_or(|c| c.is_whitespace() || "`\"'(".contains(c));
+                let ends = matches!(after, Some(' ') | Some('`'));
+                if starts && ends {
+                    let end = (at + 40).min(prompt.len());
+                    let end = (end..=prompt.len())
+                        .find(|&i| prompt.is_char_boundary(i))
+                        .unwrap_or(prompt.len());
+                    found.push(prompt[at..end].to_string());
+                }
+            }
+        }
+        found
+    }
+
+    fn clone_materials<'a>(
+        inputs: &'a Path,
+        artifact: CloneReviewArtifact<'a>,
+    ) -> CloneReviewMaterials<'a> {
+        CloneReviewMaterials {
+            inputs,
+            artifact,
+            truncated: false,
+            rereview: false,
+        }
+    }
+
+    /// Every read-only role's clone-mode prompt, labelled. Review-only and
+    /// continuation reviewers are spawned through the same R1/R2 builders
+    /// (`provision_reviewer` in `serve/mod.rs`), so their prompts are these.
+    fn clone_mode_read_only_prompts(inputs: &Path) -> Vec<(String, String)> {
+        let r1 = ReviewerSpec {
+            pr: 7,
+            worker_agent: "W".into(),
+            reviewer_name: "R".into(),
+        };
+        let r2 = R2ReviewSpec {
+            pr: 7,
+            worker_agent: "W".into(),
+            r1_reviewer: "R1".into(),
+            r2_name: "R2".into(),
+        };
+        let risks = vec![RiskFlag {
+            flag: risk::RiskFlagName::ManyConsumers,
+            evidence: "several consumers".into(),
+        }];
+        let cycle =
+            ReviewCycleContext::from_persisted_rework_round(1, quorum_core::lifecycle::REWORK_CAP);
+        let graph = Some(r#"{"task_id":7}"#);
+        let pr = CloneReviewArtifact::Pr;
+        let conflict = CloneReviewArtifact::BranchSyncConflict {
+            merge_sha: "merge123",
+        };
+        let ci_fix = CloneReviewArtifact::BranchSyncCiFix {
+            merge_sha: "merge123",
+            head_sha: "head456",
+        };
+        let mut prompts = Vec::new();
+        for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::External] {
+            let linked = [
+                (
+                    "R1",
+                    build_review_prompt_for_kind_with_context_and_cycle(
+                        kind,
+                        &r1,
+                        "high",
+                        graph,
+                        Some(cycle),
+                        &risks,
+                    ),
+                    pr,
+                ),
+                (
+                    "R2",
+                    build_r2_review_prompt_for_kind_with_context_and_cycle(
+                        kind,
+                        &r2,
+                        "high",
+                        graph,
+                        Some(cycle),
+                        &risks,
+                    ),
+                    pr,
+                ),
+                (
+                    "branch-sync R1",
+                    build_branch_sync_review_prompt_for_kind_with_context_and_cycle(
+                        kind, &r1, "high", graph, None, &risks, "merge123",
+                    ),
+                    conflict,
+                ),
+                (
+                    "branch-sync CI-fix R1",
+                    build_branch_sync_ci_fix_review_prompt_for_kind_with_context_and_cycle(
+                        kind, &r1, "high", graph, None, &risks, "merge123", "head456",
+                    ),
+                    ci_fix,
+                ),
+            ];
+            for (label, prompt, artifact) in linked {
+                prompts.push((
+                    format!("{kind:?} {label}"),
+                    clone_mode_review_prompt(&prompt, clone_materials(inputs, artifact)),
+                ));
+            }
+        }
+        let rereview = |merge: Option<&'static str>,
+                        range: Option<(&'static str, &'static str)>| {
+            let turn = build_complete_rereview_turn_with_context(
+                "R",
+                7,
+                "W",
+                "high",
+                graph,
+                cycle,
+                RereviewManagedContext {
+                    branch_sync_merge_sha: merge,
+                    branch_sync_ci_fix_range: range,
+                    risk_instruction: r1_risk_instruction(&risks),
+                    task_contract: "## Managed task contract\n\ncontract",
+                    clone_inputs: Some(inputs),
+                },
+            );
+            rereview_turn_content(&turn)
+        };
+        prompts.push(("re-review".into(), rereview(None, None)));
+        prompts.push((
+            "branch-sync re-review".into(),
+            rereview(Some("merge123"), None),
+        ));
+        prompts.push((
+            "branch-sync CI-fix re-review".into(),
+            rereview(None, Some(("merge123", "head456"))),
+        ));
+        // The planner's clone-mode prompt is today's prompt: it carries no
+        // history and its inputs directory is empty (technical spec, "Review
+        // and planning materials").
+        let source = super::super::planner::PlanningSource {
+            task_id: 7,
+            revision: 1,
+            title: "plan",
+            body: Some("body"),
+            dependencies: &[],
+        };
+        prompts.push((
+            "planner".into(),
+            super::super::planner::build_prompt(&source, &risks, &["x".into()]),
+        ));
+        prompts
+    }
+
+    #[test]
+    fn clone_mode_read_only_prompts_name_no_git_or_gh_command() {
+        let inputs = Path::new("/state/runs/pr-7-R/inputs");
+        for (label, prompt) in clone_mode_read_only_prompts(inputs) {
+            let found = vcs_or_github_commands(&prompt);
+            assert!(found.is_empty(), "{label} names {found:?}: {prompt}");
+            // The scan must catch a command in this exact prompt.
+            for injected in [
+                "`git diff a..b`",
+                "run git log",
+                "\ngh pr view 7",
+                "`gh`",
+                "`git`",
+            ] {
+                assert!(
+                    !vcs_or_github_commands(&format!("{prompt}{injected}")).is_empty(),
+                    "{label}: scan missed {injected:?}"
+                );
+            }
+            assert!(backticked_shell_commands(&prompt).is_empty(), "{label}");
+            if label == "planner" {
+                continue;
+            }
+            // GitHub and Quorum actions stay on the agent MCP tools.
+            for tool in ["`pull_request_read`", "`submit_review`", "`GH_REPO`"] {
+                assert!(prompt.contains(tool), "{label} lacks {tool}");
+            }
+            // Every material is named by path, with the truncation rule.
+            for file in ["diff.patch", "diffstat.txt", "files.json", "log.json"] {
+                assert!(
+                    prompt.contains(&format!("`{}/{file}`", inputs.display())),
+                    "{label} does not name {file} by path"
+                );
+            }
+            assert!(
+                prompt.contains("`TRUNCATED:`") && prompt.contains("lists every omitted path"),
+                "{label} does not explain the truncation trailer"
+            );
+            assert_eq!(
+                prompt.contains("remerge.patch"),
+                label.contains("branch-sync") && !label.contains("CI-fix"),
+                "{label}: remerge.patch belongs to the judgment review only"
+            );
+            assert_eq!(
+                prompt.contains("rework pushed since is not in them"),
+                label.contains("re-review"),
+                "{label}: only a sticky re-review flags its materials as older than the head"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_mode_does_not_touch_restricted_role_prompts_or_linked_prompts() {
+        let inputs = Path::new("/state/runs/pr-7-R/inputs");
+        let r1 = ReviewerSpec {
+            pr: 7,
+            worker_agent: "W".into(),
+            reviewer_name: "R".into(),
+        };
+        // The linked prompt still names the local reads the clone rewrite
+        // replaces, so a drift in either string fails here, not silently.
+        let linked = build_review_prompt_for_kind_with_context_and_cycle(
+            AgentKind::Claude,
+            &r1,
+            "high",
+            None,
+            None,
+            &[],
+        );
+        for anchor in [
+            LINKED_LOCAL_READS,
+            LINKED_REPO_SOURCE,
+            GIT_CONFIG_ISOLATION_RULE,
+        ] {
+            assert_eq!(linked.matches(anchor).count(), 1, "{anchor}");
+        }
+        let cloned =
+            clone_mode_review_prompt(&linked, clone_materials(inputs, CloneReviewArtifact::Pr));
+        assert!(cloned.starts_with(&linked[..linked.find(LINKED_LOCAL_READS).unwrap()]));
+        // A linked re-review turn (no inputs) is unchanged by the new field.
+        let rereview = |clone_inputs| {
+            build_complete_rereview_turn_with_context(
+                "R",
+                7,
+                "W",
+                "high",
+                None,
+                ReviewCycleContext::from_persisted_rework_round(
+                    1,
+                    quorum_core::lifecycle::REWORK_CAP,
+                ),
+                RereviewManagedContext {
+                    branch_sync_merge_sha: None,
+                    branch_sync_ci_fix_range: None,
+                    risk_instruction: "",
+                    task_contract: "contract",
+                    clone_inputs,
+                },
+            )
+        };
+        let linked_turn = rereview(None);
+        assert!(rereview_turn_content(&linked_turn).contains(LINKED_LOCAL_READS));
+        assert_ne!(linked_turn, rereview(Some(inputs)));
+    }
+
+    #[test]
+    fn clone_mode_branch_sync_ci_fix_prompt_names_merge_to_gated_head_materials() {
+        let inputs = Path::new("/state/runs/pr-7-R/inputs");
+        let r1 = ReviewerSpec {
+            pr: 7,
+            worker_agent: "W".into(),
+            reviewer_name: "R".into(),
+        };
+        let linked = build_branch_sync_ci_fix_review_prompt_for_kind_with_context_and_cycle(
+            AgentKind::Codex,
+            &r1,
+            "high",
+            None,
+            None,
+            &[],
+            "merge123",
+            "head456",
+        );
+        assert!(linked.contains("git diff merge123..head456"));
+        let prompt = clone_mode_review_prompt(
+            &linked,
+            clone_materials(
+                inputs,
+                CloneReviewArtifact::BranchSyncCiFix {
+                    merge_sha: "merge123",
+                    head_sha: "head456",
+                },
+            ),
+        );
+        assert!(!prompt.contains("merge123..head456"), "{prompt}");
+        assert!(prompt.contains(
+            "`/state/runs/pr-7-R/inputs/diff.patch` holds exactly the change from that merge"
+        ));
+        assert!(prompt.contains("only the range from the recorded merge `merge123` to `head456`"));
+        assert!(prompt.contains("## Branch-sync CI-fix review artifact"));
+        assert!(!prompt.contains("remerge"), "{prompt}");
+        assert_eq!(prompt.matches("## Branch-sync").count(), 1);
+
+        // The judgment review names the merge's remerge patch instead.
+        let linked = build_branch_sync_review_prompt_for_kind_with_context_and_cycle(
+            AgentKind::Claude,
+            &r1,
+            "high",
+            None,
+            None,
+            &[],
+            "merge123",
+        );
+        let prompt = clone_mode_review_prompt(
+            &linked,
+            clone_materials(
+                inputs,
+                CloneReviewArtifact::BranchSyncConflict {
+                    merge_sha: "merge123",
+                },
+            ),
+        );
+        assert!(!prompt.contains("merge123..HEAD"), "{prompt}");
+        assert!(prompt.contains("`/state/runs/pr-7-R/inputs/remerge.patch`"));
+    }
+
+    #[test]
+    fn clone_mode_surfaces_known_truncation_to_the_reviewer() {
+        let inputs = Path::new("/state/runs/pr-7-R/inputs");
+        let r2 = R2ReviewSpec {
+            pr: 7,
+            worker_agent: "W".into(),
+            r1_reviewer: "R1".into(),
+            r2_name: "R2".into(),
+        };
+        let linked = build_r2_review_prompt(&r2, "high");
+        let render = |truncated| {
+            clone_mode_review_prompt(
+                &linked,
+                CloneReviewMaterials {
+                    inputs,
+                    artifact: CloneReviewArtifact::Pr,
+                    truncated,
+                    rereview: false,
+                },
+            )
+        };
+        let known = "The daemon cut at least one of these files at its bound";
+        assert!(render(true).contains(known));
+        assert!(!render(false).contains(known));
+        // Either way an omitted path must be reviewed and reported, never
+        // treated as unchanged.
+        for prompt in [render(true), render(false)] {
+            assert!(prompt.contains("Never treat an omitted path or commit as unchanged"));
+            assert!(
+                prompt.contains("state in your review summary that the materials were truncated")
+            );
+        }
     }
 
     #[test]
@@ -3015,5 +3929,408 @@ mod tests {
                 ),
             )
         );
+    }
+}
+
+/// Clone-mode reviewer-family workspaces (plan §13) against a real private
+/// repository fetching from a `file://` remote.
+#[cfg(all(test, unix))]
+mod clone_read_only_tests {
+    use super::*;
+    use crate::serve::hostile_git::{file_url, git, real_git};
+    use quorum_core::git::{HardenedGit, ObjectFormat, TransportConfig, WorkspaceMode};
+    use quorum_core::private_repo::{validate_remote_url, FetchSource, PrivateRepo};
+    use std::ffi::OsString;
+
+    const PR: i64 = 7;
+
+    struct Scene {
+        _root: tempfile::TempDir,
+        worktree_base: PathBuf,
+        source: CloneReadOnly,
+        /// `main`'s tip after it advanced past the PR's fork point.
+        main_tip: String,
+        /// The PR's own commit before the branch sync.
+        pr_commit: String,
+        /// The recorded branch-sync merge (`pr_commit` + `main_tip`).
+        merge: String,
+        /// The two CI-fix commits after the merge; `ci[1]` is the PR head.
+        ci: [String; 2],
+    }
+
+    fn commit_file(dir: &Path, path: &str, body: &str, message: &str) -> String {
+        if let Some(parent) = Path::new(path).parent() {
+            std::fs::create_dir_all(dir.join(parent)).unwrap();
+        }
+        std::fs::write(dir.join(path), body).unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", message]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    impl Scene {
+        /// `main`: base, then `main.txt`. The PR branch forks at base, adds
+        /// `pr.txt`, merges `main` (the branch sync), then adds two CI-fix
+        /// commits. The remote serves the head as `refs/pull/7/head`.
+        fn new(customize: impl FnOnce(&Path)) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let state = root.path().join("state");
+            let src = root.path().join("src");
+            let remote = root.path().join("remote.git");
+            let worktree_base = root.path().join("worktrees");
+            for dir in [&state, &src, &worktree_base] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            git(
+                root.path(),
+                &["init", "-q", "--bare", remote.to_str().unwrap()],
+            );
+            git(&src, &["init", "-q", "-b", "main"]);
+            commit_file(&src, "README.md", "base\n", "base");
+            git(&src, &["checkout", "-q", "-b", "feature"]);
+            let pr_commit = commit_file(&src, "pr.txt", "pr\n", "pr work");
+            git(&src, &["checkout", "-q", "main"]);
+            let main_tip = commit_file(&src, "main.txt", "main\n", "main advances");
+            git(&src, &["checkout", "-q", "feature"]);
+            git(&src, &["merge", "-q", "--no-ff", "-m", "sync main", "main"]);
+            let merge = git(&src, &["rev-parse", "HEAD"]);
+            let ci0 = commit_file(&src, "ci/one.txt", "one\n", "ci fix one");
+            customize(&src);
+            git(&src, &["add", "-A"]);
+            git(&src, &["commit", "-q", "--allow-empty", "-m", "ci fix two"]);
+            std::fs::write(src.join("ci/two.txt"), "two\n").unwrap();
+            git(&src, &["add", "-A"]);
+            git(&src, &["commit", "-q", "--amend", "--no-edit"]);
+            let ci1 = git(&src, &["rev-parse", "HEAD"]);
+            let remote_path = remote.to_str().unwrap();
+            git(&src, &["push", "-q", remote_path, "main:refs/heads/main"]);
+            git(
+                &src,
+                &[
+                    "push",
+                    "-q",
+                    remote_path,
+                    &format!("{ci1}:refs/pull/{PR}/head"),
+                ],
+            );
+
+            let env: Vec<(OsString, OsString)> = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), root.path().into()),
+            ];
+            let hardened =
+                HardenedGit::startup_with_env(real_git(), &state, WorkspaceMode::Clone, env)
+                    .unwrap();
+            let repo =
+                PrivateRepo::create(&hardened, state.join("repository.git"), ObjectFormat::Sha1)
+                    .unwrap();
+            let url = validate_remote_url(&file_url(&remote)).unwrap();
+            let fetch =
+                FetchSource::new(&hardened, &repo, &url, TransportConfig::Hermetic, &[]).unwrap();
+            Scene {
+                _root: root,
+                worktree_base,
+                source: CloneReadOnly {
+                    repo,
+                    fetch,
+                    state_dir: state,
+                    max_export_bytes: 1 << 20,
+                    export_timeout: std::time::Duration::from_secs(30),
+                    export_fold_case: false,
+                    import_limits: quorum_core::private_repo::ImportLimits::default(),
+                },
+                main_tip,
+                pr_commit,
+                merge,
+                ci: [ci0, ci1],
+            }
+        }
+
+        fn head(&self) -> &str {
+            &self.ci[1]
+        }
+
+        fn workspace(&self, name: &str) -> PathBuf {
+            self.worktree_base.join(name)
+        }
+
+        fn provision(
+            &self,
+            name: &str,
+            gated: &str,
+            range: CloneReviewRange<'_>,
+        ) -> CloneReviewProvision {
+            provision_clone_review_workspace(
+                &self.source,
+                &self.worktree_base,
+                &self.workspace(name),
+                PR,
+                gated,
+                range,
+            )
+        }
+
+        fn inputs(&self, name: &str) -> PathBuf {
+            clone_review_inputs_dir(&self.source.state_dir, &self.workspace(name)).unwrap()
+        }
+
+        fn logged_commits(&self, name: &str) -> Vec<String> {
+            let log: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(self.inputs(name).join("log.json")).unwrap())
+                    .unwrap();
+            log["commits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|commit| commit["sha"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        fn changed_paths(&self, name: &str) -> Vec<String> {
+            let files: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(self.inputs(name).join("files.json")).unwrap(),
+            )
+            .unwrap();
+            let mut paths: Vec<String> = files["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["path"].as_str().unwrap().to_string())
+                .collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    fn sorted(mut values: Vec<String>) -> Vec<String> {
+        values.sort();
+        values
+    }
+
+    /// Relative paths of every entry under `dir`, without following symlinks.
+    fn listing(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    out.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn branch_sync_ci_fix_materials_cover_exactly_merge_to_gated_head() {
+        let scene = Scene::new(|_| {});
+        let outcome = scene.provision(
+            "pr-7-CiFix",
+            scene.head(),
+            CloneReviewRange::BranchSyncCiFix {
+                merge_sha: &scene.merge,
+            },
+        );
+        assert_eq!(
+            outcome,
+            CloneReviewProvision::Seeded {
+                head_sha: scene.head().to_string(),
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            sorted(scene.logged_commits("pr-7-CiFix")),
+            sorted(scene.ci.to_vec()),
+            "a CI-fix review covers only the commits after the recorded merge"
+        );
+        assert_eq!(
+            scene.changed_paths("pr-7-CiFix"),
+            vec!["ci/one.txt".to_string(), "ci/two.txt".to_string()]
+        );
+
+        // The ordinary PR range of the same head, for contrast: everything
+        // since the base branch, including the PR commit and the merge, but
+        // never main's own commit.
+        let outcome = scene.provision(
+            "pr-7-Pr",
+            scene.head(),
+            CloneReviewRange::Pr {
+                base_branch: "main",
+            },
+        );
+        assert!(
+            matches!(outcome, CloneReviewProvision::Seeded { .. }),
+            "{outcome:?}"
+        );
+        let logged = scene.logged_commits("pr-7-Pr");
+        for commit in [&scene.pr_commit, &scene.merge, &scene.ci[0], &scene.ci[1]] {
+            assert!(logged.contains(commit), "{commit} missing from {logged:?}");
+        }
+        assert!(!logged.contains(&scene.main_tip), "{logged:?}");
+        assert_eq!(
+            scene.changed_paths("pr-7-Pr"),
+            vec![
+                "ci/one.txt".to_string(),
+                "ci/two.txt".to_string(),
+                "pr.txt".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn export_has_no_git_and_equals_the_verified_head_tree() {
+        let scene = Scene::new(|src| {
+            std::os::unix::fs::symlink("../../outside", src.join("link")).unwrap();
+        });
+        let name = "pr-7-Reviewer";
+        let outcome = scene.provision(
+            name,
+            scene.head(),
+            CloneReviewRange::Pr {
+                base_branch: "main",
+            },
+        );
+        assert!(
+            matches!(outcome, CloneReviewProvision::Seeded { .. }),
+            "{outcome:?}"
+        );
+        let workspace = scene.workspace(name);
+        let expected = git(
+            scene.source.repo.path(),
+            &["ls-tree", "-r", "--name-only", scene.head()],
+        );
+        let expected: Vec<String> = sorted(expected.lines().map(str::to_string).collect());
+        assert_eq!(listing(&workspace), expected);
+        assert!(
+            !workspace.join(".git").exists()
+                && std::fs::symlink_metadata(workspace.join(".git")).is_err()
+        );
+        assert_eq!(
+            std::fs::read_link(workspace.join("link")).unwrap(),
+            Path::new("../../outside"),
+            "symlinks are exported as symlinks"
+        );
+        // The private repository holds the verified head at refs/quorum/pr/<n>.
+        assert_eq!(
+            scene
+                .source
+                .repo
+                .resolve("refs/quorum/pr/7")
+                .unwrap()
+                .as_deref(),
+            Some(scene.head())
+        );
+        for file in ["diff.patch", "diffstat.txt", "files.json", "log.json"] {
+            assert!(scene.inputs(name).join(file).is_file(), "{file} missing");
+        }
+
+        // Teardown retires the tree and removes the run directory.
+        remove_clone_review_workspace(&scene.source, &scene.worktree_base, &workspace).unwrap();
+        assert!(std::fs::symlink_metadata(&workspace).is_err());
+        assert!(std::fs::symlink_metadata(scene.inputs(name).parent().unwrap()).is_err());
+        let retired: Vec<_> = std::fs::read_dir(scene.worktree_base.join(".retired"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(retired.len(), 1, "{retired:?}");
+        assert!(retired[0].starts_with("pr-7-Reviewer-"), "{retired:?}");
+    }
+
+    #[test]
+    fn moved_head_exports_nothing() {
+        let scene = Scene::new(|_| {});
+        let outcome = scene.provision(
+            "pr-7-Moved",
+            &scene.ci[0],
+            CloneReviewRange::Pr {
+                base_branch: "main",
+            },
+        );
+        assert_eq!(
+            outcome,
+            CloneReviewProvision::HeadMoved {
+                fetched: scene.head().to_string()
+            }
+        );
+        assert!(std::fs::symlink_metadata(scene.workspace("pr-7-Moved")).is_err());
+        assert!(std::fs::symlink_metadata(scene.inputs("pr-7-Moved")).is_err());
+    }
+
+    #[test]
+    fn export_failures_map_to_park_or_bounded_retry() {
+        // Oversized: parks.
+        let mut scene = Scene::new(|src| {
+            std::fs::write(src.join("big.bin"), vec![b'x'; 64 << 10]).unwrap();
+        });
+        scene.source.max_export_bytes = 16 << 10;
+        let outcome = scene.provision(
+            "pr-7-Big",
+            scene.head(),
+            CloneReviewRange::Pr {
+                base_branch: "main",
+            },
+        );
+        match outcome {
+            CloneReviewProvision::Park(reason) => {
+                assert!(reason.starts_with("export-too-large: "), "{reason}")
+            }
+            other => panic!("expected an export-too-large park, got {other:?}"),
+        }
+        assert!(std::fs::symlink_metadata(scene.workspace("pr-7-Big")).is_err());
+
+        // Timeout: a bounded retry, never a park by itself.
+        scene.source.max_export_bytes = 1 << 20;
+        scene.source.export_timeout = std::time::Duration::ZERO;
+        let outcome = scene.provision(
+            "pr-7-Slow",
+            scene.head(),
+            CloneReviewRange::Pr {
+                base_branch: "main",
+            },
+        );
+        match outcome {
+            CloneReviewProvision::Retry(reason) => {
+                assert!(reason.starts_with("export-timeout: "), "{reason}")
+            }
+            other => panic!("expected an export-timeout retry, got {other:?}"),
+        }
+        assert!(std::fs::symlink_metadata(scene.workspace("pr-7-Slow")).is_err());
+
+        // Case-folding collision (`A` symlink plus `a/pwn`): parks, and the
+        // symlink's target directory is never written through.
+        let sentinel = tempfile::tempdir().unwrap();
+        let target = sentinel.path().to_path_buf();
+        let mut scene = Scene::new(move |src| {
+            std::os::unix::fs::symlink(&target, src.join("A")).unwrap();
+            std::fs::create_dir_all(src.join("a")).unwrap();
+            std::fs::write(src.join("a/pwn"), "pwned\n").unwrap();
+        });
+        scene.source.export_fold_case = true;
+        let outcome = scene.provision(
+            "pr-7-Fold",
+            scene.head(),
+            CloneReviewRange::Pr {
+                base_branch: "main",
+            },
+        );
+        match outcome {
+            CloneReviewProvision::Park(reason) => {
+                assert!(reason.starts_with("export-unsafe-path: "), "{reason}")
+            }
+            other => panic!("expected an export-unsafe-path park, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(sentinel.path()).unwrap().count(), 0);
+        assert!(std::fs::symlink_metadata(scene.workspace("pr-7-Fold")).is_err());
     }
 }

@@ -4,11 +4,11 @@
 //! no re-claim) and retryable merge failures send exactly one rework turn.
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -45,7 +45,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -84,7 +84,7 @@ fn init_git_repo_with_bare_origin(dir: &std::path::Path) -> tempfile::TempDir {
             "remote",
             "add",
             "origin",
-            &origin.path().to_string_lossy(),
+            &format!("file://{}", origin.path().display()),
         ])
         .status()
         .unwrap();
@@ -142,7 +142,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -171,10 +171,15 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   sha="$(git -C "$QUORUM_TEST_REPO" ls-remote origin "refs/heads/$branch" | awk 'NR == 1 { print $1 }')"
   test -n "$sha"
   printf '{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false,"baseRefName":"main","state":"OPEN"}\n' "$branch" "$sha"
+elif [ "$cmd" = "repo view" ]; then
+  # The self-update staleness poll's explicit URL for the configured identity.
+  printf '{"url":"file://%s"}\n' "$QUORUM_TEST_REPO"
 elif [ "${1:-} ${2:-}" = "api --paginate" ]; then
   # The daemon's pending-review probe: the publisher holds no draft.
   case "${3:-}" in
@@ -186,31 +191,41 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let real_git =
             String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout).unwrap();
         let git_path = gh_shim.path().join("git");
-        std::fs::write(
+        // The hardened transport profile clears the child environment, so the
+        // ls-remote state file is baked into the shim rather than read from it.
+        let ls_remote_state = extra_env
+            .iter()
+            .find(|(key, _)| *key == "QUORUM_TEST_LS_REMOTE_STATE")
+            .map(|(_, value)| value.display().to_string())
+            .unwrap_or_default();
+        crate::write_executable::write_executable(
             &git_path,
             format!(
                 "#!/bin/sh\n\
+                 QUORUM_TEST_LS_REMOTE_STATE='{ls_remote_state}'\n\
                  if [ \"${{1:-}}\" = -c ] && [ \"${{2:-}}\" = core.fsmonitor=false ]; then\n\
                    shift 2\n\
                  fi\n\
-                 if [ \"${{1:-}}\" = ls-remote ] && [ \"${{2:-}}\" = origin ] && \
-                    [ \"${{3:-}}\" = refs/heads/main ] && \
-                    [ -n \"${{QUORUM_TEST_LS_REMOTE_STATE:-}}\" ]; then\n\
-                   cat \"$QUORUM_TEST_LS_REMOTE_STATE\"\n\
-                   exit 0\n\
+                 if [ -n \"$QUORUM_TEST_LS_REMOTE_STATE\" ]; then\n\
+                   ls_remote=0; get_url=0; last=\n\
+                   for arg in \"$@\"; do\n\
+                     case \"$arg\" in ls-remote) ls_remote=1 ;; --get-url) get_url=1 ;; esac\n\
+                     last=\"$arg\"\n\
+                   done\n\
+                   # The self-update poll: ls-remote <explicit url> refs/heads/main.\n\
+                   if [ $ls_remote = 1 ] && [ $get_url = 0 ] && [ \"$last\" = refs/heads/main ]; then\n\
+                     cat \"$QUORUM_TEST_LS_REMOTE_STATE\"\n\
+                     exit 0\n\
+                   fi\n\
                  fi\n\
                  exec '{}' \"$@\"\n",
                 real_git.trim()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&git_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -243,7 +258,7 @@ fi
             args.push(a.to_string());
         }
 
-        let mut command = common::test_daemon_command(cargo_bin("quorum"));
+        let mut command = common::test_daemon_command(cargo_bin("quorum"), home);
         command
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
@@ -405,15 +420,10 @@ fn resolve_run_id(home: &std::path::Path, agent: &str, role: &str) -> String {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&db, &mut hasher);
-    std::env::temp_dir()
-        .join(format!(
-            "quorum-agent-{:016x}",
-            std::hash::Hasher::finish(&hasher)
-        ))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn quorum_done(home: &std::path::Path, args: &[&str]) {

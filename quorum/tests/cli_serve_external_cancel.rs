@@ -39,7 +39,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -100,7 +100,7 @@ impl ServeHandle {
         .map(|s| s.to_string())
         .collect();
 
-        let mut child = common::test_daemon_command(cargo_bin("quorum"))
+        let mut child = common::test_daemon_command(cargo_bin("quorum"), home)
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .args(&args)

@@ -39,7 +39,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .unwrap();
     // Create origin/main ref so `serve` can provision worktrees from it
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -68,7 +68,7 @@ fn serve_boots_and_stops_on_sigint() {
     let sentinel = tempfile::tempdir().unwrap();
     let sentinel_path = sentinel.path().to_string_lossy().to_string();
 
-    let mut child = common::test_daemon_command(cargo_bin())
+    let mut child = common::test_daemon_command(cargo_bin(), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([

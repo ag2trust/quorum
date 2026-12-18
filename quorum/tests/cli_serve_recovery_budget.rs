@@ -10,10 +10,10 @@
 //!
 //! Asserts task/event/error/agent-run state in the DB, not only console lines.
 
+#[path = "support/write_executable.rs"]
+mod write_executable;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -25,15 +25,10 @@ fn cargo_bin(name: &str) -> std::path::PathBuf {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&db, &mut hasher);
-    std::env::temp_dir()
-        .join(format!(
-            "quorum-agent-{:016x}",
-            std::hash::Hasher::finish(&hasher)
-        ))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn write_names_file(dir: &std::path::Path) -> std::path::PathBuf {
@@ -64,7 +59,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -118,7 +113,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -147,6 +142,8 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   sha="$(git -C "$QUORUM_TEST_REPO" rev-parse "refs/heads/$branch")"
   printf '{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false,"baseRefName":"main","state":"OPEN"}\n' "$branch" "$sha"
@@ -161,9 +158,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut path_parts = Vec::new();
         if let Some(git_shim) = git_shim {
             path_parts.push(git_shim.display().to_string());
@@ -171,7 +166,7 @@ fi
         path_parts.push(gh_shim.path().display().to_string());
         path_parts.push(env::var("PATH").unwrap_or_default());
         let path = path_parts.join(":");
-        let mut child = common::test_daemon_command(cargo_bin("quorum"))
+        let mut child = common::test_daemon_command(cargo_bin("quorum"), home)
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .env("PATH", path)
@@ -292,7 +287,7 @@ impl TestEnv {
         // Produces some stdout so it doesn't trigger the instant-death (poison)
         // path — we want it to go through the normal AgentFailed recovery path.
         let die_agent = home.path().join("die-agent.sh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &die_agent,
             "#!/bin/sh\n\
              # Read one line from stdin (the prompt) so the daemon sees a turn start\n\
@@ -302,13 +297,7 @@ impl TestEnv {
              printf '{\"type\":\"result\",\"result\":\"crash\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50},\"total_cost_usd\":0.001,\"num_turns\":1,\"duration_ms\":100,\"is_error\":false}\\n'\n\
              # Now exit — daemon will see EOF on stdin and detect death on next tick\n\
              exit 0\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&die_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         TestEnv {
             home,
@@ -728,15 +717,13 @@ fn explicit_retry_of_parked_rework_spawns_replacement_worker() {
 #[cfg(unix)]
 #[test]
 fn task_retry_reopens_live_zero_output_poison_budget_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new();
     seed_task(env.home.path(), "Live poison retry");
     let task_id = 1;
     let retry_ready = env.home.path().join("retry-ready");
     let agent = env.home.path().join("switchable-zero-output-agent.sh");
     let fake_agent = cargo_bin("fake-agent");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &agent,
         format!(
             "#!/bin/sh\n\
@@ -748,9 +735,7 @@ fn task_retry_reopens_live_zero_output_poison_budget_once() {
             retry_ready.display(),
             fake_agent.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut handle = env.start_serve_with_bin(&agent.to_string_lossy());
     assert!(
@@ -834,8 +819,6 @@ fn task_retry_reopens_live_zero_output_poison_budget_once() {
 #[cfg(unix)]
 #[test]
 fn task_retry_reopens_live_provisioning_poison_budget_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new();
     seed_task(env.home.path(), "Live provisioning poison retry");
     let task_id = 1;
@@ -846,7 +829,7 @@ fn task_retry_reopens_live_provisioning_poison_budget_once() {
         .unwrap()
         .trim()
         .to_string();
-    std::fs::write(
+    crate::write_executable::write_executable(
         &git_shim,
         format!(
             "#!/bin/sh\n\
@@ -859,9 +842,7 @@ fn task_retry_reopens_live_provisioning_poison_budget_once() {
             retry_ready.display(),
             real_git,
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let fake_agent = cargo_bin("fake-agent");
     let mut handle =

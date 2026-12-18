@@ -100,8 +100,7 @@ if [ "$CONTINUATION_SET" -eq 1 ] && [ "$PROPOSED_SET" -ne 1 ]; then
   exit 2
 fi
 # Pull-request mode derives the continuation base from the PR's own base
-# branch, exactly as the daemon derives QUORUM_CONTINUATION_BASE_BRANCH from
-# the task's base branch when it publishes a continuation.
+# branch.
 if [ "$PR_BASE_SET" -eq 1 ]; then
   if [ -z "$PR_BASE" ] \
     || ! git check-ref-format "refs/heads/$PR_BASE" >/dev/null 2>&1; then
@@ -820,6 +819,7 @@ else
       fail "cargo test"
       ;;
     test_execute) fail "cargo test" ;;
+    test_temp_leak) fail "cargo test temp-dir leak" ;;
     *)
       printf 'preflight.sh: timing collector failed (exit %s)\n' \
         "$TIMING_STATUS" >&2

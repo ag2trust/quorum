@@ -774,6 +774,7 @@ mod tests {
         managed: Option<ManagedLaunch<'a>>,
     ) -> LaunchRequest<'a> {
         LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             runner: AgentKind::External,
             model: "m-1",
             effort: "high",
@@ -1431,6 +1432,7 @@ mod tests {
                 Placeholder::SessionFile,
             )]));
         let with_continuation = LaunchRequest {
+            workspace: crate::serve::runner::RunWorkspace::LINKED_WORKTREE,
             continuation_id: Some("prior"),
             ..request(dir.path(), &env, None)
         };

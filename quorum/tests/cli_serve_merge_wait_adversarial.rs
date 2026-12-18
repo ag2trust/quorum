@@ -16,11 +16,11 @@
 //! - agent_runs end reasons are truthful
 
 mod common;
+#[path = "support/write_executable.rs"]
+mod write_executable;
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -57,7 +57,7 @@ fn init_git_repo(dir: &std::path::Path) {
         .status()
         .unwrap();
     Command::new("git")
-        .args(["-C", &d, "remote", "add", "origin", &*d])
+        .args(["-C", &d, "remote", "add", "origin", &format!("file://{d}")])
         .status()
         .unwrap();
     Command::new("git")
@@ -101,7 +101,7 @@ impl ServeHandle {
         let gh_state = gh_shim.path().join("state");
         std::fs::create_dir_all(&gh_state).unwrap();
         let gh_path = gh_shim.path().join("gh");
-        std::fs::write(
+        crate::write_executable::write_executable(
             &gh_path,
             r#"#!/bin/sh
 set -eu
@@ -130,6 +130,8 @@ elif [ "$cmd" = "pr list" ]; then
   fi
 elif [ "$cmd" = "pr view" ]; then
   pr="$3"
+  if [ "$pr" = "--repo" ]; then pr="$5"; fi
+  unset GIT_DIR GIT_CEILING_DIRECTORIES
   if [ -f "$QUORUM_TEST_GH_STATE/$pr" ]; then
     branch="$(cat "$QUORUM_TEST_GH_STATE/$pr")"
   else
@@ -148,9 +150,7 @@ else
   exit 1
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             gh_shim.path().display(),
@@ -183,7 +183,7 @@ fi
             args.push(a.to_string());
         }
 
-        let mut child = common::test_daemon_command(cargo_bin("quorum"))
+        let mut child = common::test_daemon_command(cargo_bin("quorum"), home)
             .env("QUORUM_HOME", home)
             .env("QUORUM_REPO", "test/repo")
             .env("PATH", path)
@@ -361,15 +361,10 @@ fn resolve_run_id(home: &std::path::Path, agent: &str, role: &str) -> String {
 }
 
 fn agent_endpoint(home: &std::path::Path) -> std::path::PathBuf {
-    let db = home.join("repos").join("test__repo").join("quorum.db");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&db, &mut hasher);
-    std::env::temp_dir()
-        .join(format!(
-            "quorum-agent-{:016x}",
-            std::hash::Hasher::finish(&hasher)
-        ))
-        .join("endpoint.sock")
+    common::daemon_agent_endpoint(
+        home,
+        &home.join("repos").join("test__repo").join("quorum.db"),
+    )
 }
 
 fn quorum_done(home: &std::path::Path, args: &[&str]) {
@@ -1654,25 +1649,19 @@ fn replacement_instant_death_stops_at_budget() {
 
     // die-agent: exits immediately (triggers instant death detection).
     let die_agent = home.path().join("die-agent.sh");
-    std::fs::write(
+    crate::write_executable::write_executable(
         &die_agent,
         "#!/bin/sh\n\
          read -r _line 2>/dev/null || true\n\
          printf '{\"type\":\"assistant\",\"message\":{\"content\":\"working\"}}\\n'\n\
          printf '{\"type\":\"result\",\"result\":\"crash\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50},\"total_cost_usd\":0.001,\"num_turns\":1,\"duration_ms\":100,\"is_error\":false}\\n'\n\
          exit 0\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&die_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     // Start daemon with the die-agent.
     let sentinel = tempfile::tempdir().unwrap();
     let sentinel_path = sentinel.path().to_string_lossy().to_string();
-    let mut child = common::test_daemon_command(cargo_bin("quorum"))
+    let mut child = common::test_daemon_command(cargo_bin("quorum"), home.path())
         .env("QUORUM_HOME", home.path())
         .env("QUORUM_REPO", "test/repo")
         .args([

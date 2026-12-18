@@ -207,6 +207,13 @@ declare_serve_file_config! {
     #[cfg(test)]
     collector_effort: Option<String>,
     merge_token_file: Option<String>,
+    /// Argv of an external command the daemon runs to obtain a GitHub token,
+    /// in place of `merge_token_file`. Mutually exclusive with it: the
+    /// command serves publication and merge alike (one-identity mode).
+    github_credential_command: Option<Vec<String>>,
+    /// Timeout for `github_credential_command`. Unset defaults to 20;
+    /// meaningless without a command, but still bounds-checked.
+    github_credential_timeout_secs: Option<u64>,
     no_bare_agent: Option<bool>,
     max_turn_tokens: Option<i64>,
     max_task_tokens: Option<i64>,
@@ -280,6 +287,22 @@ declare_serve_file_config! {
     /// merges create. Unset falls back to the host's global git identity,
     /// captured once at startup. Restart-only.
     commit_identity: Option<CommitIdentityFileConfig>,
+    /// Workspace git model: `"linked-worktree"` (default) or `"clone"`.
+    /// `"clone"` is refused unless the hidden test-only
+    /// `--incomplete-clone-mode` flag is set. Restart-only.
+    workspace_mode: Option<String>,
+    /// Clone mode: path of the daemon-private bare repository. Absolute.
+    /// Default: `<state dir>/repository.git`. Restart-only.
+    private_repo: Option<String>,
+    /// Clone mode: the only URL fetched from and pushed to. Unset derives it
+    /// once from `<repo_dir>/.git/config`. Restart-only.
+    remote_url: Option<String>,
+    /// Clone mode: git configuration visible to transport against
+    /// `remote_url`: `"inherit"` (default) or `"hermetic"`. Restart-only.
+    git_transport_config: Option<String>,
+    /// `[workspace_limits]`: clone-mode resource bounds. Parsed and carried
+    /// only; enforcement lands with the import/export slices. Restart-only.
+    workspace_limits: Option<WorkspaceLimitsFileConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +349,11 @@ const SERVE_FILE_CONFIG_KEY_REGISTRY: &[(&str, ConfigKeyDisposition)] = &[
     #[cfg(test)]
     ("collector_effort", ConfigKeyDisposition::Runtime),
     ("merge_token_file", ConfigKeyDisposition::Runtime),
+    ("github_credential_command", ConfigKeyDisposition::Runtime),
+    (
+        "github_credential_timeout_secs",
+        ConfigKeyDisposition::Runtime,
+    ),
     ("no_bare_agent", ConfigKeyDisposition::Runtime),
     ("max_turn_tokens", ConfigKeyDisposition::Runtime),
     ("max_task_tokens", ConfigKeyDisposition::Runtime),
@@ -375,6 +403,11 @@ const SERVE_FILE_CONFIG_KEY_REGISTRY: &[(&str, ConfigKeyDisposition)] = &[
     ("orchestrator_mcp_listen", ConfigKeyDisposition::Runtime),
     ("external_runner", ConfigKeyDisposition::RestartOnly),
     ("commit_identity", ConfigKeyDisposition::RestartOnly),
+    ("workspace_mode", ConfigKeyDisposition::RestartOnly),
+    ("private_repo", ConfigKeyDisposition::RestartOnly),
+    ("remote_url", ConfigKeyDisposition::RestartOnly),
+    ("git_transport_config", ConfigKeyDisposition::RestartOnly),
+    ("workspace_limits", ConfigKeyDisposition::RestartOnly),
     #[cfg(test)]
     ("test_only_unconsumed", ConfigKeyDisposition::Deprecated),
 ];
@@ -636,6 +669,218 @@ pub struct CommitIdentityFileConfig {
     pub email: String,
 }
 
+/// `[workspace_limits]` in serve config. Unknown keys are refused.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceLimitsFileConfig {
+    pub max_objects: Option<u64>,
+    pub max_inflated_bytes: Option<u64>,
+    pub max_export_bytes: Option<u64>,
+    /// Clone-mode import bundle cap (technical spec, rule 3).
+    pub max_bundle_bytes: Option<u64>,
+    /// fsck message IDs ignored on transport fetches from `remote_url` only.
+    pub git_fsck_ignore: Option<Vec<String>>,
+}
+
+/// Default `[workspace_limits].max_objects` (technical spec, "Configuration surface").
+pub const DEFAULT_WORKSPACE_MAX_OBJECTS: u64 = 100_000;
+/// Default `[workspace_limits].max_inflated_bytes`: 1 GiB.
+pub const DEFAULT_WORKSPACE_MAX_INFLATED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default `[workspace_limits].max_export_bytes`: 256 MiB.
+pub const DEFAULT_WORKSPACE_MAX_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Resolved `[workspace_limits]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceLimits {
+    pub max_objects: u64,
+    pub max_inflated_bytes: u64,
+    pub max_export_bytes: u64,
+    /// Clone-mode import bundle cap (technical spec, rule 3).
+    pub max_bundle_bytes: u64,
+    pub git_fsck_ignore: Vec<String>,
+}
+
+/// Resolved workspace settings. `remote_url` is validated when set; the
+/// clone-mode startup derives it when unset. `private_repo` is `None` when
+/// unset; the caller defaults it to `<state dir>/repository.git`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSettings {
+    pub mode: quorum_core::git::WorkspaceMode,
+    pub private_repo: Option<std::path::PathBuf>,
+    pub remote_url: Option<quorum_core::private_repo::RemoteUrl>,
+    pub transport_config: quorum_core::git::TransportConfig,
+    pub limits: WorkspaceLimits,
+}
+
+/// Default private repository directory name inside the state directory.
+pub const PRIVATE_REPO_DIR_NAME: &str = "repository.git";
+
+/// Resolve and validate the workspace keys. Every refusal is a usage error
+/// (exit 2). A config with none of the keys resolves to linked-worktree mode
+/// with default limits.
+pub fn resolve_workspace(cfg: &ServeFileConfig) -> Result<WorkspaceSettings> {
+    use quorum_core::git::{TransportConfig, WorkspaceMode};
+    let mode = match cfg.workspace_mode.as_deref() {
+        None | Some("linked-worktree") => WorkspaceMode::LinkedWorktree,
+        Some("clone") => WorkspaceMode::Clone,
+        Some(other) => {
+            return Err(QuorumError::Usage(format!(
+                "workspace_mode must be \"linked-worktree\" or \"clone\", got \"{other}\""
+            )))
+        }
+    };
+    let transport_config = match cfg.git_transport_config.as_deref() {
+        None | Some("inherit") => TransportConfig::Inherit,
+        Some("hermetic") => TransportConfig::Hermetic,
+        Some(other) => {
+            return Err(QuorumError::Usage(format!(
+                "git_transport_config must be \"inherit\" or \"hermetic\", got \"{other}\""
+            )))
+        }
+    };
+    let private_repo = match cfg.private_repo.as_deref() {
+        None => None,
+        Some(value) => {
+            let path = std::path::PathBuf::from(value);
+            if !path.is_absolute() {
+                return Err(QuorumError::Usage(format!(
+                    "private_repo must be an absolute path, got \"{value}\""
+                )));
+            }
+            Some(path)
+        }
+    };
+    let remote_url = cfg
+        .remote_url
+        .as_deref()
+        .map(quorum_core::private_repo::validate_remote_url)
+        .transpose()?;
+    let file = cfg.workspace_limits.clone().unwrap_or_default();
+    let positive = |key: &str, value: Option<u64>, default: u64| -> Result<u64> {
+        match value {
+            Some(0) => Err(QuorumError::Usage(format!(
+                "workspace_limits.{key} must be greater than 0"
+            ))),
+            Some(value) => Ok(value),
+            None => Ok(default),
+        }
+    };
+    let git_fsck_ignore = file.git_fsck_ignore.unwrap_or_default();
+    for id in &git_fsck_ignore {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(QuorumError::Usage(format!(
+                "workspace_limits.git_fsck_ignore entry \"{id}\" is not an fsck message ID \
+                 (ASCII letters and digits only)"
+            )));
+        }
+    }
+    Ok(WorkspaceSettings {
+        mode,
+        private_repo,
+        remote_url,
+        transport_config,
+        limits: WorkspaceLimits {
+            max_objects: positive(
+                "max_objects",
+                file.max_objects,
+                DEFAULT_WORKSPACE_MAX_OBJECTS,
+            )?,
+            max_inflated_bytes: positive(
+                "max_inflated_bytes",
+                file.max_inflated_bytes,
+                DEFAULT_WORKSPACE_MAX_INFLATED_BYTES,
+            )?,
+            max_export_bytes: positive(
+                "max_export_bytes",
+                file.max_export_bytes,
+                DEFAULT_WORKSPACE_MAX_EXPORT_BYTES,
+            )?,
+            max_bundle_bytes: positive(
+                "max_bundle_bytes",
+                file.max_bundle_bytes,
+                quorum_core::private_repo::import::DEFAULT_MAX_BUNDLE_BYTES,
+            )?,
+            git_fsck_ignore,
+        },
+    })
+}
+
+/// The daemon push URL and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushUrl {
+    pub url: quorum_core::private_repo::RemoteUrl,
+    pub source: &'static str,
+}
+
+/// Resolve the daemon push URL once at startup, in either workspace mode:
+/// the configured `remote_url`, else `remote.origin.url` derived from
+/// `<repo_dir>/.git/config` ([`quorum_core::private_repo::derive_remote_url`]).
+/// The URL must then pass the URL-rewrite check
+/// ([`quorum_core::git::TransportGit::verify_remote_url`]) against the
+/// configuration a git command in `repo_dir` reads, operator global and
+/// system configuration included. A derivation failure or a rewritten URL is
+/// a usage error (exit 2).
+pub fn resolve_push_url(
+    workspace: &WorkspaceSettings,
+    repo_dir: &Path,
+    state_dir: &Path,
+) -> Result<PushUrl> {
+    use quorum_core::git::{HardenedGit, TransportConfig};
+    let (url, source) = match &workspace.remote_url {
+        Some(url) => (url.clone(), "serve config remote_url"),
+        None => (
+            quorum_core::private_repo::derive_remote_url(repo_dir)?,
+            "derived from repo_dir",
+        ),
+    };
+    HardenedGit::startup("git", state_dir, workspace.mode)?.transport(
+        repo_dir.join(".git"),
+        crate::serve::worktree::repository_object_format(Some(repo_dir)),
+        url.as_str(),
+        TransportConfig::Inherit,
+    )?;
+    Ok(PushUrl { url, source })
+}
+
+/// Reject a push URL a `github_credential_command`'s token cannot
+/// authenticate. The command issues an HTTP bearer token, which only
+/// `https://` carries; `ssh://`, scp-like, and `file://` transports have no
+/// place for it. `file://` stays reachable when `allow_file_credential_remote`
+/// is set — the test harness's seam for fixtures that stand in for GitHub
+/// with a local bare repository, since those have no other way to exercise
+/// the command's wiring without a real GitHub remote. No seam exists for
+/// `ssh://` or scp-like: nothing in this repository needs one. A no-op when
+/// `credential_command_configured` is false, so local default behavior
+/// (no `github_credential_command`) is unchanged.
+pub fn validate_credential_command_push_url(
+    push_url: &PushUrl,
+    credential_command_configured: bool,
+    allow_file_credential_remote: bool,
+) -> Result<()> {
+    use quorum_core::private_repo::RemoteScheme;
+    if !credential_command_configured {
+        return Ok(());
+    }
+    let scheme = push_url.url.scheme();
+    if scheme == RemoteScheme::Https {
+        return Ok(());
+    }
+    if scheme == RemoteScheme::File && allow_file_credential_remote {
+        return Ok(());
+    }
+    let scheme_desc = match scheme {
+        RemoteScheme::Https => unreachable!(),
+        RemoteScheme::Ssh => "ssh://",
+        RemoteScheme::ScpLike => "scp-like (user@host:path)",
+        RemoteScheme::File => "file://",
+    };
+    Err(QuorumError::Usage(format!(
+        "github_credential_command is configured, but the push URL ({}) is {scheme_desc}, not \
+         https://; a command-issued token cannot authenticate that remote",
+        push_url.url.as_str(),
+    )))
+}
+
 /// Where the resolved daemon commit identity came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitIdentitySource {
@@ -779,7 +1024,10 @@ pub fn host_global_git_identity(
     envs: &[(&str, &std::ffi::OsStr)],
 ) -> Result<(Option<String>, Option<String>)> {
     let read = |key: &str| -> Result<Option<String>> {
-        let mut command = quorum_core::git::git_command("git");
+        let mut command = crate::serve::worktree::git_non_checkout_command(
+            "git",
+            crate::serve::worktree::repository_object_format(None),
+        );
         command
             .args(["config", "--global", "--get", key])
             .stdin(std::process::Stdio::null());
@@ -921,6 +1169,70 @@ pub fn resolve_grok_adapter(file: Option<&GrokFileConfig>) -> Result<GrokResolve
     Ok(resolved)
 }
 
+/// Default `github_credential_timeout_secs` when unset.
+pub const DEFAULT_GITHUB_CREDENTIAL_TIMEOUT_SECS: u64 = 20;
+/// Inclusive bounds accepted for `github_credential_timeout_secs`.
+const GITHUB_CREDENTIAL_TIMEOUT_SECS_RANGE: std::ops::RangeInclusive<u64> = 1..=60;
+
+/// Validated `github_credential_command` argv and timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubCredentialCommandConfig {
+    pub argv: Vec<String>,
+    pub timeout: std::time::Duration,
+}
+
+/// Resolve and validate `github_credential_command` /
+/// `github_credential_timeout_secs`. `merge_token_file` is the value
+/// resolved from CLI flag or config file, by whichever caller already
+/// combined the two; this function only checks it against
+/// `github_credential_command`, since the command and the token file are two
+/// ways to configure the same one-identity GitHub credential and cannot both
+/// be set. `github_credential_timeout_secs` is bounds-checked whenever it is
+/// present, even without a command, so a typo is caught at config load
+/// instead of silently doing nothing. Returns `None` when no command is
+/// configured; every refusal is a usage error (exit 2).
+pub fn resolve_github_credential_command(
+    cfg: &ServeFileConfig,
+    merge_token_file: Option<&str>,
+) -> Result<Option<GithubCredentialCommandConfig>> {
+    let timeout_secs = match cfg.github_credential_timeout_secs {
+        Some(secs) => {
+            if !GITHUB_CREDENTIAL_TIMEOUT_SECS_RANGE.contains(&secs) {
+                return Err(QuorumError::Usage(format!(
+                    "github_credential_timeout_secs must be between 1 and 60, got {secs}"
+                )));
+            }
+            secs
+        }
+        None => DEFAULT_GITHUB_CREDENTIAL_TIMEOUT_SECS,
+    };
+    let Some(argv) = cfg.github_credential_command.as_ref() else {
+        return Ok(None);
+    };
+    if argv.is_empty() {
+        return Err(QuorumError::Usage(
+            "github_credential_command must not be empty".into(),
+        ));
+    }
+    if !Path::new(&argv[0]).is_absolute() {
+        return Err(QuorumError::Usage(format!(
+            "github_credential_command[0] must be an absolute path, got \"{}\"",
+            argv[0]
+        )));
+    }
+    if merge_token_file.is_some() {
+        return Err(QuorumError::Usage(
+            "github_credential_command cannot be combined with merge_token_file: one \
+             identity serves publication and merge alike"
+                .into(),
+        ));
+    }
+    Ok(Some(GithubCredentialCommandConfig {
+        argv: argv.clone(),
+        timeout: std::time::Duration::from_secs(timeout_secs),
+    }))
+}
+
 /// Load serve config from `path`. Malformed / unknown keys → exit 2.
 /// When `explicit` is true (user passed --config), missing file → exit 2.
 /// When false (auto-discovered default path), missing file → built-in defaults.
@@ -937,6 +1249,7 @@ pub fn load(path: &Path, explicit: bool) -> Result<ServeFileConfig> {
             validate_sync_pairs(&cfg.sync_pairs)?;
             resolve_resource_monitor_config(&cfg)?;
             resolve_external_runner(&cfg)?;
+            resolve_github_credential_command(&cfg, cfg.merge_token_file.as_deref())?;
             if let Some(identity) = &cfg.commit_identity {
                 validate_commit_identity(
                     &identity.name,
@@ -944,6 +1257,7 @@ pub fn load(path: &Path, explicit: bool) -> Result<ServeFileConfig> {
                     CommitIdentitySource::File,
                 )?;
             }
+            resolve_workspace(&cfg)?;
             warn_for_deprecated_keys(&s)?;
             Ok(cfg)
         }
@@ -1103,6 +1417,11 @@ fn restart_only_key_changed(
     match key {
         "session_base" => running.session_base != candidate.session_base,
         "commit_identity" => running.commit_identity != candidate.commit_identity,
+        "workspace_mode" => running.workspace_mode != candidate.workspace_mode,
+        "private_repo" => running.private_repo != candidate.private_repo,
+        "remote_url" => running.remote_url != candidate.remote_url,
+        "git_transport_config" => running.git_transport_config != candidate.git_transport_config,
+        "workspace_limits" => running.workspace_limits != candidate.workspace_limits,
         "external_runner" => {
             let filled =
                 |cfg: &ServeFileConfig| cfg.external_runner.as_ref().map(|f| f.with_defaults());
@@ -2748,6 +3067,108 @@ primary = 100
         let err = reload(&mut running, &path).unwrap_err();
         assert!(err.to_string().contains("commit_identity"), "{err}");
         assert_eq!(running.commit_identity.unwrap().name, "a");
+    }
+
+    #[test]
+    fn workspace_keys_default_to_linked_worktree_and_parse_every_key() {
+        let defaults = resolve_workspace(&ServeFileConfig::default()).unwrap();
+        assert_eq!(
+            defaults.mode,
+            quorum_core::git::WorkspaceMode::LinkedWorktree
+        );
+        assert_eq!(defaults.private_repo, None);
+        assert_eq!(defaults.remote_url, None);
+        assert_eq!(
+            defaults.transport_config,
+            quorum_core::git::TransportConfig::Inherit
+        );
+        assert_eq!(
+            defaults.limits,
+            WorkspaceLimits {
+                max_objects: DEFAULT_WORKSPACE_MAX_OBJECTS,
+                max_inflated_bytes: DEFAULT_WORKSPACE_MAX_INFLATED_BYTES,
+                max_export_bytes: DEFAULT_WORKSPACE_MAX_EXPORT_BYTES,
+                max_bundle_bytes: quorum_core::private_repo::import::DEFAULT_MAX_BUNDLE_BYTES,
+                git_fsck_ignore: Vec::new(),
+            }
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        let write = |mode: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "workspace_mode = \"{mode}\"\nprivate_repo = \"/srv/p.git\"\n\
+                     remote_url = \"git@example.test:o/r.git\"\n\
+                     git_transport_config = \"hermetic\"\n{VALID_ROUTING}\n\
+                     [workspace_limits]\nmax_objects = 1\nmax_inflated_bytes = 2\n\
+                     max_export_bytes = 3\nmax_bundle_bytes = 4\n\
+                     git_fsck_ignore = [\"missingEmail\"]\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("clone");
+        let mut running = load(&path, true).unwrap();
+        let settings = resolve_workspace(&running).unwrap();
+        assert_eq!(settings.mode, quorum_core::git::WorkspaceMode::Clone);
+        assert_eq!(
+            settings.private_repo.as_deref(),
+            Some(std::path::Path::new("/srv/p.git"))
+        );
+        assert_eq!(
+            settings.remote_url.unwrap().as_str(),
+            "git@example.test:o/r.git"
+        );
+        assert_eq!(
+            settings.transport_config,
+            quorum_core::git::TransportConfig::Hermetic
+        );
+        assert_eq!(
+            settings.limits,
+            WorkspaceLimits {
+                max_objects: 1,
+                max_inflated_bytes: 2,
+                max_export_bytes: 3,
+                max_bundle_bytes: 4,
+                git_fsck_ignore: vec!["missingEmail".into()],
+            }
+        );
+
+        write("linked-worktree");
+        let err = reload(&mut running, &path).unwrap_err();
+        assert!(err.to_string().contains("workspace_mode"), "{err}");
+        assert_eq!(running.workspace_mode.as_deref(), Some("clone"));
+    }
+
+    #[test]
+    fn workspace_limits_max_bundle_bytes_defaults_explicit_value_and_rejects_zero() {
+        let defaults = resolve_workspace(&ServeFileConfig::default()).unwrap();
+        assert_eq!(
+            defaults.limits.max_bundle_bytes,
+            quorum_core::private_repo::import::DEFAULT_MAX_BUNDLE_BYTES
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        std::fs::write(
+            &path,
+            format!("{VALID_ROUTING}\n[workspace_limits]\nmax_bundle_bytes = 42\n"),
+        )
+        .unwrap();
+        let running = load(&path, true).unwrap();
+        let settings = resolve_workspace(&running).unwrap();
+        assert_eq!(settings.limits.max_bundle_bytes, 42);
+
+        std::fs::write(
+            &path,
+            format!("{VALID_ROUTING}\n[workspace_limits]\nmax_bundle_bytes = 0\n"),
+        )
+        .unwrap();
+        let err = load(&path, true).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("max_bundle_bytes"), "{err}");
     }
 
     fn no_host() -> Result<(Option<String>, Option<String>)> {
@@ -4456,6 +4877,246 @@ worktree_base = "/tmp/wt"
         .unwrap_err();
         assert!(err.to_string().contains("restart-only"), "{err}");
         assert!(running.external_runner.is_none());
+    }
+
+    #[test]
+    fn github_credential_command_absent_parses_exactly_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = load(&write_serve_config(dir.path(), ""), true).unwrap();
+        assert!(cfg.github_credential_command.is_none());
+        assert!(cfg.github_credential_timeout_secs.is_none());
+        assert!(resolve_github_credential_command(&cfg, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn github_credential_command_parses_with_default_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = load(
+            &write_serve_config(
+                dir.path(),
+                "github_credential_command = [\"/usr/local/bin/gh-cred\", \"--format=json\"]\n",
+            ),
+            true,
+        )
+        .unwrap();
+        let resolved = resolve_github_credential_command(&cfg, None)
+            .unwrap()
+            .expect("command configured");
+        assert_eq!(
+            resolved.argv,
+            vec![
+                "/usr/local/bin/gh-cred".to_string(),
+                "--format=json".to_string()
+            ]
+        );
+        assert_eq!(
+            resolved.timeout,
+            std::time::Duration::from_secs(DEFAULT_GITHUB_CREDENTIAL_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn github_credential_timeout_secs_accepts_its_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        for secs in [1u64, 60] {
+            let cfg = load(
+                &write_serve_config(
+                    dir.path(),
+                    &format!(
+                        "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n\
+                         github_credential_timeout_secs = {secs}\n"
+                    ),
+                ),
+                true,
+            )
+            .unwrap();
+            let resolved = resolve_github_credential_command(&cfg, None)
+                .unwrap()
+                .expect("command configured");
+            assert_eq!(resolved.timeout, std::time::Duration::from_secs(secs));
+        }
+    }
+
+    #[test]
+    fn github_credential_timeout_secs_outside_bounds_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for secs in [0u64, 61] {
+            let err = load(
+                &write_serve_config(
+                    dir.path(),
+                    &format!(
+                        "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n\
+                         github_credential_timeout_secs = {secs}\n"
+                    ),
+                ),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{secs}: {err}");
+            assert!(
+                err.to_string().contains("github_credential_timeout_secs"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_credential_timeout_secs_without_a_command_is_still_bounds_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        // Documented behavior: the key is dead config without a command, but
+        // an out-of-range value is still refused at load, exactly like a
+        // misconfigured command would be.
+        let err = load(
+            &write_serve_config(dir.path(), "github_credential_timeout_secs = 0\n"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_timeout_secs"),
+            "{err}"
+        );
+
+        let cfg = load(
+            &write_serve_config(dir.path(), "github_credential_timeout_secs = 30\n"),
+            true,
+        )
+        .unwrap();
+        assert!(resolve_github_credential_command(&cfg, None)
+            .unwrap()
+            .is_none());
+    }
+
+    fn push_url_for(url: &str) -> PushUrl {
+        PushUrl {
+            url: quorum_core::private_repo::validate_remote_url(url).unwrap(),
+            source: "test",
+        }
+    }
+
+    #[test]
+    fn credential_command_push_url_check_is_a_noop_without_the_command() {
+        for url in [
+            "https://github.com/o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "file:///srv/git/r.git",
+        ] {
+            validate_credential_command_push_url(&push_url_for(url), false, false).unwrap();
+            validate_credential_command_push_url(&push_url_for(url), false, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn credential_command_push_url_check_accepts_https() {
+        validate_credential_command_push_url(
+            &push_url_for("https://github.com/o/r.git"),
+            true,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn credential_command_push_url_check_rejects_ssh_and_scp_like() {
+        for url in ["ssh://git@github.com/o/r.git", "git@github.com:o/r.git"] {
+            let err =
+                validate_credential_command_push_url(&push_url_for(url), true, false).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{url}: {err}");
+            assert!(
+                err.to_string().contains("github_credential_command"),
+                "{err}"
+            );
+            // The hidden test-only file:// seam does not widen to ssh/scp-like.
+            let err =
+                validate_credential_command_push_url(&push_url_for(url), true, true).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn credential_command_push_url_check_rejects_file_without_the_test_seam() {
+        let err = validate_credential_command_push_url(
+            &push_url_for("file:///srv/git/r.git"),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_command"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn credential_command_push_url_check_accepts_file_behind_the_test_seam() {
+        validate_credential_command_push_url(&push_url_for("file:///srv/git/r.git"), true, true)
+            .unwrap();
+    }
+
+    #[test]
+    fn github_credential_command_empty_array_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load(
+            &write_serve_config(dir.path(), "github_credential_command = []\n"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_command"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn github_credential_command_relative_argv0_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load(
+            &write_serve_config(dir.path(), "github_credential_command = [\"gh-cred\"]\n"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("github_credential_command"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn github_credential_command_with_merge_token_file_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // The combination is refused at load when merge_token_file comes
+        // from the config file.
+        let err = load(
+            &write_serve_config(
+                dir.path(),
+                "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n\
+                 merge_token_file = \"/srv/token\"\n",
+            ),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("merge_token_file"), "{err}");
+
+        // The resolver also refuses the combination when merge_token_file is
+        // resolved from the CLI flag instead of the config file.
+        let cfg = load(
+            &write_serve_config(
+                dir.path(),
+                "github_credential_command = [\"/usr/local/bin/gh-cred\"]\n",
+            ),
+            true,
+        )
+        .unwrap();
+        let err = resolve_github_credential_command(&cfg, Some("/cli/token")).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("merge_token_file"), "{err}");
     }
 
     /// The external declaration fixture without the lines starting with any
