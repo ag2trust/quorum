@@ -549,6 +549,13 @@ pub enum Command {
         /// Removed once clone mode is complete.
         #[arg(long, hide = true)]
         skip_enclosing_repo_check: bool,
+        /// Test-only seam: with `github_credential_command` configured, accept
+        /// a `file://` push URL anyway. For fixtures that stand in for GitHub
+        /// with a local bare repository; a real command-issued token still
+        /// cannot authenticate `ssh://` or scp-like remotes, which this does
+        /// not affect.
+        #[arg(long, hide = true)]
+        allow_file_credential_remote: bool,
         /// Seconds to wait for required status checks before merging (default: 900).
         #[arg(long)]
         merge_checks_timeout_secs: Option<u64>,
