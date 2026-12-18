@@ -10,6 +10,7 @@ pub mod arbiter;
 pub mod branch_sync;
 pub mod classifier;
 pub mod cleanup;
+mod clone_publish;
 #[allow(dead_code)]
 pub mod codex_agent;
 #[allow(dead_code)]
