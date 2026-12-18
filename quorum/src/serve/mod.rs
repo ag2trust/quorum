@@ -127,6 +127,7 @@ pub mod review_cycle_context;
 pub mod review_ledger;
 pub mod reviewer;
 pub mod role_failover;
+pub mod run_scratch;
 pub mod runner;
 pub mod session_log;
 pub mod session_store;
@@ -5586,6 +5587,35 @@ pub fn run_serve(
                 )));
             }
         }
+    }
+
+    // Holding daemon_lock, and before the agent MCP listener is bound or any
+    // managed run can launch: prepare this DB's run-scratch parent and reclaim
+    // run dirs a crashed or killed previous daemon left inside it. A parent
+    // that fails validation fails startup; sweep failures are reported loudly.
+    let result = run_scratch::init(&config.db_path).map(|(parent, failures)| {
+        if failures.is_empty() {
+            log(&format!("run scratch: using {}", parent.display()));
+        } else {
+            let detail = format!(
+                "run scratch: startup sweep of {} left {} entr{}: {}",
+                parent.display(),
+                failures.len(),
+                if failures.len() == 1 { "y" } else { "ies" },
+                failures.join("; ")
+            );
+            log(&detail);
+            if let Ok(conn) = quorum_core::db::open(&config.db_path) {
+                quorum_core::errlog::log_error(&conn, now_unix(), "run_scratch", &detail);
+            }
+        }
+    });
+    if let Err(error) = result {
+        log(&format!("run scratch: {error}"));
+        if let Ok(conn) = quorum_core::db::open(&config.db_path) {
+            let _ = quorum_core::daemon_lock::release(&conn, &daemon_instance);
+        }
+        return Err(error);
     }
 
     let rt = tokio::runtime::Runtime::new()
