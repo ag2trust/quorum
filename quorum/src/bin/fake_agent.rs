@@ -23,15 +23,34 @@
 //!   then succeeds on subsequent turns. Used to test the daemon's error-refeed logic.
 //! - `FAKE_AGENT_REACT=<state>`: on turn 1, calls `quorum react --state <state>`
 //!   as a real subprocess before ending the turn (no submit).
+//! - `FAKE_AGENT_TMPDIR_PROBE=<path>`: on turn 1, writes a probe file in the
+//!   platform temp dir (`$TMPDIR`) and records that file's path in `<path>`.
 //! - `FAKE_AGENT_COMMIT_AND_EXIT=1`: on turn 1, appends a line to
 //!   `fake-agent.txt` in its working directory, commits it with `git` (the
 //!   repository's own identity, or `GIT_AUTHOR_*`/`GIT_COMMITTER_*`), emits the
 //!   result, and exits: 0 when the commit succeeded, 1 otherwise. Clone mode's
-//!   export step bundles that commit.
-//! - `FAKE_AGENT_TMPDIR_PROBE=<path>`: on turn 1, writes a probe file in the
-//!   platform temp dir (`$TMPDIR`) and records that file's path in `<path>`.
+//!   export step bundles that commit. The remaining modes below only change
+//!   what that commit step does; they all still require
+//!   `FAKE_AGENT_COMMIT_AND_EXIT=1`.
+//! - `FAKE_AGENT_BEFORE_COMMIT=<program>`: run `<program>` with no arguments
+//!   in the working directory before anything else in the commit step. A
+//!   nonzero exit (or a spawn failure) is treated as a commit failure — no
+//!   file is written and no `git` command runs. A test can point this at its
+//!   own test binary re-executed as a helper (for example to call
+//!   `hostile_git::plant_workspace` on the workspace before the commit).
+//! - `FAKE_AGENT_NO_COMMIT=1`: skip the commit entirely (no file write, no
+//!   `git` command) and report success — an agent that believes it finished
+//!   without ever committing.
+//! - `FAKE_AGENT_COMMIT_BRANCH=<branch>`: commit on `<branch>` (created or
+//!   reset from the current `HEAD`) instead of the checked-out task branch,
+//!   then switch back to the original branch without moving it. The task
+//!   branch is left exactly where it started.
+//! - `FAKE_AGENT_COMMIT_PATH=<path>` plus `FAKE_AGENT_COMMIT_CONTENT=<text>`:
+//!   write `<text>` verbatim to `<path>` instead of appending to
+//!   `fake-agent.txt`, then commit just that path.
 
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -260,36 +279,112 @@ fn run_quorum_react(state: &str) {
     }
 }
 
-/// Commit-and-exit mode: append a unique line to `fake-agent.txt` in the
-/// working directory and commit it. Returns whether both git commands passed.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| v == "1").unwrap_or(false)
+}
+
+fn run_git(args: &[&str]) -> bool {
+    quorum_core::git::git_command("git")
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Trimmed stdout of a read-only `git` query, or `None` on failure.
+fn git_output(args: &[&str]) -> Option<String> {
+    let output = quorum_core::git::git_command("git")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// `FAKE_AGENT_BEFORE_COMMIT`: run the named program, with no arguments, in
+/// the working directory. No var set is success; a spawn failure or nonzero
+/// exit is a commit failure.
+fn run_before_commit() -> bool {
+    match std::env::var("FAKE_AGENT_BEFORE_COMMIT") {
+        Err(_) => true,
+        // stdout/stderr are discarded: fake_agent's own stdout is the
+        // daemon's stream-json turn protocol, which a helper's own output
+        // (for example a re-executed test binary's own test harness
+        // banner) must never interleave with.
+        Ok(program) => Command::new(program)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false),
+    }
+}
+
+/// Commit-and-exit mode (see the module documentation for every variant):
+/// by default, append a unique line to `fake-agent.txt` and commit it;
+/// `FAKE_AGENT_COMMIT_PATH`/`_CONTENT` commit different content at a
+/// different path; `FAKE_AGENT_COMMIT_BRANCH` commits it on another branch
+/// instead of the checked-out task branch; `FAKE_AGENT_NO_COMMIT` skips the
+/// commit; `FAKE_AGENT_BEFORE_COMMIT` runs first. Returns whether the run's
+/// commit (if any) landed where it was supposed to.
 fn commit_work(turn: u32) -> bool {
-    let path = std::path::Path::new("fake-agent.txt");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let line = format!(
-        "fake-agent turn {turn} pid {} at {nanos}\n",
-        std::process::id()
-    );
-    let appended = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(line.as_bytes()));
-    if let Err(error) = appended {
+    if !run_before_commit() {
+        eprintln!("fake-agent: before-commit hook failed");
+        return false;
+    }
+    if env_flag("FAKE_AGENT_NO_COMMIT") {
+        return true;
+    }
+
+    let (path, write_result) = match (
+        std::env::var("FAKE_AGENT_COMMIT_PATH"),
+        std::env::var("FAKE_AGENT_COMMIT_CONTENT"),
+    ) {
+        (Ok(custom_path), Ok(content)) => {
+            let path = PathBuf::from(custom_path);
+            (path.clone(), std::fs::write(&path, content.as_bytes()))
+        }
+        _ => {
+            let path = PathBuf::from("fake-agent.txt");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let line = format!(
+                "fake-agent turn {turn} pid {} at {nanos}\n",
+                std::process::id()
+            );
+            let result = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut file| file.write_all(line.as_bytes()));
+            (path, result)
+        }
+    };
+    if let Err(error) = write_result {
         eprintln!("fake-agent: write {}: {error}", path.display());
         return false;
     }
-    let run = |args: &[&str]| {
-        quorum_core::git::git_command("git")
-            .args(args)
-            .stdin(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    };
-    run(&["add", "--", "fake-agent.txt"]) && run(&["commit", "-q", "-m", "fake-agent: commit"])
+    let path_str = path.to_string_lossy().into_owned();
+
+    if let Ok(branch) = std::env::var("FAKE_AGENT_COMMIT_BRANCH") {
+        let Some(original) = git_output(&["rev-parse", "--abbrev-ref", "HEAD"]) else {
+            eprintln!("fake-agent: could not resolve the current branch");
+            return false;
+        };
+        return run_git(&["checkout", "-q", "-B", &branch])
+            && run_git(&["add", "--", &path_str])
+            && run_git(&["commit", "-q", "-m", "fake-agent: commit on another branch"])
+            && run_git(&["checkout", "-q", &original]);
+    }
+
+    run_git(&["add", "--", &path_str]) && run_git(&["commit", "-q", "-m", "fake-agent: commit"])
 }
 
 /// `FAKE_AGENT_TMPDIR_PROBE`: write a file through the platform temp dir
