@@ -13361,6 +13361,9 @@ async fn resume_reviewer_after_ci(
         .map_err(|error| QuorumError::Io(format!("branch-sync review context join: {error}")))??
     };
     let risk_instruction = reviewer::r1_risk_instruction(&risk_flags);
+    // Clone mode: the sticky reviewer's workspace has no `.git`; its turn
+    // points at the run's inputs directory instead.
+    let clone_inputs = reviewer_clone_inputs_dir(config, &reviewers[reviewer_index].worktree_path);
     let rereview_turn = reviewer::build_complete_rereview_turn_with_context(
         &reviewers[reviewer_index].agent_name,
         pr,
@@ -13381,6 +13384,7 @@ async fn resume_reviewer_after_ci(
             },
             risk_instruction,
             task_contract: &task_contract,
+            clone_inputs: clone_inputs.as_deref(),
         },
     );
     // Revalidate at the external feed boundary. This second guarded read makes
@@ -27803,6 +27807,7 @@ async fn provision_reviewer_reserved(
     // verified PR head, with no `.git`, and the run's inputs directory holds
     // the review materials. `None` in linked-worktree mode.
     let mut clone_seeded_head: Option<String> = None;
+    let mut clone_materials_truncated = false;
     let provision_failure = if let Some(source) = config.clone_read_only.as_ref() {
         let base_branch = pr_target
             .as_ref()
@@ -27846,8 +27851,12 @@ async fn provision_reviewer_reserved(
             })
         };
         match provisioned {
-            reviewer::CloneReviewProvision::Seeded { head_sha: exported } => {
+            reviewer::CloneReviewProvision::Seeded {
+                head_sha: exported,
+                truncated,
+            } => {
                 clone_seeded_head = Some(exported);
+                clone_materials_truncated = truncated;
                 None
             }
             reviewer::CloneReviewProvision::HeadMoved { fetched } => {
@@ -28333,6 +28342,35 @@ async fn provision_reviewer_reserved(
                 .await?;
                 return Err(error);
             }
+        }
+    };
+    // Clone mode: the workspace is an exported tree with no `.git`, so the
+    // daemon-composed prompt names the run's review materials instead of
+    // repository commands. Task text is appended after the rewrite.
+    let prompt = match reviewer_clone_inputs_dir(config, &wt_path) {
+        None => prompt,
+        Some(inputs) => {
+            let artifact = match branch_sync_scope.as_ref() {
+                Some(BranchSyncReviewScope::Conflict { merge_sha }) => {
+                    reviewer::CloneReviewArtifact::BranchSyncConflict { merge_sha }
+                }
+                Some(BranchSyncReviewScope::CiFix { merge_sha }) => {
+                    reviewer::CloneReviewArtifact::BranchSyncCiFix {
+                        merge_sha,
+                        head_sha,
+                    }
+                }
+                None => reviewer::CloneReviewArtifact::Pr,
+            };
+            reviewer::clone_mode_review_prompt(
+                &prompt,
+                reviewer::CloneReviewMaterials {
+                    inputs: &inputs,
+                    artifact,
+                    truncated: clone_materials_truncated,
+                    rereview: false,
+                },
+            )
         }
     };
     let prompt = format!("{prompt}\n\n{task_contract}");
