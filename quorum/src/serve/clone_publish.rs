@@ -36,7 +36,6 @@ use super::lfs_detect;
 /// `Err` starting with `lfs-unsupported` is an LFS refusal; every error
 /// leaves the remote unchanged unless the push itself was accepted and only
 /// its verification failed.
-#[allow(dead_code)] // no clone-mode publication caller yet
 pub(crate) async fn publish_imported_head(
     repo: &PrivateRepo,
     remote: &FetchSource,

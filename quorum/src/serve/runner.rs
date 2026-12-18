@@ -1269,7 +1269,6 @@ impl<'a> RunWorkspace<'a> {
     /// A writing role's clone-mode run, exported by `export` after its
     /// process tree ends.
     #[cfg(unix)]
-    #[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 12
     pub fn clone_writer(
         identity: CloneRunIdentity<'a>,
         export: &'a crate::serve::export::RunExport,
@@ -1815,7 +1814,6 @@ impl RunnerProc {
     /// can still write the workspace. A run with no declaration, such as
     /// every read-only run, spawns no export command and reports `None`.
     #[cfg(unix)]
-    #[allow(dead_code)] // dormant clone-mode boundary; lifecycle wiring is plan slice 12
     pub async fn finish(
         self,
         workspace: &RunWorkspace<'_>,

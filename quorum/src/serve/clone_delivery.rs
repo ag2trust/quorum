@@ -18,10 +18,6 @@
 //! after the git work finished. Nothing here transitions the lifecycle: the
 //! caller applies the [`Disposition`] from [`disposition`].
 
-// The clone-mode lifecycle consumes this boundary in a later slice; until
-// then only tests call it.
-#![allow(dead_code)]
-
 use super::clone_collect::{self, CollectOutcome, IMPORTS_DIR_NAME};
 use quorum_core::bundle::{RuleCode, MAX_DETAIL_BYTES};
 use quorum_core::db;
@@ -137,21 +133,29 @@ enum Step {
 /// Collect and import one run's delivery for `expectation`, then record it
 /// in `task_branches`. `Err` only for a DB failure (or a task without an
 /// allocation row); every git or filesystem result is a [`DeliveryOutcome`].
-pub(crate) async fn ingest(
-    repo: &Arc<PrivateRepo>,
+/// `repo` is the private repository or a shared owner of it (the daemon's
+/// clone-mode source), so the import runs on the one handle whose manager
+/// mutex every other private-repository operation holds.
+pub(crate) async fn ingest<R>(
+    repo: &Arc<R>,
     db_path: &Path,
     state_dir: &Path,
     expectation: Expectation,
-) -> Result<DeliveryOutcome> {
+) -> Result<DeliveryOutcome>
+where
+    R: std::borrow::Borrow<PrivateRepo> + Send + Sync + 'static,
+{
     let task_id = expectation.task_id;
     let repo = Arc::clone(repo);
     let state_dir = state_dir.to_path_buf();
     // Not abortable: a dropped caller lets the import finish, which is safe
     // because import is idempotent and an infrastructure result keeps the
     // staged copy.
-    let step = tokio::task::spawn_blocking(move || import_step(&repo, &state_dir, &expectation))
-        .await
-        .unwrap_or_else(|error| Step::Infrastructure(format!("import task: {error}")));
+    let step = tokio::task::spawn_blocking(move || {
+        import_step((*repo).borrow(), &state_dir, &expectation)
+    })
+    .await
+    .unwrap_or_else(|error| Step::Infrastructure(format!("import task: {error}")));
     let db_path = db_path.to_path_buf();
     Ok(match step {
         Step::Imported(tip) => {
