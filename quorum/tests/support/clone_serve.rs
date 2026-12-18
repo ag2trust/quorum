@@ -196,7 +196,9 @@ impl CloneServe {
         id
     }
 
-    fn config(&self) -> PathBuf {
+    /// The serve config, with `extra` (whole TOML tables, e.g.
+    /// `[workspace_limits]`) appended.
+    fn config(&self, extra: &str) -> PathBuf {
         let path = self.root.path().join("serve.toml");
         let mut routing = String::new();
         for table in ["classifier", "planner", "collector"] {
@@ -220,7 +222,7 @@ impl CloneServe {
                  [commit_identity]\nname = \"Quorum Test\"\nemail = \"quorum@example.test\"\n\
                  [model_profiles.primary]\nrunner = \"claude\"\nmodel = \"claude-opus-4-6\"\n\
                  effort = \"high\"\n\
-                 {routing}",
+                 {routing}{extra}",
                 private = self.home.join("private/repository.git").display(),
                 remote = file_url(&self.remote),
                 repo_dir = self.repo_dir.display(),
@@ -348,10 +350,24 @@ exec '{fake_agent}' "$@"
     }
 
     pub fn serve(&self, reviewer: ReviewerAction) -> ServeGuard {
+        self.serve_with(reviewer, "", &[])
+    }
+
+    /// [`Self::serve`] with `extra_config` tables appended to the config and
+    /// `path_first` directories ahead of the fake `gh` on the daemon's `PATH`.
+    pub fn serve_with(
+        &self,
+        reviewer: ReviewerAction,
+        extra_config: &str,
+        path_first: &[PathBuf],
+    ) -> ServeGuard {
         let names = self.root.path().join("names.txt");
         std::fs::write(&names, NAMES.join("\n") + "\n").unwrap();
         let path = std::env::join_paths(
-            std::iter::once(self.gh_dir())
+            path_first
+                .iter()
+                .cloned()
+                .chain(std::iter::once(self.gh_dir()))
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
@@ -362,7 +378,7 @@ exec '{fake_agent}' "$@"
             .env_remove("QUORUM_REPO")
             .env("PATH", path)
             .args(["serve", "--incomplete-clone-mode", "--config"])
-            .arg(self.config())
+            .arg(self.config(extra_config))
             .args(["--cap", "1", "--merge-cmd", "true"])
             .arg("--names-file")
             .arg(&names)
