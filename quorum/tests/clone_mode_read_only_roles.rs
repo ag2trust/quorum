@@ -738,17 +738,48 @@ fn late_verdict_recovery_uses_the_exported_sha() {
         },
     )
     .unwrap();
+    // Startup merge authority keeps a recovered R1 approval only beside an
+    // exact sampled-R2 decision for this task and head; without one it
+    // invalidates R1 and spawns a fresh review. Seed the decision a real
+    // recovered approval needs (R2 required, so nothing merges).
+    quorum_core::review_audits::record_r2_requirement(
+        &mut scene.conn(),
+        task_id,
+        PR,
+        &scene.head,
+        true,
+    )
+    .unwrap();
     let mut guard = scene.serve(Role::Reviewer, AgentExit::StayAlive, 1 << 20, &[]);
-    let approved = wait_until("the recovered approval", WAIT, || {
-        if let Some(approval) = quorum_core::approvals::get(&scene.conn(), PR, "r1").unwrap() {
-            return WaitState::Ready(approval);
+    // The fold commits R1 before approval recovery judges it, so wait for
+    // recovery's verdict and then read the settled row, never the transient.
+    wait_until("approval recovery to finish", WAIT, || {
+        let log = std::fs::read_to_string(&scene.log).unwrap_or_default();
+        if log.contains("approval-recovery: adopted=") {
+            return WaitState::Ready(());
         }
         scene.check_alive(&mut guard);
         WaitState::Pending(format!(
-            "no approval yet; serve log tail:\n{}",
+            "approval recovery has not run; serve log tail:\n{}",
             scene.log_tail()
         ))
     });
+    let log = std::fs::read_to_string(&scene.log).unwrap();
+    assert!(
+        log.contains("startup verdict recovery: folded Reviewer approved verdict"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "approval-recovery: PR #{PR} (task #{task_id}) — r2 not approved"
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("no exact sampled-R2 decision"), "{log}");
+    let approved = quorum_core::approvals::get(&scene.conn(), PR, "r1")
+        .unwrap()
+        .unwrap_or_else(|| panic!("the recovered approval survives recovery: {log}"));
+    drop(guard);
     assert_eq!(approved.verdict, "approved");
     assert_eq!(approved.reviewer, REVIEWER);
     assert_eq!(approved.approved_head_sha, scene.head);

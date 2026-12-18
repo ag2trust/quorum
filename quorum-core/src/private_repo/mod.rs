@@ -5,7 +5,7 @@
 //! `docs/2026-11-12-sandboxed-workspace-implementation-plan.md`. This module
 //! carries `remote_url` validation and derivation ([`url`]), and
 //! [`PrivateRepo`]: create, startup verification ([`verify`]), `resolve`, and
-//! `is_ancestor`, `tree_entry`, the hardened transport fetches ([`fetch`]),
+//! `is_ancestor`, `tree_entry`, `read_objects`, the hardened transport fetches ([`fetch`]),
 //! quarantined, resource-bounded pack indexing ([`quarantine`]), the
 //! provenance, membership, and history checks over a quarantine
 //! ([`import_checks`]), and the verified import that sequences them through
@@ -55,6 +55,9 @@ pub use verify::VerifyPaths;
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Output bound for the small commands in this module.
 const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// Subcommands [`PrivateRepo::read_objects`] admits: each only reads objects.
+pub const READ_ONLY_SUBCOMMANDS: &[&str] = &["cat-file", "diff-tree", "ls-tree", "rev-parse"];
 
 /// Configuration the daemon writes after `git init`, as `git config --list`
 /// reports it (section and key lowercased). [`verify`] requires exactly these
@@ -279,6 +282,37 @@ impl PrivateRepo {
             }
         }
         Ok(None)
+    }
+
+    /// Run the object read `git <sub> <options> --end-of-options <data>` on
+    /// the hardened local profile under the manager mutex, with `stdin`, each
+    /// output pipe bounded to `limit` bytes, and the whole run to `timeout`.
+    /// `sub` must be one of [`READ_ONLY_SUBCOMMANDS`]; `options` are
+    /// daemon-owned. A non-zero exit is returned in the output for the caller
+    /// to classify; an overflow (`-byte limit`) or a timeout is an `Err`. For
+    /// daemon-side detection that runs the same reads in another scope (LFS
+    /// detection).
+    pub fn read_objects(
+        &self,
+        sub: &'static str,
+        options: &[&str],
+        data: &[&str],
+        stdin: Option<Vec<u8>>,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Output> {
+        if !READ_ONLY_SUBCOMMANDS.contains(&sub) {
+            return Err(QuorumError::Io(format!(
+                "git {sub} is not a private-repository object read"
+            )));
+        }
+        let command = data
+            .iter()
+            .fold(self.git.command(sub).args(options), GitCommand::data);
+        let guard = self.guard();
+        let output = command.output_bounded(stdin, limit, timeout);
+        drop(guard);
+        output
     }
 
     /// Acquire the manager mutex. A poisoned lock guards no data, so it is

@@ -1,5 +1,6 @@
 //! Serialized git worktree operations for agent isolation.
 
+use crate::github_credentials::{GithubOperation, TransportCredentials};
 #[cfg(test)]
 use quorum_core::git::PUSH_REJECTION_MAX_BYTES;
 use quorum_core::git::{
@@ -90,6 +91,9 @@ pub struct WorktreeManager {
     /// `ls-remote` verification name it; a worktree's `remote.origin.url` is
     /// never read. `None` refuses every daemon push.
     push_url: Option<String>,
+    /// Credentials for every transport child (fetch, ls-remote, push).
+    /// `None` leaves those children on ambient credentials.
+    transport_credentials: Option<TransportCredentials>,
 }
 
 /// Author/committer identity the daemon applies to the commits its own git
@@ -493,6 +497,7 @@ impl WorktreeManager {
             commit_identity: None,
             object_format: ObjectFormat::Sha1,
             push_url: None,
+            transport_credentials: None,
         }
     }
 
@@ -522,6 +527,15 @@ impl WorktreeManager {
         self
     }
 
+    /// Authenticate every transport child (fetch, ls-remote, push) with a
+    /// token from `credentials`, fetched right before that child spawns.
+    /// Without it, those children use ambient credentials.
+    #[allow(dead_code)] // wired once serve constructs the transport credentials
+    pub fn with_transport_credentials(mut self, credentials: TransportCredentials) -> Self {
+        self.transport_credentials = Some(credentials);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_config(
         git_bin: PathBuf,
@@ -536,6 +550,7 @@ impl WorktreeManager {
             commit_identity: None,
             object_format: ObjectFormat::Sha1,
             push_url: None,
+            transport_credentials: None,
         }
     }
 
@@ -544,6 +559,29 @@ impl WorktreeManager {
     /// the repository's empty tree.
     fn git_base(&self) -> Command {
         Command::from(git_non_checkout_command(&self.git_bin, self.object_format))
+    }
+
+    /// Run one transport child (fetch or ls-remote with `Read`, push with
+    /// `Push`) under the fetch timeout. With transport credentials, the
+    /// source is asked for a token right before the spawn and the token
+    /// reaches this child only as `GIT_CONFIG_*` environment; a source
+    /// failure fails the operation without spawning git.
+    async fn run_transport(
+        &self,
+        mut cmd: Command,
+        op: GithubOperation,
+        label: &str,
+    ) -> Result<std::process::Output, String> {
+        if let Some(credentials) = self.transport_credentials.clone() {
+            // A source may run a bounded external command: keep it off the
+            // async workers.
+            let env = tokio::task::spawn_blocking(move || credentials.git_env(op))
+                .await
+                .map_err(|error| format!("{label}: credential join: {error}"))?
+                .map_err(|error| format!("{label}: {error}"))?;
+            cmd.envs(env);
+        }
+        run_git(cmd, self.fetch_timeout, label).await
     }
 
     /// Non-checkout git command in `repo_dir`.
@@ -941,7 +979,9 @@ impl WorktreeManager {
 
         let mut fetch_cmd = self.git_cmd(repo_dir);
         fetch_cmd.args(["fetch", "origin", remote_branch]);
-        let fetch = run_git(fetch_cmd, self.fetch_timeout, "git fetch").await?;
+        let fetch = self
+            .run_transport(fetch_cmd, GithubOperation::Read, "git fetch")
+            .await?;
 
         if !fetch.status.success() {
             return Err(format!(
@@ -1000,7 +1040,9 @@ impl WorktreeManager {
 
         let mut fetch = self.git_cmd(repo_dir);
         fetch.args(["fetch", "origin", &refspec]);
-        let fetched = run_git(fetch, self.fetch_timeout, "git fetch dependency base").await?;
+        let fetched = self
+            .run_transport(fetch, GithubOperation::Read, "git fetch dependency base")
+            .await?;
         if !fetched.status.success() {
             return Err(format!(
                 "git fetch origin {remote_ref} failed: {}",
@@ -1078,12 +1120,13 @@ impl WorktreeManager {
         let refspec = format!("+{remote_ref}:{tracking_ref}");
         let mut fetch = self.git_cmd(repo_dir);
         fetch.args(["fetch", "origin", &refspec]);
-        let fetched = run_git(
-            fetch,
-            self.fetch_timeout,
-            "git fetch dependency merge lookup",
-        )
-        .await?;
+        let fetched = self
+            .run_transport(
+                fetch,
+                GithubOperation::Read,
+                "git fetch dependency merge lookup",
+            )
+            .await?;
         if !fetched.status.success() {
             return Err(format!(
                 "git fetch origin {remote_ref} failed: {}",
@@ -1209,7 +1252,9 @@ impl WorktreeManager {
 
         let mut fetch = self.git_cmd(worktree_dir);
         fetch.args(["fetch", "origin", &refspec]);
-        let fetched = run_git(fetch, self.fetch_timeout, "git fetch continuation base").await?;
+        let fetched = self
+            .run_transport(fetch, GithubOperation::Read, "git fetch continuation base")
+            .await?;
         if !fetched.status.success() {
             return Err(format!(
                 "git fetch origin {remote_ref} failed: {}",
@@ -1253,7 +1298,9 @@ impl WorktreeManager {
         let target_ref = format!("+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}");
         let mut fetch = self.git_cmd(repo_dir);
         fetch.args(["fetch", "origin", &source_ref, &target_ref]);
-        let fetched = run_git(fetch, self.fetch_timeout, "git fetch branch sync refs").await?;
+        let fetched = self
+            .run_transport(fetch, GithubOperation::Read, "git fetch branch sync refs")
+            .await?;
         if !fetched.status.success() {
             return Err(format!(
                 "git fetch origin {source_branch} {target_branch} failed: {}",
@@ -1331,7 +1378,9 @@ impl WorktreeManager {
         let _guard = self.lock.lock().await;
         let mut fetch = self.git_cmd(repo_dir);
         fetch.args(["fetch", "origin", target_branch]);
-        let fetched = run_git(fetch, self.fetch_timeout, "git fetch branch sync target").await?;
+        let fetched = self
+            .run_transport(fetch, GithubOperation::Read, "git fetch branch sync target")
+            .await?;
         if !fetched.status.success() {
             return Err(format!(
                 "git fetch origin {target_branch} failed: {}",
@@ -1592,7 +1641,9 @@ impl WorktreeManager {
         let refspec = format!("+refs/pull/{pr}/head:refs/quorum-pr/{pr}");
         let mut fetch_cmd = self.git_cmd(repo_dir);
         fetch_cmd.args(["fetch", "origin", &refspec]);
-        let fetch = run_git(fetch_cmd, self.fetch_timeout, "git fetch pr ref").await?;
+        let fetch = self
+            .run_transport(fetch_cmd, GithubOperation::Read, "git fetch pr ref")
+            .await?;
         if !fetch.status.success() {
             return Err(format!(
                 "git fetch origin {refspec} failed: {}",
@@ -1806,7 +1857,9 @@ impl WorktreeManager {
 
         let mut fetch = self.git_cmd(worktree_dir);
         fetch.args(["fetch", &push_url, &remote_ref]);
-        let fetched = run_git(fetch, self.fetch_timeout, "git fetch PR head").await?;
+        let fetched = self
+            .run_transport(fetch, GithubOperation::Read, "git fetch PR head")
+            .await?;
         if !fetched.status.success() {
             return Err(format!(
                 "git fetch {push_url} {remote_ref} failed: {}",
@@ -1878,17 +1931,27 @@ impl WorktreeManager {
         let refspec = format!("{source_sha}:{remote_ref}");
         let lease = format!("--force-with-lease={remote_ref}:{expected_remote_sha}");
         let push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
-        let pushed = run_git(push, self.fetch_timeout, "git push PR head").await?;
+        let pushed = self
+            .run_transport(push, GithubOperation::Push, "git push PR head")
+            .await?;
         if !pushed.status.success() {
             let mut refresh = self.git_cmd(worktree_dir);
             refresh.args(["fetch", &push_url, &remote_ref]);
-            let _ = run_git(refresh, self.fetch_timeout, "git refetch rejected PR push").await;
+            let _ = self
+                .run_transport(
+                    refresh,
+                    GithubOperation::Read,
+                    "git refetch rejected PR push",
+                )
+                .await;
             return Err(push_rejection(&remote_ref, false, &pushed.stderr));
         }
 
         let mut verify = self.git_cmd(worktree_dir);
         verify.args(["ls-remote", "--exit-code", &push_url, &remote_ref]);
-        let verified = run_git(verify, self.fetch_timeout, "git ls-remote PR head").await?;
+        let verified = self
+            .run_transport(verify, GithubOperation::Read, "git ls-remote PR head")
+            .await?;
         if !verified.status.success() {
             return Err(format!(
                 "cannot verify daemon push to {remote_ref}: {}",
@@ -1944,7 +2007,9 @@ impl WorktreeManager {
         let push_url = self.verified_push_url(worktree_dir).await?;
         let mut existing = self.git_cmd(worktree_dir);
         existing.args(["ls-remote", &push_url, &remote_ref]);
-        let existing = run_git(existing, self.fetch_timeout, "git ls-remote new branch").await?;
+        let existing = self
+            .run_transport(existing, GithubOperation::Read, "git ls-remote new branch")
+            .await?;
         if !existing.status.success() {
             return Err(format!(
                 "cannot inspect new branch {remote_ref}: {}",
@@ -1968,13 +2033,17 @@ impl WorktreeManager {
         let refspec = format!("{source_sha}:{remote_ref}");
         let lease = format!("--force-with-lease={remote_ref}:");
         let push = self.daemon_push_cmd(worktree_dir, &refspec, &lease).await?;
-        let pushed = run_git(push, self.fetch_timeout, "git push new branch").await?;
+        let pushed = self
+            .run_transport(push, GithubOperation::Push, "git push new branch")
+            .await?;
         if !pushed.status.success() {
             return Err(push_rejection(&remote_ref, true, &pushed.stderr));
         }
         let mut verify = self.git_cmd(worktree_dir);
         verify.args(["ls-remote", "--exit-code", &push_url, &remote_ref]);
-        let verified = run_git(verify, self.fetch_timeout, "git ls-remote new branch").await?;
+        let verified = self
+            .run_transport(verify, GithubOperation::Read, "git ls-remote new branch")
+            .await?;
         let verified_stdout = String::from_utf8_lossy(&verified.stdout);
         let verified_sha = verified_stdout
             .split_whitespace()
@@ -2682,12 +2751,13 @@ impl WorktreeManager {
         );
         let mut remote_refs = self.git_cmd(repo_dir);
         remote_refs.args(["ls-remote", remote_url, &remote_ref, &remote_tombstone_ref]);
-        let remote_out = run_git(
-            remote_refs,
-            self.fetch_timeout,
-            "git resolve remote cleanup refs",
-        )
-        .await?;
+        let remote_out = self
+            .run_transport(
+                remote_refs,
+                GithubOperation::Read,
+                "git resolve remote cleanup refs",
+            )
+            .await?;
         if !remote_out.status.success() {
             return Err(format!(
                 "cannot resolve remote cleanup refs: {}",
@@ -2734,12 +2804,13 @@ impl WorktreeManager {
             if remote_branch_sha.is_some() {
                 remote_delete.arg(format!(":{remote_ref}"));
             }
-            let deleted = run_git(
-                remote_delete,
-                self.fetch_timeout,
-                "git tombstone and delete remote cleanup branch",
-            )
-            .await?;
+            let deleted = self
+                .run_transport(
+                    remote_delete,
+                    GithubOperation::Push,
+                    "git tombstone and delete remote cleanup branch",
+                )
+                .await?;
             if !deleted.status.success() {
                 return Err(format!(
                     "remote cleanup branch CAS deletion failed: {}",
@@ -2831,12 +2902,13 @@ impl WorktreeManager {
         );
         let mut remote_resolve = self.git_cmd(repo_dir);
         remote_resolve.args(["ls-remote", remote_url, &remote_tombstone_ref]);
-        let resolved = run_git(
-            remote_resolve,
-            self.fetch_timeout,
-            "git resolve settled remote cleanup tombstone",
-        )
-        .await?;
+        let resolved = self
+            .run_transport(
+                remote_resolve,
+                GithubOperation::Read,
+                "git resolve settled remote cleanup tombstone",
+            )
+            .await?;
         if !resolved.status.success() {
             return Err(format!(
                 "cannot resolve settled remote cleanup tombstone: {}",
@@ -2866,12 +2938,13 @@ impl WorktreeManager {
                 "--force-with-lease={remote_tombstone_ref}:{expected_sha}"
             ))
             .arg(format!(":{remote_tombstone_ref}"));
-        let remote_out = run_git(
-            remote_delete,
-            self.fetch_timeout,
-            "git retire remote cleanup tombstone",
-        )
-        .await?;
+        let remote_out = self
+            .run_transport(
+                remote_delete,
+                GithubOperation::Push,
+                "git retire remote cleanup tombstone",
+            )
+            .await?;
         if !remote_out.status.success() {
             return Err(format!(
                 "remote cleanup tombstone CAS deletion failed: {}",
@@ -6826,5 +6899,544 @@ mod tests {
             error.contains("identity unknown"),
             "unexpected error: {error}"
         );
+    }
+
+    // ---- transport credentials ----
+
+    const TRANSPORT_TOKEN: &str = "ghs_transport_secret_7f3a";
+
+    /// The `Authorization` header value the credential env carries for
+    /// [`TRANSPORT_TOKEN`], as the core helper builds it.
+    fn transport_header() -> String {
+        let env = quorum_core::git::credential_config_env("https://git.example/", TRANSPORT_TOKEN)
+            .unwrap();
+        let value = env
+            .iter()
+            .find(|(key, _)| key == "GIT_CONFIG_VALUE_1")
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(value.starts_with("Authorization: Basic ") && !value.contains(TRANSPORT_TOKEN));
+        value
+    }
+
+    /// A `git` wrapper that records, per invocation, `GIT_CONFIG_COUNT`, the
+    /// credential header value (`GIT_CONFIG_VALUE_1`) and argv, then runs the
+    /// real git with `HOME=<home>`, no system config, and no askpass or proxy
+    /// from the host, so a runner's ambient git setup cannot change outcomes. For the plain-HTTP test server it also
+    /// rescopes `http.https://…` keys to `http.http://…` and allows `http`;
+    /// production code is unchanged.
+    struct GitRecorder {
+        bin: PathBuf,
+        log: PathBuf,
+        home: PathBuf,
+    }
+
+    /// One recorded git child.
+    struct GitCall {
+        count: String,
+        header: String,
+        argv: String,
+    }
+
+    impl GitCall {
+        fn is_transport(&self) -> bool {
+            let words: Vec<&str> = self.argv.split_whitespace().collect();
+            !words.contains(&"--get-url")
+                && words
+                    .iter()
+                    .any(|word| matches!(*word, "fetch" | "ls-remote" | "push"))
+        }
+    }
+
+    impl GitRecorder {
+        fn new(base: &Path) -> Self {
+            let bin = base.join("git-recorder");
+            let log = base.join("git-calls.log");
+            let home = base.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            crate::test_exec::write_executable(
+                &bin,
+                format!(
+                    "#!/bin/sh\n\
+                     printf '%s|%s|%s\\n' \"${{GIT_CONFIG_COUNT:-}}\" \"${{GIT_CONFIG_VALUE_1:-}}\" \"$*\" >> '{log}'\n\
+                     i=0\n\
+                     while [ \"$i\" -lt \"${{GIT_CONFIG_COUNT:-0}}\" ]; do\n\
+                       eval \"key=\\${{GIT_CONFIG_KEY_$i}}\"\n\
+                       case \"$key\" in http.https://*) export \"GIT_CONFIG_KEY_$i=http.http://${{key#http.https://}}\" ;; esac\n\
+                       i=$((i+1))\n\
+                     done\n\
+                     HOME='{home}'; export HOME\n\
+                     GIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_NOSYSTEM\n\
+                     unset XDG_CONFIG_HOME GIT_CONFIG_GLOBAL GIT_ASKPASS SSH_ASKPASS \
+                     http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY\n\
+                     exec git -c protocol.http.allow=always \"$@\"\n",
+                    log = log.display(),
+                    home = home.display(),
+                ),
+            );
+            Self { bin, log, home }
+        }
+
+        fn calls(&self) -> Vec<GitCall> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| {
+                    let mut fields = line.splitn(3, '|');
+                    GitCall {
+                        count: fields.next().unwrap().to_string(),
+                        header: fields.next().unwrap().to_string(),
+                        argv: fields.next().unwrap().to_string(),
+                    }
+                })
+                .collect()
+        }
+
+        fn transport_calls(&self) -> Vec<GitCall> {
+            self.calls()
+                .into_iter()
+                .filter(GitCall::is_transport)
+                .collect()
+        }
+
+        fn manager(&self) -> WorktreeManager {
+            WorktreeManager::with_config(
+                self.bin.clone(),
+                DEFAULT_FETCH_TIMEOUT,
+                DEFAULT_LOCAL_TIMEOUT,
+            )
+        }
+    }
+
+    fn transport_credentials(
+        source: &Arc<crate::github_credentials::FakeCredentialSource>,
+        remote_url: &str,
+    ) -> TransportCredentials {
+        TransportCredentials::new(source.clone(), remote_url).unwrap()
+    }
+
+    /// No git config file under `roots` (repository, bare remote, worktree
+    /// `config.worktree`, global) holds the token or its header.
+    fn assert_token_in_no_config(roots: &[&Path]) {
+        fn walk(dir: &Path, header: &str) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, header);
+                } else if entry.file_name().to_string_lossy().contains("config")
+                    || entry.file_name() == ".git-credentials"
+                {
+                    let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                    assert!(
+                        !contents.contains(TRANSPORT_TOKEN) && !contents.contains(header),
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let header = transport_header();
+        let basic = header.trim_start_matches("Authorization: Basic ");
+        for root in roots {
+            walk(root, basic);
+        }
+    }
+
+    fn commit_in(dir: &Path, message: &str) -> String {
+        assert!(git_output(dir, &["commit", "--allow-empty", "-m", message])
+            .status
+            .success());
+        git_rev_parse(dir, "HEAD")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transport_credentials_scope_every_transport_child_to_its_operation() {
+        use crate::github_credentials::{FakeCredentialSource, GithubOperation::*};
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+        let recorder = GitRecorder::new(tmp.path());
+        let source = Arc::new(FakeCredentialSource::token(TRANSPORT_TOKEN));
+        let mgr = recorder
+            .manager()
+            .with_push_url(file_url(&bare))
+            .with_transport_credentials(transport_credentials(
+                &source,
+                "https://git.example/owner/name.git",
+            ));
+        let mut expected = Vec::new();
+
+        let pr_head = push_branch(&repo, "feature/creds");
+        let review_wt = tmp.path().join("review-wt");
+        mgr.fetch_and_provision(&repo, "review/creds", &review_wt, "feature/creds")
+            .await
+            .unwrap();
+        expected.push(Read);
+        mgr.fetch_sync_tips(&repo, "main", "feature/creds")
+            .await
+            .unwrap();
+        expected.push(Read);
+        mgr.fetch_branch_sync_target(&repo, "main").await.unwrap();
+        expected.push(Read);
+        mgr.fetch_base_and_verify_dependency_commits(&repo, "main", &[])
+            .await
+            .unwrap();
+        expected.push(Read);
+        mgr.find_merged_pr_commit(&repo, "main", 1).await.unwrap();
+        expected.push(Read);
+        assert!(git_output(
+            &repo,
+            &[
+                "push",
+                &file_url(&bare),
+                &format!("{pr_head}:refs/pull/7/head")
+            ]
+        )
+        .status
+        .success());
+        mgr.fetch_pr_and_provision(&repo, "review/pr7", &tmp.path().join("pr7-wt"), 7)
+            .await
+            .unwrap();
+        expected.push(Read);
+        mgr.integrate_continuation_base(&review_wt, "main")
+            .await
+            .unwrap();
+        expected.push(Read);
+
+        // Existing PR head: fetch, push, ls-remote verify.
+        let pr_tip = commit_in(&review_wt, "pr follow-up");
+        mgr.push_to_pr_head(&review_wt, "feature/creds", &pr_head, &pr_tip, "main")
+            .await
+            .unwrap();
+        expected.extend([Read, Push, Read]);
+        assert_eq!(git_rev_parse(&bare, "refs/heads/feature/creds"), pr_tip);
+
+        // New branch: ls-remote, push, ls-remote verify.
+        let new_wt = tmp.path().join("new-wt");
+        mgr.provision(&repo, "daemon/creds-t1", &new_wt, "origin/main")
+            .await
+            .unwrap();
+        let new_tip = commit_in(&new_wt, "new work");
+        mgr.push_new_branch(&new_wt, "daemon/creds-t1", &new_tip)
+            .await
+            .unwrap();
+        expected.extend([Read, Push, Read]);
+        assert_eq!(git_rev_parse(&bare, "refs/heads/daemon/creds-t1"), new_tip);
+
+        // Cleanup tombstone: ls-remote + atomic push, then resolve + push.
+        let gone = push_branch(&repo, "daemon/gone");
+        let remote_url = bare.to_string_lossy().to_string();
+        let tombstone = "refs/quorum/cleanup/1/2/3";
+        mgr.delete_branch_with_tombstone(&repo, &remote_url, "daemon/gone", &gone, tombstone)
+            .await
+            .unwrap();
+        expected.extend([Read, Push]);
+        mgr.retire_cleanup_tombstone(&repo, &remote_url, tombstone, &gone)
+            .await
+            .unwrap();
+        expected.extend([Read, Push]);
+        assert!(
+            !git_output(&bare, &["show-ref", "--verify", "refs/heads/daemon/gone"])
+                .status
+                .success()
+        );
+
+        assert_eq!(source.operations(), expected);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|op| op.wire_name())
+                .filter(|name| *name == "clone")
+                .count(),
+            expected.len() - 4
+        );
+        // One token per transport child, carried only in the env.
+        let header = transport_header();
+        let basic = header.trim_start_matches("Authorization: Basic ");
+        let calls = recorder.calls();
+        let transport: Vec<_> = calls.iter().filter(|call| call.is_transport()).collect();
+        assert_eq!(
+            transport.len(),
+            expected.len(),
+            "{:?}",
+            transport.iter().map(|c| &c.argv).collect::<Vec<_>>()
+        );
+        for call in &transport {
+            assert_eq!(call.count, "3", "{}", call.argv);
+            assert_eq!(call.header, header, "{}", call.argv);
+        }
+        for call in &calls {
+            assert!(
+                !call.argv.contains(TRANSPORT_TOKEN) && !call.argv.contains(basic),
+                "{}",
+                call.argv
+            );
+            if !call.is_transport() {
+                assert_eq!(call.count, "", "local child got credentials: {}", call.argv);
+            }
+        }
+        assert_token_in_no_config(&[&repo, &bare, &review_wt, &new_wt, &recorder.home]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_transport_credentials_fail_the_operation_without_spawning_git() {
+        use crate::github_credentials::{
+            FakeCredentialSource, GithubCredentialError, GithubOperation::*,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+        let pr_head = push_branch(&repo, "feature/denied");
+        let recorder = GitRecorder::new(tmp.path());
+        let source = Arc::new(FakeCredentialSource::failing(
+            GithubCredentialError::CommandFailed {
+                reason: "issuer unavailable".into(),
+            },
+        ));
+        let mgr = recorder
+            .manager()
+            .with_push_url(file_url(&bare))
+            .with_transport_credentials(transport_credentials(
+                &source,
+                "https://git.example/owner/name.git",
+            ));
+        let failed = |error: String| {
+            assert!(
+                error.contains("GitHub credential command failed: issuer unavailable"),
+                "{error}"
+            );
+        };
+
+        let review_wt = tmp.path().join("review-wt");
+        failed(
+            mgr.fetch_and_provision(&repo, "review/denied", &review_wt, "feature/denied")
+                .await
+                .unwrap_err(),
+        );
+        assert!(!review_wt.exists());
+        failed(
+            mgr.fetch_sync_tips(&repo, "main", "feature/denied")
+                .await
+                .unwrap_err(),
+        );
+
+        let wt = tmp.path().join("new-wt");
+        mgr.provision(&repo, "daemon/denied-t1", &wt, "origin/main")
+            .await
+            .unwrap();
+        let tip = commit_in(&wt, "work");
+        failed(
+            mgr.push_new_branch(&wt, "daemon/denied-t1", &tip)
+                .await
+                .unwrap_err(),
+        );
+        failed(
+            mgr.push_to_pr_head(&wt, "feature/denied", &pr_head, &tip, "main")
+                .await
+                .unwrap_err(),
+        );
+        let remote_url = bare.to_string_lossy().to_string();
+        failed(
+            mgr.delete_branch_with_tombstone(
+                &repo,
+                &remote_url,
+                "feature/denied",
+                &pr_head,
+                "refs/quorum/cleanup/1/2/3",
+            )
+            .await
+            .unwrap_err(),
+        );
+
+        assert_eq!(source.operations(), vec![Read; 5]);
+        // No transport child ran, so none fell back to ambient credentials.
+        assert!(recorder.transport_calls().is_empty());
+        assert!(!git_output(
+            &bare,
+            &["show-ref", "--verify", "refs/heads/daemon/denied-t1"]
+        )
+        .status
+        .success());
+        assert_eq!(git_rev_parse(&bare, "refs/heads/feature/denied"), pr_head);
+
+        // Control: without the adapter the same fetch runs on ambient
+        // credentials, with no credential env.
+        let ambient = recorder.manager().with_push_url(file_url(&bare));
+        ambient
+            .fetch_and_provision(&repo, "review/denied", &review_wt, "feature/denied")
+            .await
+            .unwrap();
+        let transport = recorder.transport_calls();
+        assert_eq!(transport.len(), 1);
+        assert_eq!(transport[0].count, "");
+        assert_eq!(transport[0].header, "");
+    }
+
+    /// An in-process smart-HTTP stand-in recording every request head. The
+    /// upload-pack advertisement is a valid empty repository, so `ls-remote`
+    /// succeeds and a push proceeds to receive-pack; every other request
+    /// answers `401`.
+    fn http_git_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
+            let advertisement = format!(
+                "{}0000{}0000",
+                pkt("# service=git-upload-pack\n"),
+                pkt(&format!(
+                    "{} capabilities^{{}}\0agent=quorum-test\n",
+                    "0".repeat(40)
+                ))
+            );
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let upload_pack = head
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("service=git-upload-pack"));
+                recorded.lock().unwrap().push(head);
+                let response = if upload_pack {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{advertisement}",
+                        advertisement.len()
+                    )
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (origin, requests)
+    }
+
+    fn authorizations(requests: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|head| head.lines().map(str::to_string).collect::<Vec<_>>())
+            .filter(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transport_credential_header_reaches_the_origin_and_bypasses_ambient_helpers() {
+        use crate::github_credentials::{FakeCredentialSource, GithubOperation::*};
+        let stolen = "eC1hY2Nlc3MtdG9rZW46c3RvbGVu"; // x-access-token:stolen
+        for with_credentials in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (origin, requests) = http_git_server();
+            let authority = &origin["http://".len()..origin.len() - 1];
+            let remote_url = format!("{origin}owner/name.git");
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            init_git_repo(&repo);
+            assert!(git_output(&repo, &["remote", "add", "origin", &remote_url])
+                .status
+                .success());
+            let recorder = GitRecorder::new(tmp.path());
+            let tripwire = tmp.path().join("tripwire");
+            std::fs::write(
+                recorder.home.join(".gitconfig"),
+                format!(
+                    "[credential]\n\thelper = \"!f() {{ echo \\\"$1\\\" >> '{}'; }}; f\"\n\
+                     \thelper = store\n",
+                    tripwire.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                recorder.home.join(".git-credentials"),
+                format!("http://x-access-token:stolen@{authority}\n"),
+            )
+            .unwrap();
+            let source = Arc::new(FakeCredentialSource::token(TRANSPORT_TOKEN));
+            let mut mgr = recorder.manager();
+            if with_credentials {
+                mgr = mgr.with_transport_credentials(transport_credentials(
+                    &source,
+                    &format!("https://{authority}/owner/name.git"),
+                ));
+            }
+
+            // Fetch reaches upload-pack, which advertises no `main`.
+            let fetch = mgr
+                .fetch_branch_sync_target(&repo, "main")
+                .await
+                .unwrap_err();
+            assert!(fetch.contains("git fetch origin main failed"), "{fetch}");
+            // ls-remote (upload-pack) succeeds, so the push reaches receive-pack.
+            let head = git_rev_parse(&repo, "HEAD");
+            let push = mgr
+                .delete_branch_with_tombstone(
+                    &repo,
+                    &remote_url,
+                    "main",
+                    &head,
+                    "refs/quorum/cleanup/9/9/9",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                push.contains("remote cleanup branch CAS deletion failed"),
+                "{push}"
+            );
+
+            let heads = requests.lock().unwrap().clone();
+            assert!(
+                heads.iter().any(|h| h.contains("service=git-upload-pack")),
+                "{heads:?}"
+            );
+            assert!(
+                heads.iter().any(|h| h.contains("service=git-receive-pack")),
+                "{heads:?}"
+            );
+            let tripped = std::fs::read_to_string(&tripwire).unwrap_or_default();
+            let auth = authorizations(&requests);
+            if with_credentials {
+                assert_eq!(source.operations(), vec![Read, Read, Push]);
+                assert_eq!(auth.len(), heads.len(), "{heads:?}");
+                for line in &auth {
+                    assert_eq!(*line, transport_header());
+                }
+                assert_eq!(tripped, "", "a planted helper ran");
+                for call in recorder.calls() {
+                    assert!(!call.argv.contains(TRANSPORT_TOKEN), "{}", call.argv);
+                }
+                assert_token_in_no_config(&[&repo, &recorder.home]);
+            } else {
+                // Control: the planted helpers are live on ambient
+                // credentials, so the assertions above are meaningful.
+                assert_eq!(source.calls(), 0);
+                assert!(tripped.contains("get"), "{tripped:?}");
+                assert!(auth.iter().any(|line| line.contains(stolen)), "{auth:?}");
+            }
+        }
     }
 }

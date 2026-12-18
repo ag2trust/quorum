@@ -113,12 +113,9 @@ impl std::error::Error for GithubCredentialError {}
 /// source can scope or classify the token it returns. `wire_name` is the
 /// value an external credential source would see for the operation.
 ///
-/// `Read` and `Push` are not yet requested by any call site in this crate
-/// (every `gh`/API caller asks for `Api`); they exist for a future
-/// command-based credential source that distinguishes git clone/push from
-/// API calls.
+/// Git transport children ask for `Read` (fetch, ls-remote, clone) or `Push`
+/// through [`TransportCredentials`]; `gh`/API callers ask for `Api`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Read/Push: no git clone/push call site yet asks for a token
 pub enum GithubOperation {
     /// A read-only git operation (e.g. clone/fetch).
     Read,
@@ -128,7 +125,6 @@ pub enum GithubOperation {
     Api,
 }
 
-#[allow(dead_code)] // wire_name: consumed by a future command-based credential source
 impl GithubOperation {
     pub fn wire_name(self) -> &'static str {
         match self {
@@ -293,6 +289,60 @@ impl GithubCredentialSource for LocalDefaultCredentialSource {
             Some(path) => Self::read_token_file(path),
             None => self.lookup_gh_token(),
         }
+    }
+}
+
+/// Credentials for daemon git transport children (fetch, ls-remote, push)
+/// against the configured remote: a [`GithubCredentialSource`] plus the
+/// remote's `https` origin.
+///
+/// [`Self::git_env`] asks the source for a token on every call and returns
+/// it only as the environment-only configuration built by
+/// [`quorum_core::git::credential_config_env`], so the token never reaches
+/// argv, a URL, or a config file.
+#[derive(Clone)]
+pub struct TransportCredentials {
+    source: std::sync::Arc<dyn GithubCredentialSource>,
+    origin: String,
+}
+
+impl fmt::Debug for TransportCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportCredentials")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TransportCredentials {
+    /// Credentials scoped to the origin of `remote_url`, which must be an
+    /// `https` remote (exit 2 otherwise).
+    #[allow(dead_code)] // constructed once serve wires the transport credentials
+    pub fn new(
+        source: std::sync::Arc<dyn GithubCredentialSource>,
+        remote_url: &str,
+    ) -> quorum_core::error::Result<Self> {
+        Ok(Self {
+            source,
+            origin: quorum_core::git::https_origin(remote_url)?,
+        })
+    }
+
+    /// Ask the source for a token for `op` and return the `GIT_CONFIG_*`
+    /// environment pairs that authenticate one git child with it. A source
+    /// failure is returned unchanged; nothing falls back to ambient
+    /// credentials.
+    pub fn git_env(
+        &self,
+        op: GithubOperation,
+    ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, GithubCredentialError> {
+        let token = self.source.token(op)?;
+        quorum_core::git::credential_config_env(&self.origin, token.expose_secret()).map_err(
+            // The error names the token's shape, never its value.
+            |error| GithubCredentialError::CommandFailed {
+                reason: format!("token unusable for git transport: {error}"),
+            },
+        )
     }
 }
 

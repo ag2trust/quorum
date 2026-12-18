@@ -15,13 +15,21 @@
 //! The base tree's result is cached by tree SHA. For the delivered tree only
 //! paths changed against the base (`diff-tree -r`) are examined. A listing
 //! over its output bound fails closed with `detection bound exceeded`.
+//!
+//! One detector serves both workspace modes; only its git scope differs. In
+//! linked mode git runs in the caller's repository ([`ensure_no_lfs`]). In
+//! clone mode it runs on the private repository's hardened local profile
+//! under its manager mutex ([`ensure_no_lfs_in_private_repo`]): `--git-dir`
+//! only, no working directory in the repository, and no global or system
+//! configuration, so no repository hook, filter, driver, or textconv runs.
 
 use super::worktree::{git_non_checkout_command, run_git_with_limit};
 use quorum_core::git::ObjectFormat;
+use quorum_core::private_repo::PrivateRepo;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -77,13 +85,28 @@ pub(crate) async fn ensure_no_lfs(
     base_ref: &str,
     source_sha: &str,
 ) -> Result<(), String> {
-    Detector::new(scope, format)
-        .check(base_ref, source_sha)
+    let scope = Scope::Linked {
+        git_bin: PathBuf::from("git"),
+        format,
+        prefix: scope.to_vec(),
+    };
+    Detector::new(scope).refuse(base_ref, source_sha).await
+}
+
+/// [`ensure_no_lfs`] in clone mode: the same detection, run on the private
+/// repository `repo` through its hardened local profile, each command under
+/// its manager mutex. `base_ref` and `source_sha` name objects in `repo`.
+/// Each git command blocks the calling thread, as other private-repository
+/// operations do.
+#[allow(dead_code)] // no clone-mode publication caller yet
+pub(crate) async fn ensure_no_lfs_in_private_repo(
+    repo: &PrivateRepo,
+    base_ref: &str,
+    source_sha: &str,
+) -> Result<(), String> {
+    Detector::new(Scope::Private(repo))
+        .refuse(base_ref, source_sha)
         .await
-        .map_err(|stop| match stop {
-            Stop::Lfs(detail) => format!("{LFS_UNSUPPORTED}: {detail}"),
-            Stop::Failed(error) => format!("LFS detection failed: {error}"),
-        })
 }
 
 enum Stop {
@@ -107,34 +130,88 @@ struct Candidate {
     pointer: bool,
 }
 
-struct Detector {
-    git_bin: PathBuf,
-    format: ObjectFormat,
-    scope: Vec<OsString>,
+/// Where detection runs git.
+enum Scope<'a> {
+    /// Linked mode: [`git_non_checkout_command`] with the caller's argument
+    /// prefix selecting the repository.
+    Linked {
+        git_bin: PathBuf,
+        format: ObjectFormat,
+        prefix: Vec<OsString>,
+    },
+    /// Clone mode: the private repository's hardened local profile.
+    Private(&'a PrivateRepo),
+}
+
+struct Detector<'a> {
+    scope: Scope<'a>,
     listing_limit: usize,
 }
 
-impl Detector {
-    fn new(scope: &[OsString], format: ObjectFormat) -> Self {
-        #[allow(unused_mut)]
-        let mut detector = Self {
-            git_bin: PathBuf::from("git"),
-            format,
-            scope: scope.to_vec(),
-            listing_limit: LISTING_LIMIT,
-        };
+impl<'a> Detector<'a> {
+    #[allow(unused_mut)]
+    fn new(mut scope: Scope<'a>) -> Self {
+        let mut listing_limit = LISTING_LIMIT;
         #[cfg(test)]
-        if let Some((git_bin, limit)) = TEST_OVERRIDE.with(|o| o.borrow().clone()) {
-            detector.git_bin = git_bin;
-            detector.listing_limit = limit;
+        if let Some((test_git, limit)) = TEST_OVERRIDE.with(|o| o.borrow().clone()) {
+            // The private scope's git binary is the hardened profile's own.
+            if let Scope::Linked { git_bin, .. } = &mut scope {
+                *git_bin = test_git;
+            }
+            listing_limit = limit;
         }
-        detector
+        Self {
+            scope,
+            listing_limit,
+        }
     }
 
-    fn command(&self) -> Command {
-        let mut command = Command::from(git_non_checkout_command(&self.git_bin, self.format));
-        command.args(&self.scope).stdin(Stdio::null());
+    /// [`Detector::check`], with a stop rendered as the caller's error.
+    async fn refuse(&self, base_ref: &str, source_sha: &str) -> Result<(), String> {
+        self.check(base_ref, source_sha)
+            .await
+            .map_err(|stop| match stop {
+                Stop::Lfs(detail) => format!("{LFS_UNSUPPORTED}: {detail}"),
+                Stop::Failed(error) => format!("LFS detection failed: {error}"),
+            })
+    }
+
+    /// A linked-scope command: the repository prefix, nothing else yet.
+    fn linked_command(git_bin: &Path, format: ObjectFormat, prefix: &[OsString]) -> Command {
+        let mut command = Command::from(git_non_checkout_command(git_bin, format));
+        command.args(prefix).stdin(Stdio::null());
         command
+    }
+
+    /// Run `git <sub> <options> --end-of-options <data>` in the scope, each
+    /// output pipe bounded to `limit` bytes. A non-zero exit is returned in
+    /// the output; an `Err` containing `-byte limit` is an overflow.
+    async fn run(
+        &self,
+        sub: &'static str,
+        options: &[&str],
+        data: &[&str],
+        limit: usize,
+        label: &str,
+    ) -> Result<Output, String> {
+        match &self.scope {
+            Scope::Linked {
+                git_bin,
+                format,
+                prefix,
+            } => {
+                let mut command = Self::linked_command(git_bin, *format, prefix);
+                command
+                    .arg(sub)
+                    .args(options)
+                    .arg("--end-of-options")
+                    .args(data);
+                run_git_with_limit(command, GIT_TIMEOUT, limit, label).await
+            }
+            Scope::Private(repo) => repo
+                .read_objects(sub, options, data, None, limit, GIT_TIMEOUT)
+                .map_err(|error| format!("{label}: {error}")),
+        }
     }
 
     async fn check(&self, base_ref: &str, source_sha: &str) -> Result<(), Stop> {
@@ -183,15 +260,14 @@ impl Detector {
     }
 
     async fn tree(&self, rev: &str) -> Result<String, Stop> {
-        let mut command = self.command();
-        command.args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &format!("{rev}^{{tree}}"),
-        ]);
-        let output = run_git_with_limit(command, GIT_TIMEOUT, 4096, "git rev-parse tree")
+        let output = self
+            .run(
+                "rev-parse",
+                &["--verify", "--quiet"],
+                &[&format!("{rev}^{{tree}}")],
+                4096,
+                "git rev-parse tree",
+            )
             .await
             .map_err(Stop::Failed)?;
         let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -202,10 +278,17 @@ impl Detector {
     }
 
     /// One bounded listing. Exceeding the bound fails closed as LFS use.
-    async fn listing(&self, args: &[&str], label: &str) -> Result<Vec<u8>, Stop> {
-        let mut command = self.command();
-        command.args(args);
-        match run_git_with_limit(command, GIT_TIMEOUT, self.listing_limit, label).await {
+    async fn listing(
+        &self,
+        sub: &'static str,
+        options: &[&str],
+        data: &[&str],
+        label: &str,
+    ) -> Result<Vec<u8>, Stop> {
+        match self
+            .run(sub, options, data, self.listing_limit, label)
+            .await
+        {
             Ok(output) if output.status.success() => Ok(output.stdout),
             Ok(output) => Err(Stop::Failed(format!(
                 "{label} failed: {}",
@@ -222,7 +305,9 @@ impl Detector {
     async fn changed_paths(&self, base: &str, delivered: &str) -> Result<HashSet<Vec<u8>>, Stop> {
         let raw = self
             .listing(
-                &["diff-tree", "-r", "-z", "--no-renames", base, delivered],
+                "diff-tree",
+                &["-r", "-z", "--no-renames"],
+                &[base, delivered],
                 "git diff-tree",
             )
             .await?;
@@ -254,7 +339,9 @@ impl Detector {
     async fn scan(&self, tree: &str, only: Option<&HashSet<Vec<u8>>>) -> Result<(), Stop> {
         let listing = self
             .listing(
-                &["ls-tree", "-r", "-l", "-z", "--full-tree", tree],
+                "ls-tree",
+                &["-r", "-l", "-z", "--full-tree"],
+                &[tree],
                 "git ls-tree",
             )
             .await?;
@@ -346,7 +433,50 @@ impl Detector {
             input.extend_from_slice(candidate.oid.as_bytes());
             input.push(b'\n');
         }
-        let mut command = self.command();
+        let label = "git cat-file --batch";
+        let out = match &self.scope {
+            Scope::Linked {
+                git_bin,
+                format,
+                prefix,
+            } => {
+                let command = Self::linked_command(git_bin, *format, prefix);
+                Self::linked_batch(command, input, limit).await?
+            }
+            Scope::Private(repo) => {
+                let output = match repo.read_objects(
+                    "cat-file",
+                    &["--batch"],
+                    &[],
+                    Some(input),
+                    limit,
+                    GIT_TIMEOUT,
+                ) {
+                    Ok(output) => output,
+                    Err(error) if error.to_string().contains("-byte limit") => {
+                        return Err(Stop::Lfs(DETECTION_BOUND_EXCEEDED.to_string()));
+                    }
+                    Err(error) => return Err(Stop::Failed(format!("{label}: {error}"))),
+                };
+                if !output.status.success() {
+                    return Err(Stop::Failed(format!(
+                        "{label} failed: {}",
+                        bounded(&String::from_utf8_lossy(&output.stderr))
+                    )));
+                }
+                output.stdout
+            }
+        };
+        parse_batch(&out).map_err(|error| Stop::Failed(format!("{label}: {error}")))
+    }
+
+    /// The linked scope's `cat-file --batch` on `command`, streaming `input`
+    /// and reading at most `limit` bytes of output.
+    async fn linked_batch(
+        mut command: Command,
+        input: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Stop> {
         command
             .args(["cat-file", "--batch"])
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -421,7 +551,7 @@ impl Detector {
                 bounded(&String::from_utf8_lossy(&err))
             )));
         }
-        parse_batch(&out).map_err(|error| Stop::Failed(format!("{label}: {error}")))
+        Ok(out)
     }
 }
 
@@ -724,6 +854,159 @@ mod tests {
         let read = std::fs::read_to_string(&stdin).unwrap();
         assert!(!read.contains(&base_small), "base blobs are not re-read");
         assert!(read.contains(&repo.git(&["rev-parse", "work:three.txt"])));
+    }
+
+    /// Clone mode: a real private repository on the hardened profile, its
+    /// daemon `HOME` holding the shared fixture's hostile operator config.
+    struct Private {
+        _root: tempfile::TempDir,
+        tripwire: crate::serve::hostile_git::Tripwire,
+        repo: PrivateRepo,
+        work: PathBuf,
+    }
+
+    impl Private {
+        /// `main` holds `base` plus a unique marker (see [`Repo::new`]).
+        fn new(base: &[(&str, &[u8])]) -> Self {
+            use crate::serve::hostile_git::{git, plant_operator, real_git, Tripwire};
+            use quorum_core::git::{HardenedGit, WorkspaceMode};
+            let root = tempfile::tempdir().unwrap();
+            let tripwire = Tripwire::new(root.path());
+            let state = root.path().join("state");
+            let home = root.path().join("home");
+            std::fs::create_dir_all(&state).unwrap();
+            plant_operator(&home, &tripwire, "https://example.invalid/r.git", &[]);
+            let env: Vec<(OsString, OsString)> = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), home.into()),
+            ];
+            let hardened =
+                HardenedGit::startup_with_env(real_git(), &state, WorkspaceMode::Clone, env)
+                    .unwrap();
+            let repo =
+                PrivateRepo::create(&hardened, state.join("repository.git"), ObjectFormat::Sha1)
+                    .unwrap();
+            let work = root.path().join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            git(&work, &["init", "-q", "-b", "main"]);
+            let private = Private {
+                _root: root,
+                tripwire,
+                repo,
+                work,
+            };
+            let marker = private.work.display().to_string();
+            private.commit(&[("marker.txt", marker.as_bytes())]);
+            private.commit(base);
+            private
+        }
+
+        /// Commit `files` on the current branch and copy every branch into
+        /// the private repository.
+        fn commit(&self, files: &[(&str, &[u8])]) -> String {
+            use crate::serve::hostile_git::git;
+            for (path, content) in files {
+                let full = self.work.join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, content).unwrap();
+            }
+            git(&self.work, &["add", "-A"]);
+            git(
+                &self.work,
+                &["commit", "-q", "--allow-empty", "-m", "commit"],
+            );
+            let work = self.work.to_str().unwrap();
+            git(
+                self.repo.path(),
+                &["fetch", "-q", work, "+refs/heads/*:refs/heads/*"],
+            );
+            git(&self.work, &["rev-parse", "HEAD"])
+        }
+
+        /// Commit `files` on top of `main` (on a side branch) and return it.
+        fn deliver(&self, files: &[(&str, &[u8])]) -> String {
+            crate::serve::hostile_git::git(&self.work, &["checkout", "-q", "-B", "work", "main"]);
+            self.commit(files)
+        }
+
+        async fn check(&self, source: &str) -> Result<(), String> {
+            ensure_no_lfs_in_private_repo(&self.repo, "refs/heads/main", source).await
+        }
+    }
+
+    #[tokio::test]
+    async fn private_repo_refuses_an_lfs_base() {
+        let private = Private::new(&[(
+            "assets/.gitattributes",
+            b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )]);
+        let source = private.deliver(&[("src.txt", b"code\n")]);
+        assert_refused(
+            private.check(&source).await,
+            "filter=lfs in \"assets/.gitattributes\"",
+        );
+        private.tripwire.assert_empty();
+    }
+
+    #[tokio::test]
+    async fn private_repo_refuses_a_delivered_pointer_without_attribute() {
+        let private = Private::new(&[("docs/readme.md", b"plain\n")]);
+        let source = private.deliver(&[("data/model.bin", &pointer(HEADER))]);
+        assert_refused(
+            private.check(&source).await,
+            "pointer file \"data/model.bin\"",
+        );
+        let source = private.deliver(&[("old.bin", &pointer(LEGACY))]);
+        assert_refused(private.check(&source).await, "pointer file \"old.bin\"");
+        private.tripwire.assert_empty();
+    }
+
+    #[tokio::test]
+    async fn private_repo_passes_a_clean_tree() {
+        let quoted = format!("The pointer header is:\n{HEADER}\n");
+        let private = Private::new(&[(".gitattributes", b"# *.bin filter=lfs\n*.txt text\n")]);
+        let source = private.deliver(&[
+            ("docs/quoted.md", quoted.as_bytes()),
+            ("big.bin", &[b'x'; 4096]),
+            ("src/main.rs", b"fn main() {}\n"),
+        ]);
+        private
+            .check(&source)
+            .await
+            .expect("a clean private-repository tree passes");
+        private.tripwire.assert_empty();
+    }
+
+    #[tokio::test]
+    async fn private_repo_listing_over_bound_fails_closed() {
+        let private = Private::new(&[]);
+        let source = private.deliver(&[("a.txt", b"plain\n")]);
+        let _override = Override::set(PathBuf::from("git"), 16);
+        assert_eq!(
+            private.check(&source).await.unwrap_err(),
+            format!("{LFS_UNSUPPORTED}: {DETECTION_BOUND_EXCEEDED}")
+        );
+        private.tripwire.assert_empty();
+    }
+
+    #[tokio::test]
+    async fn private_repo_unresolvable_ref_is_a_failure_not_a_refusal() {
+        let private = Private::new(&[]);
+        let error = ensure_no_lfs_in_private_repo(&private.repo, "refs/heads/absent", "main")
+            .await
+            .unwrap_err();
+        assert!(!is_lfs_unsupported(&error), "{error}");
+        assert!(error.starts_with("LFS detection failed"), "{error}");
+        let refused = private.repo.read_objects(
+            "update-ref",
+            &[],
+            &["refs/heads/x", "HEAD"],
+            None,
+            4096,
+            GIT_TIMEOUT,
+        );
+        assert!(refused.is_err(), "only object reads are admitted");
+        private.tripwire.assert_empty();
     }
 
     #[test]

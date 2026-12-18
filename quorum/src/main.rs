@@ -1498,6 +1498,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
             merge_mergeability_cmd,
             incomplete_clone_mode,
             skip_enclosing_repo_check,
+            allow_file_credential_remote,
             merge_checks_timeout_secs,
             merge_checks_poll_secs,
             no_bare_agent,
@@ -1635,7 +1636,8 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 &file_cfg,
                 r_merge_token.value.as_deref(),
             )?;
-            if r_github_credential_command.is_some() && merge_cmd.is_some() {
+            let credential_command_configured = r_github_credential_command.is_some();
+            if credential_command_configured && merge_cmd.is_some() {
                 // The `--merge-cmd` test executor has no credential source of
                 // its own; refusing keeps every daemon `gh` call on the command.
                 return Err(QuorumError::Usage(
@@ -1896,6 +1898,18 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 push_url.url.as_str(),
                 push_url.source
             );
+            serve_config::validate_credential_command_push_url(
+                &push_url,
+                credential_command_configured,
+                allow_file_credential_remote,
+            )?;
+            // Resolved before clone-mode startup creates anything. With a
+            // command, `merge_executor` holds the one shared command source.
+            let transport_credentials = serve::managed_remote_transport_credentials(
+                credential_command_configured.then(|| merge_executor.github_credentials()),
+                push_url.url.as_str(),
+                workspace.mode == quorum_core::git::WorkspaceMode::Clone,
+            )?;
             let clone_read_only = if workspace.mode == quorum_core::git::WorkspaceMode::Clone {
                 Some(std::sync::Arc::new(clone_mode_startup(
                     &push_url.url,
@@ -1977,6 +1991,7 @@ fn dispatch(cmd: cli::Command) -> Result<i32> {
                 commit_identity: commit_identity.identity,
                 push_url: Some(push_url.url.as_str().to_string()),
                 clone_read_only,
+                transport_credentials,
             };
             Ok(serve::run_serve(config, agent_mcp)?)
         }
