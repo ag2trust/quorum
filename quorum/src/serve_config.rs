@@ -676,6 +676,8 @@ pub struct WorkspaceLimitsFileConfig {
     pub max_objects: Option<u64>,
     pub max_inflated_bytes: Option<u64>,
     pub max_export_bytes: Option<u64>,
+    /// Clone-mode import bundle cap (technical spec, rule 3).
+    pub max_bundle_bytes: Option<u64>,
     /// fsck message IDs ignored on transport fetches from `remote_url` only.
     pub git_fsck_ignore: Option<Vec<String>>,
 }
@@ -693,6 +695,8 @@ pub struct WorkspaceLimits {
     pub max_objects: u64,
     pub max_inflated_bytes: u64,
     pub max_export_bytes: u64,
+    /// Clone-mode import bundle cap (technical spec, rule 3).
+    pub max_bundle_bytes: u64,
     pub git_fsck_ignore: Vec<String>,
 }
 
@@ -790,6 +794,11 @@ pub fn resolve_workspace(cfg: &ServeFileConfig) -> Result<WorkspaceSettings> {
                 "max_export_bytes",
                 file.max_export_bytes,
                 DEFAULT_WORKSPACE_MAX_EXPORT_BYTES,
+            )?,
+            max_bundle_bytes: positive(
+                "max_bundle_bytes",
+                file.max_bundle_bytes,
+                quorum_core::private_repo::import::DEFAULT_MAX_BUNDLE_BYTES,
             )?,
             git_fsck_ignore,
         },
@@ -3079,6 +3088,7 @@ primary = 100
                 max_objects: DEFAULT_WORKSPACE_MAX_OBJECTS,
                 max_inflated_bytes: DEFAULT_WORKSPACE_MAX_INFLATED_BYTES,
                 max_export_bytes: DEFAULT_WORKSPACE_MAX_EXPORT_BYTES,
+                max_bundle_bytes: quorum_core::private_repo::import::DEFAULT_MAX_BUNDLE_BYTES,
                 git_fsck_ignore: Vec::new(),
             }
         );
@@ -3093,7 +3103,8 @@ primary = 100
                      remote_url = \"git@example.test:o/r.git\"\n\
                      git_transport_config = \"hermetic\"\n{VALID_ROUTING}\n\
                      [workspace_limits]\nmax_objects = 1\nmax_inflated_bytes = 2\n\
-                     max_export_bytes = 3\ngit_fsck_ignore = [\"missingEmail\"]\n"
+                     max_export_bytes = 3\nmax_bundle_bytes = 4\n\
+                     git_fsck_ignore = [\"missingEmail\"]\n"
                 ),
             )
             .unwrap();
@@ -3120,6 +3131,7 @@ primary = 100
                 max_objects: 1,
                 max_inflated_bytes: 2,
                 max_export_bytes: 3,
+                max_bundle_bytes: 4,
                 git_fsck_ignore: vec!["missingEmail".into()],
             }
         );
@@ -3128,6 +3140,35 @@ primary = 100
         let err = reload(&mut running, &path).unwrap_err();
         assert!(err.to_string().contains("workspace_mode"), "{err}");
         assert_eq!(running.workspace_mode.as_deref(), Some("clone"));
+    }
+
+    #[test]
+    fn workspace_limits_max_bundle_bytes_defaults_explicit_value_and_rejects_zero() {
+        let defaults = resolve_workspace(&ServeFileConfig::default()).unwrap();
+        assert_eq!(
+            defaults.limits.max_bundle_bytes,
+            quorum_core::private_repo::import::DEFAULT_MAX_BUNDLE_BYTES
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.toml");
+        std::fs::write(
+            &path,
+            format!("{VALID_ROUTING}\n[workspace_limits]\nmax_bundle_bytes = 42\n"),
+        )
+        .unwrap();
+        let running = load(&path, true).unwrap();
+        let settings = resolve_workspace(&running).unwrap();
+        assert_eq!(settings.limits.max_bundle_bytes, 42);
+
+        std::fs::write(
+            &path,
+            format!("{VALID_ROUTING}\n[workspace_limits]\nmax_bundle_bytes = 0\n"),
+        )
+        .unwrap();
+        let err = load(&path, true).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("max_bundle_bytes"), "{err}");
     }
 
     fn no_host() -> Result<(Option<String>, Option<String>)> {

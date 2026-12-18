@@ -2745,6 +2745,11 @@ fn clone_mode_startup(
         workspace.transport_config,
         &workspace.limits.git_fsck_ignore,
     )?;
+    let import_limits = quorum_core::private_repo::ImportLimits {
+        max_objects: workspace.limits.max_objects,
+        max_inflated_bytes: workspace.limits.max_inflated_bytes,
+        ..quorum_core::private_repo::ImportLimits::new(workspace.limits.max_bundle_bytes)
+    };
     Ok(serve::reviewer::CloneReadOnly {
         repo,
         fetch,
@@ -2752,6 +2757,7 @@ fn clone_mode_startup(
         max_export_bytes: workspace.limits.max_export_bytes,
         export_timeout: serve::reviewer::clone_export_timeout(),
         export_fold_case: serve::reviewer::clone_export_fold_case(),
+        import_limits,
     })
 }
 

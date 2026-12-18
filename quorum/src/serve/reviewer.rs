@@ -359,6 +359,10 @@ pub struct CloneReadOnly {
     /// The extractor's case-folding emulation: `false` in production
     /// ([`clone_export_fold_case`]).
     pub export_fold_case: bool,
+    /// The collection cap and import `Expectation` limits children read:
+    /// `max_bundle_bytes` from `[workspace_limits]`, `max_objects` and
+    /// `max_inflated_bytes` overridden from the same table.
+    pub import_limits: quorum_core::private_repo::ImportLimits,
 }
 
 impl std::fmt::Debug for CloneReadOnly {
@@ -369,6 +373,7 @@ impl std::fmt::Debug for CloneReadOnly {
             .field("max_export_bytes", &self.max_export_bytes)
             .field("export_timeout", &self.export_timeout)
             .field("export_fold_case", &self.export_fold_case)
+            .field("import_limits", &self.import_limits)
             .finish()
     }
 }
@@ -3446,6 +3451,7 @@ mod clone_read_only_tests {
                     max_export_bytes: 1 << 20,
                     export_timeout: std::time::Duration::from_secs(30),
                     export_fold_case: false,
+                    import_limits: quorum_core::private_repo::ImportLimits::default(),
                 },
                 main_tip,
                 pr_commit,
