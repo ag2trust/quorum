@@ -6924,7 +6924,8 @@ mod tests {
 
     /// A `git` wrapper that records, per invocation, `GIT_CONFIG_COUNT`, the
     /// credential header value (`GIT_CONFIG_VALUE_1`) and argv, then runs the
-    /// real git with `HOME=<home>`. For the plain-HTTP test server it also
+    /// real git with `HOME=<home>`, no system config, and no askpass or proxy
+    /// from the host, so a runner's ambient git setup cannot change outcomes. For the plain-HTTP test server it also
     /// rescopes `http.https://…` keys to `http.http://…` and allows `http`;
     /// production code is unchanged.
     struct GitRecorder {
@@ -6968,7 +6969,9 @@ mod tests {
                        i=$((i+1))\n\
                      done\n\
                      HOME='{home}'; export HOME\n\
-                     unset XDG_CONFIG_HOME GIT_CONFIG_GLOBAL\n\
+                     GIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_NOSYSTEM\n\
+                     unset XDG_CONFIG_HOME GIT_CONFIG_GLOBAL GIT_ASKPASS SSH_ASKPASS \
+                     http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY\n\
                      exec git -c protocol.http.allow=always \"$@\"\n",
                     log = log.display(),
                     home = home.display(),
