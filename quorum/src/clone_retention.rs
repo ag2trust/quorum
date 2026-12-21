@@ -1,18 +1,25 @@
-//! Clone-mode retention sweep of `<worktree_base>/.retired/` (sandboxed-workspace
-//! technical spec, "Workspace lifecycle" §9 "Cleanup"; implementation plan §9).
+//! Retention sweep of `<worktree_base>/.retired/`, shared by both workspace
+//! modes (sandboxed-workspace technical spec, "Workspace lifecycle" §9
+//! "Cleanup"; implementation plan §9).
 //!
-//! [`quorum_core::private_repo::workspace::Workspace::retire`] renames a
-//! superseded workspace to `.retired/<name>-<unix time>`. The sweep deletes each
-//! such entry once it is at least `superseded_workspace_retention_secs` old,
-//! with [`crate::untrusted_fs::remove_tree`]: no symlink is followed, the
-//! run-made read-only directories are reopened writable through no-follow
-//! descriptors (never a symlink target), and a FIFO is unlinked, never opened.
+//! Two writers retire into `.retired/`:
+//! [`quorum_core::private_repo::workspace::Workspace::retire`] (clone mode)
+//! names an entry `<name>-<unix seconds>`, and the linked-mode worktree
+//! teardown (`serve::worktree::retire_dir`) names it `<name>-<unix millis>`,
+//! or `<name>-<unix millis>-<n>` when that name was already taken. The sweep
+//! reads all three forms (see [`retired_at`]) and deletes each entry once it is
+//! at least the retention old, with [`crate::untrusted_fs::remove_tree`]: no
+//! symlink is followed, the run-made read-only directories are reopened
+//! writable through no-follow descriptors (never a symlink target), and a FIFO
+//! is unlinked, never opened.
 //!
 //! The sweep runs no git and touches nothing outside `.retired/`: live
-//! workspaces and the staging directory are never listed. It is synchronous;
-//! the caller runs it before any async runtime exists. Every failure (an entry
-//! whose name carries no retirement time, or a removal error) is collected and
-//! returned as one exit-3 error after the remaining entries have been swept.
+//! workspaces and the staging directory are never listed. It is synchronous:
+//! clone-mode startup runs it before any async runtime exists, and `serve`
+//! runs it periodically on a detached thread (`serve::retired_sweep`). Every
+//! failure (an entry whose name carries no retirement time, or a removal
+//! error) is collected and returned as one error after the remaining entries
+//! have been swept.
 
 use quorum_core::error::{QuorumError, Result};
 use quorum_core::private_repo::workspace::RETIRED_DIR_NAME;
@@ -29,13 +36,38 @@ pub(crate) struct SweepReport {
     pub removed: Vec<PathBuf>,
     /// Retired entries still within retention.
     pub kept: usize,
+    /// Entries left in place: a name without a retirement time, or a failed
+    /// removal. Each names its entry.
+    pub failures: Vec<String>,
 }
 
 /// Delete every `<worktree_base>/.retired/<name>-<retired_at>` entry with
 /// `now - retired_at >= retention_secs`. A missing `.retired` is an empty sweep.
-/// A `.retired` that is not a real directory, an entry name without a trailing
-/// `-<unix seconds>`, or any removal failure is an error naming every failure.
+/// A `.retired` that is not a real directory, an entry name without a
+/// retirement time (see [`retired_at`]), or any removal failure is an error
+/// naming every failure; the other entries are still swept.
 pub(crate) fn sweep_retired(
+    worktree_base: &Path,
+    now: u64,
+    retention_secs: u64,
+) -> Result<SweepReport> {
+    let report = sweep_retired_entries(worktree_base, now, retention_secs)?;
+    if report.failures.is_empty() {
+        Ok(report)
+    } else {
+        Err(QuorumError::Io(format!(
+            "retention sweep of {} failed ({} removed): {}",
+            worktree_base.join(RETIRED_DIR_NAME).display(),
+            report.removed.len(),
+            report.failures.join("; ")
+        )))
+    }
+}
+
+/// [`sweep_retired`], but an entry that cannot be swept is recorded in
+/// [`SweepReport::failures`] instead of failing the sweep. Only a `.retired`
+/// that is not a real directory or cannot be listed is an error.
+pub(crate) fn sweep_retired_entries(
     worktree_base: &Path,
     now: u64,
     retention_secs: u64,
@@ -78,11 +110,10 @@ pub(crate) fn sweep_retired(
     paths.sort();
 
     let mut report = SweepReport::default();
-    let mut failures = Vec::new();
     for path in paths {
         let Some(retired_at) = retired_at(&path) else {
-            failures.push(format!(
-                "{}: name has no trailing -<unix seconds> retirement time",
+            report.failures.push(format!(
+                "{}: name has no trailing -<unix seconds|millis>[-<n>] retirement time",
                 path.display()
             ));
             continue;
@@ -93,29 +124,52 @@ pub(crate) fn sweep_retired(
         }
         match crate::untrusted_fs::remove_tree(&path) {
             Ok(()) => report.removed.push(path),
-            Err(error) => failures.push(format!("remove {}: {error}", path.display())),
+            Err(error) => report
+                .failures
+                .push(format!("remove {}: {error}", path.display())),
         }
     }
-    if failures.is_empty() {
-        Ok(report)
-    } else {
-        Err(QuorumError::Io(format!(
-            "retention sweep of {} failed ({} removed): {}",
-            retired.display(),
-            report.removed.len(),
-            failures.join("; ")
-        )))
-    }
+    Ok(report)
 }
 
-/// The `<retired_at>` of a `<name>-<retired_at>` entry.
+/// The smallest trailing number read as a retirement time: 2001-09-09 in unix
+/// seconds. Anything smaller is a linked-mode collision counter.
+const MIN_RETIRED_AT_SECS: u64 = 1_000_000_000;
+/// The smallest retirement time read as unix milliseconds rather than
+/// seconds: 1973 in milliseconds, but the year 5138 in seconds.
+const MIN_RETIRED_AT_MILLIS: u64 = 100_000_000_000;
+
+/// The retirement time, in unix seconds, of a retired entry named
+/// `<name>-<unix seconds>` (clone mode), `<name>-<unix millis>` (linked
+/// mode), or `<name>-<unix millis>-<n>` (linked mode, collision counter
+/// `n < 10^9`). Milliseconds round up, so an entry is never older than it
+/// reads. Any other name has no retirement time.
 fn retired_at(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
+    let (stem, value) = trailing_number(name)?;
+    let value = if value >= MIN_RETIRED_AT_SECS {
+        value
+    } else {
+        let (_, time) = trailing_number(stem)?;
+        if time < MIN_RETIRED_AT_SECS {
+            return None;
+        }
+        time
+    };
+    Some(if value >= MIN_RETIRED_AT_MILLIS {
+        value.div_ceil(1000)
+    } else {
+        value
+    })
+}
+
+/// Split `<stem>-<digits>` into the non-empty stem and the number.
+fn trailing_number(name: &str) -> Option<(&str, u64)> {
     let (stem, digits) = name.rsplit_once('-')?;
     if stem.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok()
+    Some((stem, digits.parse().ok()?))
 }
 
 // The shared adversarial fixture builds the hostile retired workspace.
@@ -298,7 +352,8 @@ mod tests {
             report,
             SweepReport {
                 removed: vec![due.clone()],
-                kept: 1
+                kept: 1,
+                failures: vec![],
             }
         );
         assert!(std::fs::symlink_metadata(&due).is_err());
@@ -368,20 +423,113 @@ mod tests {
     }
 
     #[test]
-    fn retired_at_parses_only_a_trailing_unix_time() {
+    fn retired_at_parses_seconds_millis_and_collision_forms() {
+        // Clone mode: unix seconds.
         assert_eq!(
             retired_at(Path::new("/r/task-7-1765000000")),
             Some(1_765_000_000)
         );
-        assert_eq!(retired_at(Path::new("/r/a-b-12")), Some(12));
+        // Linked mode: unix millis, rounded up to whole seconds.
+        assert_eq!(
+            retired_at(Path::new("/r/Agent0-t1-1765000000000")),
+            Some(1_765_000_000)
+        );
+        assert_eq!(
+            retired_at(Path::new("/r/Agent0-t1-1765000000001")),
+            Some(1_765_000_001)
+        );
+        // Linked mode collision counter after the millis.
+        assert_eq!(
+            retired_at(Path::new("/r/Agent0-t1-1765000000999-3")),
+            Some(1_765_000_001)
+        );
+        assert_eq!(
+            retired_at(Path::new("/r/a-1765000000-12")),
+            Some(1_765_000_000)
+        );
         for bad in [
             "/r/stray",
             "/r/task-",
             "/r/-12",
             "/r/task-12x",
             "/r/task-+12",
+            // A small number is a counter, never a time; it needs a time before it.
+            "/r/a-b-12",
+            "/r/task-12",
+            "/r/task-12-3",
+            "/r/-1765000000000",
+            "/r/task-1765000000000-",
+            "/r/task-99999999999999999999999",
         ] {
             assert_eq!(retired_at(Path::new(bad)), None, "{bad}");
         }
+    }
+
+    /// Linked-mode names (`<name>-<unix millis>[-<n>]`, as `retire_dir`
+    /// writes them) and clone-mode names share one retention boundary.
+    #[test]
+    fn linked_mode_millis_entries_are_swept_at_the_retention_boundary() {
+        let scene = Scene::new();
+        let retired = scene.worktree_base.join(RETIRED_DIR_NAME);
+        std::fs::create_dir(&retired).unwrap();
+        let millis = RETIRED_AT * 1000;
+        let make = |name: String| {
+            let path = retired.join(name);
+            std::fs::create_dir_all(path.join("target/debug")).unwrap();
+            std::fs::write(path.join("target/debug/big"), b"build output").unwrap();
+            path
+        };
+        let linked = make(format!("Agent0-t1-{millis}"));
+        let linked_collision = make(format!("Agent0-t1-{millis}-1"));
+        // Retired 1 ms later: rounds up to the next second, so one second younger.
+        let linked_later = make(format!("Agent1-t2-{}", millis + 1));
+        let clone = make(format!("task-3-{RETIRED_AT}"));
+
+        // One second short of the retention: everything is kept.
+        let report = scene.sweep(RETIRED_AT + RETENTION - 1).unwrap();
+        assert_eq!(
+            report,
+            SweepReport {
+                removed: vec![],
+                kept: 4,
+                failures: vec![]
+            }
+        );
+
+        // At the boundary: the whole-second entries go, the later one stays.
+        let report = scene.sweep(RETIRED_AT + RETENTION).unwrap();
+        let mut expected = vec![linked.clone(), linked_collision.clone(), clone.clone()];
+        expected.sort();
+        assert_eq!(
+            report,
+            SweepReport {
+                removed: expected,
+                kept: 1,
+                failures: vec![]
+            }
+        );
+        assert!(linked_later.join("target/debug/big").is_file());
+
+        let report = scene.sweep(RETIRED_AT + RETENTION + 1).unwrap();
+        assert_eq!(report.removed, vec![linked_later]);
+        assert!(names(&retired).is_empty());
+    }
+
+    /// A symlink inside a linked-mode entry is unlinked, never followed.
+    #[test]
+    fn a_symlink_inside_a_linked_entry_is_not_followed() {
+        let scene = Scene::new();
+        let retired = scene.worktree_base.join(RETIRED_DIR_NAME);
+        let entry = retired.join(format!("Agent0-t1-{}", RETIRED_AT * 1000));
+        std::fs::create_dir_all(entry.join("target")).unwrap();
+        symlink(&scene.sentinel_dir, entry.join("target/escape")).unwrap();
+        symlink(&scene.sentinel, entry.join("secret-link")).unwrap();
+        let before = scene.sentinel_state();
+
+        let report = scene.sweep(RETIRED_AT + RETENTION).unwrap();
+
+        assert_eq!(report.removed, vec![entry]);
+        assert_eq!(scene.sentinel_state(), before);
+        assert_eq!(names(&scene.sentinel_dir), vec!["secret"]);
     }
 }
