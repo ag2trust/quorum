@@ -3002,8 +3002,9 @@ retired directory for a bounded time only: `serve` sweeps `.retired/` every 5 mi
 detached single-flight thread, deleting entries retired at least 1 hour ago (linked mode)
 with the no-follow `untrusted_fs::remove_tree`, and with zero retention while the resource
 monitor reports the worktree filesystem CRITICAL. Clone mode keeps its 7-day
-`superseded_workspace_retention_secs` default, now also applied periodically. The sweep reads
-both suffix forms (`-<unix_seconds>` clone, `-<unix_millis>[-<n>]` linked), runs no git,
+`superseded_workspace_retention_secs` default, now also applied periodically. Both modes now retire
+to `-<unix_millis>` (linked adds `-<n>` on a collision); the sweep also reads the
+`-<unix_seconds>` suffix earlier clone-mode builds wrote, runs no git,
 touches nothing outside `.retired/`, and leaves and logs an entry without a retirement time.
 Committed work is pinned as-is only when no other ref (excluding the
 deleted branch and the worker-writable recover namespace) reaches it. A worktree with

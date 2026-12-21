@@ -4,9 +4,10 @@
 //!
 //! Two writers retire into `.retired/`:
 //! [`quorum_core::private_repo::workspace::Workspace::retire`] (clone mode)
-//! names an entry `<name>-<unix seconds>`, and the linked-mode worktree
-//! teardown (`serve::worktree::retire_dir`) names it `<name>-<unix millis>`,
-//! or `<name>-<unix millis>-<n>` when that name was already taken. The sweep
+//! names an entry `<name>-<retired_at>`, where serve passes unix millis
+//! (earlier builds passed unix seconds), and the linked-mode worktree teardown
+//! (`serve::worktree::retire_dir`) names it `<name>-<unix millis>`, or
+//! `<name>-<unix millis>-<n>` when that name was already taken. The sweep
 //! reads all three forms (see [`retired_at`]) and deletes each entry once it is
 //! at least the retention old, with [`crate::untrusted_fs::remove_tree`]: no
 //! symlink is followed, the run-made read-only directories are reopened
@@ -140,8 +141,8 @@ const MIN_RETIRED_AT_SECS: u64 = 1_000_000_000;
 const MIN_RETIRED_AT_MILLIS: u64 = 100_000_000_000;
 
 /// The retirement time, in unix seconds, of a retired entry named
-/// `<name>-<unix seconds>` (clone mode), `<name>-<unix millis>` (linked
-/// mode), or `<name>-<unix millis>-<n>` (linked mode, collision counter
+/// `<name>-<unix seconds>` (clone mode before unix millis), `<name>-<unix
+/// millis>` (both modes), or `<name>-<unix millis>-<n>` (linked mode, collision counter
 /// `n < 10^9`). Milliseconds round up, so an entry is never older than it
 /// reads. Any other name has no retirement time.
 fn retired_at(path: &Path) -> Option<u64> {
