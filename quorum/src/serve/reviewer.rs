@@ -643,9 +643,10 @@ pub fn remove_clone_review_workspace(
     };
     match std::fs::symlink_metadata(workspace) {
         Ok(_) => {
+            // Unix millis, like every other retire (see `clone_retention`).
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
+                .map(|elapsed| elapsed.as_millis() as u64)
                 .unwrap_or(0);
             quorum_core::private_repo::workspace::Workspace::retire(worktree_base, name, now)?;
         }

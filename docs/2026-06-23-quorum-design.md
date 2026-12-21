@@ -2998,7 +2998,15 @@ be a real directory (never a symlink) and is never a GC candidate. The namespace
 never collides with operator-made `recover/*` branches. Uncommitted state (tracked edits,
 deletions, untracked files) is never snapshotted: running `git add` in a worker-writable
 checkout would run the filters and attribute drivers planted there. It stays on disk in the
-retired directory. Committed work is pinned as-is only when no other ref (excluding the
+retired directory for a bounded time only: `serve` sweeps `.retired/` every 5 minutes on a
+detached single-flight thread, deleting entries retired at least 1 hour ago (linked mode)
+with the no-follow `untrusted_fs::remove_tree`, and with zero retention while the resource
+monitor reports the worktree filesystem CRITICAL. Clone mode keeps its 7-day
+`superseded_workspace_retention_secs` default, now also applied periodically. Both modes now retire
+to `-<unix_millis>` (linked adds `-<n>` on a collision); the sweep also reads the
+`-<unix_seconds>` suffix earlier clone-mode builds wrote, runs no git,
+touches nothing outside `.retired/`, and leaves and logs an entry without a retirement time.
+Committed work is pinned as-is only when no other ref (excluding the
 deleted branch and the worker-writable recover namespace) reaches it. A worktree with
 nothing unique creates no ref. Creation is a create-only `update-ref` CAS, under the
 worktree-manager lock, ordered write ref → record `recover_refs` row → retire: if recording

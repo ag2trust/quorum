@@ -122,6 +122,7 @@ pub mod recovery;
 pub mod render;
 pub mod repository_service;
 pub mod rereview_builder;
+mod retired_sweep;
 pub mod review_cleanup;
 pub mod review_cycle_context;
 pub mod review_ledger;
@@ -15516,10 +15517,12 @@ async fn tick_loop_owning_doctor(
             path: config.db_path.clone(),
         },
         crate::resource_health::DiskTarget {
-            label: "worktrees",
+            label: retired_sweep::WORKTREES_DISK_LABEL,
             path: config.worktree_base.clone(),
         },
     ];
+    let mut retired_sweeper =
+        retired_sweep::RetiredSweeper::new(&config.worktree_base, config.clone_read_only.is_some());
 
     // Standalone heartbeat task — refreshes the daemon lock every 10s,
     // independent of tick() duration. Detects lock theft (0-row refresh)
@@ -15682,6 +15685,29 @@ async fn tick_loop_owning_doctor(
         ) {
             for line in resource_transitions.observe(&resources, std::time::Instant::now()) {
                 log(&line);
+            }
+            retired_sweeper.observe_resources(&resources);
+        }
+
+        // Bound `.retired/` on disk: single-flight and detached, so removing a
+        // large retired tree never stalls the tick.
+        if let Some(outcome) =
+            retired_sweeper.poll(std::time::Instant::now(), now_unix().max(0) as u64)
+        {
+            match outcome.result {
+                Ok(report) => {
+                    for removed in &report.removed {
+                        log(&format!(
+                            "retired sweep removed {} (retention {}s)",
+                            removed.display(),
+                            outcome.retention_secs
+                        ));
+                    }
+                    for failure in &report.failures {
+                        log(&format!("retired sweep kept {failure} — continuing"));
+                    }
+                }
+                Err(e) => log(&format!("retired sweep failed: {e} — continuing")),
             }
         }
 

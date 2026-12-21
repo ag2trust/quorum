@@ -321,9 +321,11 @@ fn provision_blocking(
         &base_tip,
     )?;
     if existing.is_some() {
+        // Unix millis, like the linked-mode retire: a retry that retires the
+        // same workspace name twice within one second must not collide.
         let retired_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs())
+            .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or(0);
         let retired = Workspace::retire(worktree_base, name, retired_at)
             .map_err(|error| format!("retire unusable workspace {}: {error}", wt_path.display()))?;
